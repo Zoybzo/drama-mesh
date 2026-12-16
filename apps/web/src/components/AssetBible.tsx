@@ -1,0 +1,1454 @@
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  AlertTriangle,
+  Camera,
+  Clapperboard,
+  Hash,
+  Image as ImageIcon,
+  Loader2,
+  Lock,
+  LockOpen,
+  MapPin,
+  Mic,
+  Package,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Shirt,
+  Sparkles,
+  Trash2,
+  Upload,
+  UserRound,
+  Users,
+  Wand2,
+  X,
+} from 'lucide-react';
+import {
+  ASSET_TYPES,
+  type Asset,
+  type AssetType,
+  type UpdateAssetInput,
+  type WardrobeItemInput,
+} from '@drama-mesh/shared';
+import { useStudioStore } from '../store/useStudioStore';
+import {
+  assetTypeLabel,
+  cn,
+  formatRelativeTime,
+  generateConsistencySeed,
+  initialsOf,
+  makeId,
+  roleLabel,
+} from '../lib/ui';
+
+const TYPE_STYLE: Record<
+  AssetType,
+  { badge: string; accent: string; gradient: string; icon: typeof UserRound }
+> = {
+  character: {
+    badge: 'border-amber-400/40 bg-amber-400/12 text-amber-200',
+    accent: 'text-amber-300',
+    gradient: 'from-amber-500/25 via-orange-500/10 to-transparent',
+    icon: UserRound,
+  },
+  scene: {
+    badge: 'border-cyan-400/40 bg-cyan-400/12 text-cyan-200',
+    accent: 'text-cyan-300',
+    gradient: 'from-cyan-500/25 via-sky-500/10 to-transparent',
+    icon: MapPin,
+  },
+  prop: {
+    badge: 'border-violet-400/40 bg-violet-400/12 text-violet-200',
+    accent: 'text-violet-300',
+    gradient: 'from-violet-500/25 via-fuchsia-500/10 to-transparent',
+    icon: Package,
+  },
+};
+
+interface WardrobeDraft {
+  key: string;
+  id?: string;
+  name: string;
+  description: string;
+  imageUrl: string;
+}
+
+interface AssetDraft {
+  type: AssetType;
+  name: string;
+  summary: string;
+  appearancePrompt: string;
+  consistencySeed: string;
+  voiceProfile: string;
+  referenceImageUrl: string;
+  wardrobes: WardrobeDraft[];
+  tagsText: string;
+}
+
+function makeDraft(asset: Asset): AssetDraft {
+  return {
+    type: asset.type,
+    name: asset.name,
+    summary: asset.summary,
+    appearancePrompt: asset.appearancePrompt,
+    consistencySeed: asset.consistencySeed,
+    voiceProfile: asset.voiceProfile,
+    referenceImageUrl: asset.referenceImageUrl,
+    wardrobes: asset.wardrobes.map((item) => ({
+      key: item.id,
+      id: item.id,
+      name: item.name,
+      description: item.description,
+      imageUrl: item.imageUrl ?? '',
+    })),
+    tagsText: asset.tags.join('，'),
+  };
+}
+
+export default function AssetBible() {
+  const bundle = useStudioStore((state) => state.bundle);
+  const identity = useStudioStore((state) => state.identity);
+  const locks = useStudioStore((state) => state.locks);
+  const peers = useStudioStore((state) => state.peers);
+
+  const [query, setQuery] = useState('');
+  const [typeFilter, setTypeFilter] = useState<'all' | AssetType>('all');
+  const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
+  const [createOpen, setCreateOpen] = useState(false);
+
+  const assets = bundle?.assets ?? [];
+  const shots = bundle?.shots ?? [];
+
+  useEffect(() => {
+    if (selectedAssetId && bundle && !bundle.assets.some((asset) => asset.id === selectedAssetId)) {
+      setSelectedAssetId(null);
+    }
+  }, [selectedAssetId, bundle]);
+
+  const referenceCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const shot of shots) {
+      const ids = new Set<string>([...shot.boundAssetIds, ...(shot.speakerAssetId ? [shot.speakerAssetId] : [])]);
+      for (const id of ids) {
+        map.set(id, (map.get(id) ?? 0) + 1);
+      }
+    }
+    return map;
+  }, [shots]);
+
+  const counts = useMemo(() => {
+    return {
+      all: assets.length,
+      character: assets.filter((asset) => asset.type === 'character').length,
+      scene: assets.filter((asset) => asset.type === 'scene').length,
+      prop: assets.filter((asset) => asset.type === 'prop').length,
+    };
+  }, [assets]);
+
+  const filtered = useMemo(() => {
+    const keyword = query.trim().toLowerCase();
+    return assets
+      .filter((asset) => typeFilter === 'all' || asset.type === typeFilter)
+      .filter((asset) => {
+        if (!keyword) return true;
+        return (
+          asset.name.toLowerCase().includes(keyword) ||
+          asset.summary.toLowerCase().includes(keyword) ||
+          asset.appearancePrompt.toLowerCase().includes(keyword) ||
+          asset.tags.some((tag) => tag.toLowerCase().includes(keyword))
+        );
+      })
+      .sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
+  }, [assets, typeFilter, query]);
+
+  if (!bundle) return null;
+
+  const selectedAsset = selectedAssetId
+    ? assets.find((asset) => asset.id === selectedAssetId) ?? null
+    : null;
+
+  return (
+    <div className="flex h-[calc(100vh-58px)] flex-col overflow-hidden">
+      {/* Header */}
+      <header className="shrink-0 border-b border-studio-border/70 bg-studio-bg/60 px-4 pt-4 pb-3 backdrop-blur sm:px-6">
+        <div className="mx-auto max-w-[1500px]">
+          <div className="flex flex-wrap items-end justify-between gap-3">
+            <div>
+              <div className="eyebrow">Asset Bible · 资产定妆库</div>
+              <h1 className="mt-1 flex items-center gap-2.5 text-xl font-bold tracking-tight text-white">
+                角色 · 场景 · 道具定妆库
+                <span className="timecode rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] font-semibold text-slate-400">
+                  {assets.length} ASSETS
+                </span>
+              </h1>
+              <p className="mt-1 text-[11px] text-slate-400">
+                统一锁定外观提示词与 Consistency Seed，让每一镜的角色与场景都保持一致。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                <input
+                  type="search"
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="搜索资产名称、外观提示词…"
+                  className="studio-input !w-56 !py-1.5 !pl-8 text-xs"
+                  aria-label="搜索资产"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="btn btn-primary btn-sm"
+              >
+                <Plus className="h-4 w-4" />
+                新建资产
+              </button>
+            </div>
+          </div>
+
+          {/* Filter tabs */}
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <FilterPill
+              active={typeFilter === 'all'}
+              label="全部资产"
+              count={counts.all}
+              icon={<Sparkles className="h-3 w-3" />}
+              onClick={() => setTypeFilter('all')}
+            />
+            {ASSET_TYPES.map((meta) => {
+              const style = TYPE_STYLE[meta.value];
+              const Icon = style.icon;
+              return (
+                <FilterPill
+                  key={meta.value}
+                  active={typeFilter === meta.value}
+                  label={meta.label}
+                  count={counts[meta.value]}
+                  icon={<Icon className="h-3 w-3" />}
+                  onClick={() => setTypeFilter(meta.value)}
+                />
+              );
+            })}
+            <span className="ml-auto hidden items-center gap-1.5 text-[10px] text-slate-600 sm:flex">
+              <Users className="h-3 w-3 text-emerald-400/80" />
+              {peers.length} 位成员在线协作 · 点击卡片编辑会申请资产软锁
+            </span>
+          </div>
+        </div>
+      </header>
+
+      {/* Grid */}
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-[1500px] px-4 py-5 sm:px-6">
+          {filtered.length === 0 ? (
+            <div className="panel flex flex-col items-center justify-center gap-3 px-6 py-16 text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+                {assets.length === 0 ? (
+                  <Camera className="h-7 w-7" />
+                ) : (
+                  <Search className="h-7 w-7" />
+                )}
+              </div>
+              <h3 className="text-base font-bold text-white">
+                {assets.length === 0 ? '还没有定妆资产' : '没有匹配的资产'}
+              </h3>
+              <p className="max-w-md text-xs leading-5 text-slate-400">
+                {assets.length === 0
+                  ? '新建角色、场景或道具资产，或在剧本工坊使用「AI 一键拆解」自动提取角色与关键场景。'
+                  : '换一个关键词，或切换到其他资产类型分类看看。'}
+              </p>
+              {assets.length === 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setCreateOpen(true)}
+                  className="btn btn-primary btn-sm mt-1"
+                >
+                  <Plus className="h-4 w-4" />
+                  新建第一个资产
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setQuery('');
+                    setTypeFilter('all');
+                  }}
+                  className="btn btn-secondary btn-sm mt-1"
+                >
+                  清除筛选
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
+              {filtered.map((asset) => {
+                const style = TYPE_STYLE[asset.type];
+                const Icon = style.icon;
+                const lock =
+                  locks.find(
+                    (item) =>
+                      item.entityType === 'asset' &&
+                      item.entityId === asset.id &&
+                      item.clientId !== identity.clientId,
+                  ) ?? null;
+                const viewers = peers.filter(
+                  (peer) =>
+                    peer.clientId !== identity.clientId &&
+                    peer.activeEntityType === 'asset' &&
+                    peer.activeEntityId === asset.id,
+                );
+                const preview =
+                  asset.referenceImageUrl ||
+                  asset.wardrobes.find((wardrobe) => wardrobe.imageUrl)?.imageUrl ||
+                  '';
+                const refCount = referenceCounts.get(asset.id) ?? 0;
+                return (
+                  <button
+                    key={asset.id}
+                    type="button"
+                    onClick={() => setSelectedAssetId(asset.id)}
+                    className={cn(
+                      'group overflow-hidden rounded-2xl border bg-studio-panel/70 text-left transition duration-200 hover:-translate-y-0.5 hover:bg-studio-panel',
+                      lock ? '' : 'border-studio-border hover:border-studio-border-strong hover:shadow-[0_20px_50px_-30px_rgba(0,0,0,0.9)]',
+                    )}
+                    style={
+                      lock
+                        ? {
+                            borderColor: `${lock.holderColor}aa`,
+                            boxShadow: `0 0 0 1px ${lock.holderColor}33, 0 20px 45px -30px ${lock.holderColor}66`,
+                          }
+                        : undefined
+                    }
+                  >
+                    <div className="relative aspect-[16/10] w-full overflow-hidden bg-studio-bg">
+                      {preview ? (
+                        <img
+                          src={preview}
+                          alt={asset.name}
+                          loading="lazy"
+                          className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]"
+                        />
+                      ) : (
+                        <div
+                          className={cn(
+                            'relative flex h-full w-full items-center justify-center bg-gradient-to-br',
+                            style.gradient,
+                          )}
+                        >
+                          <div className="film-strip pointer-events-none absolute inset-0 opacity-40" />
+                          <div className="flex flex-col items-center gap-1.5">
+                            <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-black/30 backdrop-blur">
+                              <Icon className={cn('h-7 w-7', style.accent)} />
+                            </div>
+                            <span className="timecode text-[10px] tracking-widest text-slate-500 uppercase">
+                              {assetTypeLabel(asset.type)} · No Ref
+                            </span>
+                          </div>
+                        </div>
+                      )}
+                      <div className="absolute inset-x-0 top-0 flex items-start justify-between gap-2 bg-gradient-to-b from-black/70 via-black/20 to-transparent p-2.5">
+                        <span
+                          className={cn(
+                            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold backdrop-blur',
+                            style.badge,
+                          )}
+                        >
+                          <Icon className="h-3 w-3" />
+                          {assetTypeLabel(asset.type)}
+                        </span>
+                        {lock ? (
+                          <span
+                            className="inline-flex max-w-[65%] items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[10px] font-semibold backdrop-blur"
+                            style={{
+                              color: lock.holderColor,
+                              borderColor: `${lock.holderColor}88`,
+                              backgroundColor: `${lock.holderColor}22`,
+                            }}
+                            title={`${roleLabel(lock.holderRole)}·${lock.holderName} 正在编辑`}
+                          >
+                            <Lock className="h-2.5 w-2.5" />
+                            {roleLabel(lock.holderRole)}·{lock.holderName} 编辑中
+                          </span>
+                        ) : viewers.length > 0 ? (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium backdrop-blur"
+                            style={{
+                              color: viewers[0].color,
+                              borderColor: `${viewers[0].color}66`,
+                              backgroundColor: `${viewers[0].color}1c`,
+                            }}
+                          >
+                            <span
+                              className="live-dot"
+                              style={{ backgroundColor: viewers[0].color }}
+                            />
+                            {roleLabel(viewers[0].role)}·{viewers[0].name} 在看
+                          </span>
+                        ) : null}
+                      </div>
+                      {asset.consistencySeed ? (
+                        <div className="absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/85 to-transparent px-2.5 pt-6 pb-2">
+                          <Hash className="h-3 w-3 shrink-0 text-amber-300/90" />
+                          <span className="timecode truncate text-[10px] text-amber-100/90">
+                            {asset.consistencySeed}
+                          </span>
+                        </div>
+                      ) : null}
+                    </div>
+
+                    <div className="p-3.5">
+                      <div className="flex items-start justify-between gap-2">
+                        <h3 className="truncate text-sm font-bold text-white">{asset.name}</h3>
+                        <span className="timecode shrink-0 rounded bg-black/30 px-1.5 py-0.5 text-[10px] text-slate-400">
+                          引 {refCount} 镜
+                        </span>
+                      </div>
+                      <p className="mt-1 line-clamp-2 min-h-[32px] text-[11px] leading-4 text-slate-400">
+                        {asset.summary || asset.appearancePrompt || '尚未填写资产简介与外观提示词…'}
+                      </p>
+                      <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                        {asset.wardrobes.length > 0 ? (
+                          <span className="chip !py-0.5 !text-[10px]">
+                            <Shirt className="h-2.5 w-2.5 text-violet-300" />
+                            {asset.wardrobes.length} 套造型
+                          </span>
+                        ) : null}
+                        {asset.voiceProfile ? (
+                          <span className="chip !py-0.5 !text-[10px]">
+                            <Mic className="h-2.5 w-2.5 text-cyan-300" />
+                            音色已设
+                          </span>
+                        ) : null}
+                        {asset.tags.slice(0, 2).map((tag) => (
+                          <span
+                            key={tag}
+                            className="rounded-full border border-studio-border bg-black/20 px-1.5 py-0.5 text-[10px] text-slate-400"
+                          >
+                            #{tag}
+                          </span>
+                        ))}
+                        <span className="ml-auto text-[10px] text-slate-600">
+                          {formatRelativeTime(asset.updatedAt)}
+                        </span>
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+
+      {createOpen ? (
+        <CreateAssetModal
+          onClose={() => setCreateOpen(false)}
+        />
+      ) : null}
+
+      {selectedAsset ? (
+        <AssetEditorDrawer
+          key={selectedAsset.id}
+          asset={selectedAsset}
+          refCount={referenceCounts.get(selectedAsset.id) ?? 0}
+          onClose={() => setSelectedAssetId(null)}
+        />
+      ) : null}
+    </div>
+  );
+}
+
+function FilterPill({
+  active,
+  label,
+  count,
+  icon,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  count: number;
+  icon: React.ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition',
+        active
+          ? 'border-amber-400/55 bg-amber-400/12 text-amber-200'
+          : 'border-studio-border bg-studio-panel/50 text-slate-400 hover:border-studio-border-strong hover:text-slate-200',
+      )}
+    >
+      {icon}
+      {label}
+      <span
+        className={cn(
+          'timecode rounded-full px-1 text-[10px]',
+          active ? 'bg-amber-400/20 text-amber-100' : 'bg-black/30 text-slate-500',
+        )}
+      >
+        {count}
+      </span>
+    </button>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Create Asset Modal                                                         */
+/* -------------------------------------------------------------------------- */
+
+function CreateAssetModal({ onClose }: { onClose: () => void }) {
+  const createAsset = useStudioStore((state) => state.createAsset);
+
+  const [type, setType] = useState<AssetType>('character');
+  const [name, setName] = useState('');
+  const [summary, setSummary] = useState('');
+  const [appearancePrompt, setAppearancePrompt] = useState('');
+  const [consistencySeed, setConsistencySeed] = useState(() => generateConsistencySeed());
+  const [voiceProfile, setVoiceProfile] = useState('');
+  const [tagsText, setTagsText] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose, busy]);
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    const trimmed = name.trim();
+    if (!trimmed) {
+      setError('请填写资产名称');
+      return;
+    }
+    setError('');
+    setBusy(true);
+    const created = await createAsset({
+      type,
+      name: trimmed,
+      summary: summary.trim(),
+      appearancePrompt: appearancePrompt.trim(),
+      consistencySeed: consistencySeed.trim(),
+      voiceProfile: type === 'character' ? voiceProfile.trim() : '',
+      referenceImageUrl: '',
+      wardrobes: [],
+      tags: tagsText
+        .split(/[,，]/)
+        .map((item) => item.trim())
+        .filter(Boolean),
+    });
+    setBusy(false);
+    if (created) {
+      onClose();
+    }
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) onClose();
+      }}
+    >
+      <form
+        onSubmit={submit}
+        className="modal-card max-w-xl"
+        role="dialog"
+        aria-modal="true"
+        aria-label="新建资产"
+      >
+        <div className="flex items-center justify-between border-b border-studio-border/80 px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-amber-400/35 bg-amber-400/10 text-amber-300">
+              <Sparkles className="h-4.5 w-4.5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-white">新建定妆资产</h3>
+              <p className="text-[10px] text-slate-500">
+                在开拍前锁定角色外观、场景氛围或关键道具的视觉一致性。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            disabled={busy}
+            className="rounded-lg border border-studio-border bg-studio-panel/70 p-1.5 text-slate-400 hover:text-white"
+            aria-label="关闭新建资产弹窗"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        <div className="space-y-4 overflow-y-auto px-5 py-4">
+          <div>
+            <span className="studio-label">资产类型</span>
+            <div className="grid grid-cols-3 gap-2">
+              {ASSET_TYPES.map((meta) => {
+                const style = TYPE_STYLE[meta.value];
+                const Icon = style.icon;
+                const active = type === meta.value;
+                return (
+                  <button
+                    key={meta.value}
+                    type="button"
+                    onClick={() => setType(meta.value)}
+                    className={cn(
+                      'flex items-center gap-2 rounded-xl border px-3 py-2.5 text-left transition',
+                      active
+                        ? 'border-amber-400/55 bg-amber-400/10'
+                        : 'border-studio-border bg-black/20 hover:border-studio-border-strong',
+                    )}
+                  >
+                    <Icon className={cn('h-4 w-4', style.accent)} />
+                    <div>
+                      <div className="text-xs font-bold text-white">{meta.label}</div>
+                      <div className="text-[9px] tracking-wide text-slate-500 uppercase">
+                        {meta.labelEn}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <label className="block">
+            <span className="studio-label">
+              资产名称 <span className="text-rose-400">*</span>
+            </span>
+            <input
+              type="text"
+              value={name}
+              onChange={(event) => {
+                setName(event.target.value);
+                if (error) setError('');
+              }}
+              autoFocus
+              maxLength={60}
+              placeholder={
+                type === 'character'
+                  ? '例：林夏 / 陆沉'
+                  : type === 'scene'
+                    ? '例：霓虹后巷 / 旧书店'
+                    : '例：烧焦的胶片 / 匿名短信'
+              }
+              className={cn('studio-input text-sm', error && '!border-rose-500/60')}
+            />
+            {error ? <p className="mt-1 text-[11px] text-rose-300">{error}</p> : null}
+          </label>
+
+          <label className="block">
+            <span className="studio-label">简介</span>
+            <textarea
+              value={summary}
+              onChange={(event) => setSummary(event.target.value)}
+              rows={2}
+              placeholder="一句话概括身份、性格或视觉特征…"
+              className="studio-input resize-none text-xs leading-5"
+            />
+          </label>
+
+          <label className="block">
+            <span className="studio-label">外观一致性提示词 appearancePrompt</span>
+            <textarea
+              value={appearancePrompt}
+              onChange={(event) => setAppearancePrompt(event.target.value)}
+              rows={3}
+              placeholder="详细描述脸型、发型、服装材质、配色与标志性特征，用于编译每一镜的定妆提示词…"
+              className="studio-input resize-y text-xs leading-5"
+            />
+          </label>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block">
+              <span className="studio-label">Consistency Seed</span>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={consistencySeed}
+                  onChange={(event) => setConsistencySeed(event.target.value)}
+                  className="studio-input timecode text-[11px]"
+                />
+                <button
+                  type="button"
+                  onClick={() => setConsistencySeed(generateConsistencySeed())}
+                  className="btn btn-secondary btn-sm !px-2"
+                  title="随机生成一致性 Seed"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </label>
+            <label className="block">
+              <span className="studio-label">标签（逗号分隔）</span>
+              <input
+                type="text"
+                value={tagsText}
+                onChange={(event) => setTagsText(event.target.value)}
+                placeholder="主角，雨夜，黑伞"
+                className="studio-input text-xs"
+              />
+            </label>
+          </div>
+
+          {type === 'character' ? (
+            <label className="block">
+              <span className="studio-label">专属音色配置 voiceProfile</span>
+              <input
+                type="text"
+                value={voiceProfile}
+                onChange={(event) => setVoiceProfile(event.target.value)}
+                placeholder="例：低沉克制女声，语速偏慢，尾音略带沙哑"
+                className="studio-input text-xs"
+              />
+            </label>
+          ) : null}
+        </div>
+
+        <div className="flex items-center justify-between gap-3 border-t border-studio-border/80 bg-black/20 px-5 py-3.5">
+          <span className="hidden text-[10px] text-slate-600 sm:block">
+            创建后可在详情中上传参考图、多套衣橱造型与生成定妆视觉卡。
+          </span>
+          <div className="ml-auto flex items-center gap-2">
+            <button type="button" onClick={onClose} disabled={busy} className="btn btn-secondary btn-sm">
+              取消
+            </button>
+            <button type="submit" disabled={busy} className="btn btn-primary btn-sm">
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Plus className="h-3.5 w-3.5" />
+              )}
+              {busy ? '创建中…' : '创建资产'}
+            </button>
+          </div>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Asset Editor Drawer                                                        */
+/* -------------------------------------------------------------------------- */
+
+function AssetEditorDrawer({
+  asset,
+  refCount,
+  onClose,
+}: {
+  asset: Asset;
+  refCount: number;
+  onClose: () => void;
+}) {
+  const identity = useStudioStore((state) => state.identity);
+  const locks = useStudioStore((state) => state.locks);
+  const peers = useStudioStore((state) => state.peers);
+  const wsStatus = useStudioStore((state) => state.wsStatus);
+  const acquireLock = useStudioStore((state) => state.acquireLock);
+  const releaseLock = useStudioStore((state) => state.releaseLock);
+  const setActiveEntity = useStudioStore((state) => state.setActiveEntity);
+  const clearActiveEntity = useStudioStore((state) => state.clearActiveEntity);
+  const updateAsset = useStudioStore((state) => state.updateAsset);
+  const deleteAsset = useStudioStore((state) => state.deleteAsset);
+  const generateAssetImage = useStudioStore((state) => state.generateAssetImage);
+  const uploadFile = useStudioStore((state) => state.uploadFile);
+  const pushToast = useStudioStore((state) => state.pushToast);
+
+  const [draft, setDraft] = useState<AssetDraft>(() => makeDraft(asset));
+  const [saving, setSaving] = useState(false);
+  const [generating, setGenerating] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [formError, setFormError] = useState('');
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    acquireLock('asset', asset.id);
+    setActiveEntity('asset', asset.id);
+    return () => {
+      releaseLock('asset', asset.id);
+      clearActiveEntity('asset', asset.id);
+    };
+  }, [asset.id, acquireLock, releaseLock, setActiveEntity, clearActiveEntity]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !saving && !generating && !uploading) onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onClose, saving, generating, uploading]);
+
+  const lock =
+    locks.find(
+      (item) =>
+        item.entityType === 'asset' &&
+        item.entityId === asset.id &&
+        item.clientId !== identity.clientId,
+    ) ?? null;
+  const lockedByOther = Boolean(lock);
+  const viewers = peers.filter(
+    (peer) =>
+      peer.clientId !== identity.clientId &&
+      peer.activeEntityType === 'asset' &&
+      peer.activeEntityId === asset.id,
+  );
+  const style = TYPE_STYLE[draft.type];
+  const Icon = style.icon;
+
+  const dirty = useMemo(() => {
+    const base = makeDraft(asset);
+    return (
+      base.type !== draft.type ||
+      base.name !== draft.name ||
+      base.summary !== draft.summary ||
+      base.appearancePrompt !== draft.appearancePrompt ||
+      base.consistencySeed !== draft.consistencySeed ||
+      base.voiceProfile !== draft.voiceProfile ||
+      base.referenceImageUrl !== draft.referenceImageUrl ||
+      base.tagsText !== draft.tagsText ||
+      base.wardrobes.length !== draft.wardrobes.length ||
+      base.wardrobes.some((item, index) => {
+        const next = draft.wardrobes[index];
+        return (
+          !next ||
+          item.id !== next.id ||
+          item.name !== next.name ||
+          item.description !== next.description ||
+          item.imageUrl !== next.imageUrl
+        );
+      })
+    );
+  }, [asset, draft]);
+
+  const patchDraft = (patch: Partial<AssetDraft>) => {
+    setDraft((current) => ({ ...current, ...patch }));
+    if (formError) setFormError('');
+  };
+
+  const handleGenerate = async () => {
+    if (lockedByOther) {
+      pushToast({ tone: 'warning', message: '资产正被其他成员编辑，无法生成定妆视觉卡' });
+      return;
+    }
+    setGenerating(true);
+    const updated = await generateAssetImage(asset.id);
+    setGenerating(false);
+    if (updated) {
+      patchDraft({ referenceImageUrl: updated.referenceImageUrl });
+    }
+  };
+
+  const handleUpload = async (file: File | undefined) => {
+    if (!file) return;
+    if (lockedByOther) {
+      pushToast({ tone: 'warning', message: '资产正被其他成员编辑，无法上传参考图' });
+      return;
+    }
+    setUploading(true);
+    const uploaded = await uploadFile(file);
+    if (uploaded) {
+      patchDraft({ referenceImageUrl: uploaded.url });
+      const updated = await updateAsset(
+        asset.id,
+        { referenceImageUrl: uploaded.url },
+        { silent: true },
+      );
+      if (updated) {
+        pushToast({ tone: 'success', message: '参考图已上传并保存到资产' });
+      }
+    }
+    setUploading(false);
+  };
+
+  const handleTakeover = () => {
+    if (identity.role !== 'director') {
+      pushToast({ tone: 'warning', message: '仅导演角色可强制接管资产编辑权。' });
+      return;
+    }
+    const sent = acquireLock('asset', asset.id, true);
+    if (!sent) {
+      pushToast({ tone: 'warning', message: '实时协作未连接，无法接管编辑锁。' });
+    }
+  };
+
+  const addWardrobe = () => {
+    setDraft((current) => ({
+      ...current,
+      wardrobes: [
+        ...current.wardrobes,
+        { key: makeId('wardrobe'), name: '', description: '', imageUrl: '' },
+      ],
+    }));
+  };
+
+  const patchWardrobe = (key: string, patch: Partial<WardrobeDraft>) => {
+    setDraft((current) => ({
+      ...current,
+      wardrobes: current.wardrobes.map((item) =>
+        item.key === key ? { ...item, ...patch } : item,
+      ),
+    }));
+  };
+
+  const removeWardrobe = (key: string) => {
+    setDraft((current) => ({
+      ...current,
+      wardrobes: current.wardrobes.filter((item) => item.key !== key),
+    }));
+  };
+
+  const handleSave = async () => {
+    if (lockedByOther) {
+      setFormError('该资产正被其他成员锁定，请等待释放或由导演强制接管。');
+      return;
+    }
+    const name = draft.name.trim();
+    if (!name) {
+      setFormError('必须填写资产名称');
+      return;
+    }
+    const wardrobes: WardrobeItemInput[] = [];
+    for (let i = 0; i < draft.wardrobes.length; i += 1) {
+      const item = draft.wardrobes[i];
+      const itemName = item.name.trim();
+      if (!itemName && !item.description.trim() && !item.imageUrl.trim()) continue;
+      if (!itemName) {
+        setFormError(`第 ${i + 1} 套衣橱造型缺少名称`);
+        return;
+      }
+      wardrobes.push({
+        ...(item.id ? { id: item.id } : {}),
+        name: itemName,
+        description: item.description.trim(),
+        ...(item.imageUrl.trim() ? { imageUrl: item.imageUrl.trim() } : {}),
+      });
+    }
+    const tags = Array.from(
+      new Set(
+        draft.tagsText
+          .split(/[,，]/)
+          .map((item) => item.trim())
+          .filter(Boolean),
+      ),
+    );
+    const payload: UpdateAssetInput = {
+      type: draft.type,
+      name,
+      summary: draft.summary.trim(),
+      appearancePrompt: draft.appearancePrompt.trim(),
+      consistencySeed: draft.consistencySeed.trim(),
+      voiceProfile: draft.type === 'character' ? draft.voiceProfile.trim() : '',
+      referenceImageUrl: draft.referenceImageUrl.trim(),
+      wardrobes,
+      tags,
+    };
+    setFormError('');
+    setSaving(true);
+    const updated = await updateAsset(asset.id, payload);
+    setSaving(false);
+    if (updated) {
+      setDraft(makeDraft(updated));
+    }
+  };
+
+  const handleDelete = async () => {
+    setDeleting(true);
+    const ok = await deleteAsset(asset.id);
+    setDeleting(false);
+    if (ok) onClose();
+  };
+
+  const preview = draft.referenceImageUrl || asset.referenceImageUrl;
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[3px]"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !saving && !generating && !uploading) {
+          onClose();
+        }
+      }}
+    >
+      <aside
+        className="drawer-panel flex h-full w-[min(620px,100vw)] flex-col"
+        role="dialog"
+        aria-modal="true"
+        aria-label={`编辑资产 ${asset.name}`}
+      >
+        {/* Drawer header */}
+        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-studio-border/80 px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div
+              className={cn(
+                'flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border',
+                style.badge,
+              )}
+            >
+              <Icon className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="eyebrow flex items-center gap-2">
+                <span>Asset Inspector</span>
+                <span className="timecode text-[9px] text-slate-600">v{refCount} refs</span>
+              </div>
+              <h2 className="truncate text-base font-bold text-white">{asset.name}</h2>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {dirty ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/45 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                未保存
+              </span>
+            ) : null}
+            <button
+              type="button"
+              onClick={onClose}
+              className="rounded-lg border border-studio-border bg-studio-panel/70 p-1.5 text-slate-400 hover:text-white"
+              aria-label="关闭资产详情"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </header>
+
+        {/* Drawer body */}
+        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+          {lock ? (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2"
+              style={{
+                borderColor: `${lock.holderColor}66`,
+                backgroundColor: `${lock.holderColor}14`,
+              }}
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <span className="live-dot" style={{ backgroundColor: lock.holderColor }} />
+                <span
+                  className="truncate text-xs font-semibold"
+                  style={{ color: lock.holderColor }}
+                >
+                  {roleLabel(lock.holderRole)}·{lock.holderName} 正在编辑此资产
+                </span>
+                <span className="hidden text-[10px] text-slate-400 sm:inline">
+                  · 字段已锁定为只读
+                </span>
+              </div>
+              {identity.role === 'director' ? (
+                <button type="button" onClick={handleTakeover} className="btn btn-secondary btn-xs">
+                  <LockOpen className="h-3 w-3 text-amber-300" />
+                  导演强制接管
+                </button>
+              ) : (
+                <span className="rounded-full border border-studio-border bg-black/25 px-2 py-0.5 text-[10px] text-slate-400">
+                  仅导演可强制接管
+                </span>
+              )}
+            </div>
+          ) : wsStatus !== 'connected' ? (
+            <div className="flex items-center gap-2 rounded-xl border border-studio-border-soft bg-black/20 px-3 py-2 text-[11px] text-slate-400">
+              <Lock className="h-3.5 w-3.5 text-slate-500" />
+              离线编辑模式：保存将直接写入本机服务，但不会占用协作软锁。
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/25 bg-emerald-400/[0.05] px-3 py-2 text-[11px] text-emerald-200/90">
+              <span className="flex items-center gap-1.5">
+                <Lock className="h-3.5 w-3.5" />
+                已申请资产软锁，你的编辑会实时同步给剧组
+              </span>
+              {viewers.length > 0 ? (
+                <span className="flex items-center gap-1 text-slate-400">
+                  <Users className="h-3 w-3" />
+                  {viewers.map((peer) => `${roleLabel(peer.role)}·${peer.name}`).join('、')} 正在查看
+                </span>
+              ) : null}
+            </div>
+          )}
+
+          {/* Preview */}
+          <div className="relative overflow-hidden rounded-2xl border border-studio-border bg-studio-bg">
+            <div className="relative aspect-[16/9] w-full">
+              {preview ? (
+                <img
+                  src={preview}
+                  alt={asset.name}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <div
+                  className={cn(
+                    'flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br',
+                    style.gradient,
+                  )}
+                >
+                  <div className="film-strip pointer-events-none absolute inset-0 opacity-40" />
+                  <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-white/10 bg-black/35">
+                    <Icon className={cn('h-8 w-8', style.accent)} />
+                  </div>
+                  <span className="text-[11px] text-slate-400">
+                    尚未生成定妆预览图，点击下方按钮生成或上传
+                  </span>
+                </div>
+              )}
+              <div className="absolute top-3 left-3 flex items-center gap-1.5">
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold backdrop-blur',
+                    style.badge,
+                  )}
+                >
+                  <Icon className="h-3 w-3" />
+                  {assetTypeLabel(asset.type)}
+                </span>
+                {draft.referenceImageUrl ? (
+                  <span className="rounded-full border border-emerald-400/35 bg-black/45 px-2 py-0.5 text-[10px] text-emerald-200 backdrop-blur">
+                    参考图已就绪
+                  </span>
+                ) : null}
+              </div>
+              <div className="absolute right-3 bottom-3 flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleGenerate()}
+                  disabled={generating || uploading || lockedByOther}
+                  className="btn btn-primary btn-xs !shadow-lg backdrop-blur"
+                  title="调用图像引擎生成定妆视觉卡"
+                >
+                  {generating ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Wand2 className="h-3 w-3" />
+                  )}
+                  {generating ? '定妆生成中…' : '生成定妆视觉卡'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={generating || uploading || lockedByOther}
+                  className="btn btn-secondary btn-xs backdrop-blur"
+                  title="上传本地参考图"
+                >
+                  {uploading ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Upload className="h-3 w-3" />
+                  )}
+                  {uploading ? '上传中…' : '本地上传参考图'}
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = '';
+                    void handleUpload(file);
+                  }}
+                />
+              </div>
+            </div>
+          </div>
+
+          {/* Basic fields */}
+          <section className="panel-inset space-y-3 p-3.5">
+            <div className="flex items-center justify-between">
+              <h3 className="section-heading">
+                <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                基础定妆信息
+              </h3>
+              <span className="text-[10px] text-slate-600">
+                更新于 {formatRelativeTime(asset.updatedAt)}
+              </span>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-[1fr_130px]">
+              <label className="block">
+                <span className="studio-label !text-[10px]">资产名称</span>
+                <input
+                  type="text"
+                  value={draft.name}
+                  onChange={(event) => patchDraft({ name: event.target.value })}
+                  disabled={lockedByOther}
+                  className="studio-input text-sm"
+                />
+              </label>
+              <label className="block">
+                <span className="studio-label !text-[10px]">资产类型</span>
+                <select
+                  value={draft.type}
+                  onChange={(event) => patchDraft({ type: event.target.value as AssetType })}
+                  disabled={lockedByOther}
+                  className="studio-input text-xs"
+                >
+                  {ASSET_TYPES.map((meta) => (
+                    <option key={meta.value} value={meta.value}>
+                      {meta.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+
+            <label className="block">
+              <span className="studio-label !text-[10px]">简介 Summary</span>
+              <textarea
+                value={draft.summary}
+                onChange={(event) => patchDraft({ summary: event.target.value })}
+                disabled={lockedByOther}
+                rows={2}
+                className="studio-input resize-none text-xs leading-5"
+              />
+            </label>
+
+            <label className="block">
+              <span className="studio-label !text-[10px]">
+                外观一致性提示词 appearancePrompt
+              </span>
+              <textarea
+                value={draft.appearancePrompt}
+                onChange={(event) => patchDraft({ appearancePrompt: event.target.value })}
+                disabled={lockedByOther}
+                rows={3}
+                placeholder="描述演员/角色定妆细节、服装材质、光线与标志性特征…"
+                className="studio-input resize-y text-xs leading-5"
+              />
+            </label>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="studio-label !text-[10px]">Consistency Seed</span>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={draft.consistencySeed}
+                    onChange={(event) => patchDraft({ consistencySeed: event.target.value })}
+                    disabled={lockedByOther}
+                    className="studio-input timecode text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => patchDraft({ consistencySeed: generateConsistencySeed() })}
+                    disabled={lockedByOther}
+                    className="btn btn-secondary btn-sm !px-2"
+                    title="随机生成新的 Consistency Seed"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </label>
+              <label className="block">
+                <span className="studio-label !text-[10px]">标签（逗号分隔）</span>
+                <input
+                  type="text"
+                  value={draft.tagsText}
+                  onChange={(event) => patchDraft({ tagsText: event.target.value })}
+                  disabled={lockedByOther}
+                  placeholder="主角，雨夜，黑伞"
+                  className="studio-input text-xs"
+                />
+              </label>
+            </div>
+
+            {draft.type === 'character' ? (
+              <label className="block">
+                <span className="studio-label !text-[10px] flex items-center gap-1.5">
+                  <Mic className="h-3 w-3 text-cyan-300" />
+                  角色专属音色配置 voiceProfile
+                </span>
+                <input
+                  type="text"
+                  value={draft.voiceProfile}
+                  onChange={(event) => patchDraft({ voiceProfile: event.target.value })}
+                  disabled={lockedByOther}
+                  placeholder="例：低沉克制女声，语速偏慢，尾音略带沙哑"
+                  className="studio-input text-xs"
+                />
+                <p className="mt-1 text-[10px] text-slate-600">
+                  用于镜头对白配音生成，自动匹配角色音色与情绪。
+                </p>
+              </label>
+            ) : null}
+          </section>
+
+          {/* Wardrobes */}
+          <section className="panel-inset space-y-3 p-3.5">
+            <div className="flex items-center justify-between">
+              <h3 className="section-heading">
+                <Shirt className="h-3.5 w-3.5 text-violet-300" />
+                多套衣橱造型 Wardrobes
+                <span className="timecode rounded bg-black/30 px-1.5 text-[10px] font-normal text-slate-400">
+                  {draft.wardrobes.length}
+                </span>
+              </h3>
+              <button
+                type="button"
+                onClick={addWardrobe}
+                disabled={lockedByOther}
+                className="btn btn-secondary btn-xs"
+              >
+                <Plus className="h-3 w-3" />
+                添加造型
+              </button>
+            </div>
+            {draft.wardrobes.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-studio-border px-3 py-4 text-center text-[11px] text-slate-500">
+                还没有衣橱造型。添加不同场次/情绪下的造型（如「雨夜黑风衣」「书店日常装」）。
+              </div>
+            ) : (
+              <div className="space-y-2.5">
+                {draft.wardrobes.map((item, index) => (
+                  <div
+                    key={item.key}
+                    className="rounded-xl border border-studio-border-soft bg-black/25 p-2.5"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="timecode text-[10px] text-slate-500">
+                        LOOK {String(index + 1).padStart(2, '0')}
+                      </span>
+                      <input
+                        type="text"
+                        value={item.name}
+                        onChange={(event) => patchWardrobe(item.key, { name: event.target.value })}
+                        disabled={lockedByOther}
+                        placeholder="造型名称（如：雨夜黑风衣）"
+                        className="studio-input !flex-1 !py-1 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeWardrobe(item.key)}
+                        disabled={lockedByOther}
+                        className="rounded-lg border border-studio-border p-1.5 text-slate-500 transition hover:border-rose-400/40 hover:text-rose-300 disabled:opacity-40"
+                        title="删除该造型"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                    <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                      <input
+                        type="text"
+                        value={item.description}
+                        onChange={(event) =>
+                          patchWardrobe(item.key, { description: event.target.value })
+                        }
+                        disabled={lockedByOther}
+                        placeholder="造型描述（材质 / 配色 / 配饰）"
+                        className="studio-input !py-1 text-xs"
+                      />
+                      <input
+                        type="text"
+                        value={item.imageUrl}
+                        onChange={(event) =>
+                          patchWardrobe(item.key, { imageUrl: event.target.value })
+                        }
+                        disabled={lockedByOther}
+                        placeholder="造型图 URL（可选）"
+                        className="studio-input !py-1 text-[11px]"
+                      />
+                    </div>
+                    {item.imageUrl.trim() ? (
+                      <img
+                        src={item.imageUrl.trim()}
+                        alt={item.name || '造型图'}
+                        className="mt-2 h-20 w-full rounded-lg border border-studio-border object-cover"
+                      />
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+
+          {formError ? (
+            <div className="flex items-center gap-2 rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              {formError}
+            </div>
+          ) : null}
+
+          <div className="flex items-center gap-2 rounded-xl border border-studio-border-soft bg-black/20 px-3 py-2 text-[10px] text-slate-500">
+            <Clapperboard className="h-3.5 w-3.5 shrink-0 text-slate-500" />
+            被引用镜头：<span className="timecode font-semibold text-slate-300">{refCount}</span>
+            <span className="mx-1">·</span>
+            <ImageIcon className="h-3 w-3" />
+            Consistency Seed 会随绑定关系写入每一镜编译提示词。
+          </div>
+        </div>
+
+        {/* Drawer footer */}
+        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-studio-border/80 bg-black/25 px-5 py-3.5">
+          {confirmDelete ? (
+            <div className="flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-rose-500/10 px-2 py-1">
+              <span className="text-[11px] font-semibold text-rose-200">确认删除该资产？</span>
+              <button
+                type="button"
+                onClick={() => void handleDelete()}
+                disabled={deleting}
+                className="rounded bg-rose-500/85 px-2 py-0.5 text-[10px] font-bold text-white hover:bg-rose-500"
+              >
+                {deleting ? '删除中…' : '确认'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                disabled={deleting}
+                className="rounded bg-black/30 px-2 py-0.5 text-[10px] text-slate-300 hover:text-white"
+              >
+                取消
+              </button>
+            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => setConfirmDelete(true)}
+              disabled={deleting || saving}
+              className="btn btn-ghost btn-xs text-slate-500 hover:!text-rose-300"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              删除资产
+            </button>
+          )}
+
+          <div className="ml-auto flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setDraft(makeDraft(asset))}
+              disabled={!dirty || saving || lockedByOther}
+              className="btn btn-secondary btn-sm"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              还原
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSave()}
+              disabled={saving || lockedByOther || !dirty}
+              className="btn btn-primary btn-sm"
+            >
+              {saving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              {saving ? '保存中…' : '保存资产设定'}
+            </button>
+          </div>
+        </footer>
+      </aside>
+    </div>
+  );
+}
