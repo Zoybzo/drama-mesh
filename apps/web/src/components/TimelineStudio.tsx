@@ -1,0 +1,1730 @@
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clapperboard,
+  Download,
+  FileText,
+  Film,
+  Loader2,
+  Lock,
+  LockOpen,
+  Mic,
+  Pause,
+  Play,
+  Printer,
+  RefreshCw,
+  Table2,
+  Video,
+  Volume2,
+} from 'lucide-react';
+import { formatTimecode, type Shot } from '@drama-mesh/shared';
+import { api } from '../lib/api';
+import { useStudioStore } from '../store/useStudioStore';
+import {
+  STATUS_UI,
+  aspectShortLabel,
+  cameraMoveLabel,
+  cn,
+  formatRulerTick,
+  formatShortDuration,
+  roleLabel,
+  shotSizeLabel,
+  shotStatusLabel,
+} from '../lib/ui';
+
+function pad2(value: number): string {
+  return String(Math.max(0, value)).padStart(2, '0');
+}
+
+function clampDuration(value: number): number {
+  const safe = Number.isFinite(value) ? value : 4;
+  return Math.round(Math.min(120, Math.max(0.5, safe)) * 10) / 10;
+}
+
+/** Deterministic decorative waveform heights (percent) for a given seed. */
+function waveformBars(seed: string, count: number): number[] {
+  let hash = 2166136261;
+  for (const char of seed) {
+    hash ^= char.charCodeAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  const bars: number[] = [];
+  for (let index = 0; index < count; index += 1) {
+    hash = (Math.imul(hash, 1664525) + 1013904223) >>> 0;
+    const envelope = 0.55 + 0.45 * Math.sin((index / count) * Math.PI);
+    const raw = 22 + ((hash >>> 16) % 78);
+    bars.push(Math.round(raw * envelope));
+  }
+  return bars;
+}
+
+export default function TimelineStudio() {
+  const bundle = useStudioStore((state) => state.bundle);
+  const activeEpisodeId = useStudioStore((state) => state.activeEpisodeId);
+  const identity = useStudioStore((state) => state.identity);
+  const locks = useStudioStore((state) => state.locks);
+  const renderJob = useStudioStore((state) => state.renderJob);
+
+  const setActiveEpisodeId = useStudioStore((state) => state.setActiveEpisodeId);
+  const selectShot = useStudioStore((state) => state.selectShot);
+  const setActiveTab = useStudioStore((state) => state.setActiveTab);
+  const updateShot = useStudioStore((state) => state.updateShot);
+  const updateEpisode = useStudioStore((state) => state.updateEpisode);
+  const startEpisodeMp4Export = useStudioStore(
+    (state) => state.startEpisodeMp4Export,
+  );
+  const refreshRenderJob = useStudioStore((state) => state.refreshRenderJob);
+  const acquireLock = useStudioStore((state) => state.acquireLock);
+  const releaseLock = useStudioStore((state) => state.releaseLock);
+  const setActiveEntity = useStudioStore((state) => state.setActiveEntity);
+  const clearActiveEntity = useStudioStore((state) => state.clearActiveEntity);
+  const pushToast = useStudioStore((state) => state.pushToast);
+
+  const [playhead, setPlayhead] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [seekNonce, setSeekNonce] = useState(0);
+  const [bgmVolume, setBgmVolume] = useState(0.8);
+  const [durationDraft, setDurationDraft] = useState('');
+  const [savingDuration, setSavingDuration] = useState(false);
+  const [startingExport, setStartingExport] = useState(false);
+  const [exportError, setExportError] = useState('');
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const timelineContentRef = useRef<HTMLDivElement | null>(null);
+  const scrubActiveRef = useRef(false);
+  const heldShotLockRef = useRef<string | null>(null);
+
+  const episode = useMemo(() => {
+    if (!bundle) return null;
+    return (
+      bundle.episodes.find((item) => item.id === activeEpisodeId) ??
+      bundle.episodes[0] ??
+      null
+    );
+  }, [bundle, activeEpisodeId]);
+
+  const project = bundle?.project ?? null;
+
+  const shots = useMemo(() => {
+    if (!bundle || !episode) return [];
+    return bundle.shots
+      .filter((shot) => shot.episodeId === episode.id)
+      .sort((a, b) => a.orderIndex - b.orderIndex || a.id.localeCompare(b.id));
+  }, [bundle, episode]);
+
+  const { starts, totalDuration } = useMemo(() => {
+    let cursor = 0;
+    const list: number[] = [];
+    for (const shot of shots) {
+      list.push(cursor);
+      cursor += Math.max(0.1, shot.durationSec);
+    }
+    return { starts: list, totalDuration: cursor };
+  }, [shots]);
+
+  const assetMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const asset of bundle?.assets ?? []) map.set(asset.id, asset.name);
+    return map;
+  }, [bundle]);
+
+  const waveforms = useMemo(() => {
+    const map = new Map<string, number[]>();
+    for (const shot of shots) map.set(shot.id, waveformBars(shot.id, 28));
+    return map;
+  }, [shots]);
+
+  const bgmBars = useMemo(() => waveformBars('dramamesh-bgm', 72), []);
+
+  const locksByShotId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const lock of locks) {
+      if (lock.entityType !== 'shot') continue;
+      if (lock.clientId === identity.clientId) continue;
+      map.set(lock.entityId, lock.holderColor);
+    }
+    return map;
+  }, [locks, identity.clientId]);
+
+  const currentIndex = useMemo(() => {
+    if (shots.length === 0) return -1;
+    let found = 0;
+    for (let index = 0; index < shots.length; index += 1) {
+      if (playhead + 0.0001 >= (starts[index] ?? 0)) found = index;
+    }
+    return found;
+  }, [shots, starts, playhead]);
+
+  const currentShot: Shot | null =
+    currentIndex >= 0 ? shots[currentIndex] ?? null : null;
+  const currentStart = currentIndex >= 0 ? starts[currentIndex] ?? 0 : 0;
+  const speakerName = currentShot?.speakerAssetId
+    ? assetMap.get(currentShot.speakerAssetId) ?? null
+    : null;
+
+  const mp4Job =
+    renderJob &&
+    renderJob.type === 'episode_mp4' &&
+    renderJob.episodeId === episode?.id
+      ? renderJob
+      : null;
+  const exportRunning = Boolean(
+    mp4Job && (mp4Job.status === 'queued' || mp4Job.status === 'running'),
+  );
+
+  const otherLock =
+    currentShot && heldShotLockRef.current !== currentShot.id
+      ? locks.find(
+          (lock) =>
+            lock.entityType === 'shot' &&
+            lock.entityId === currentShot.id &&
+            lock.clientId !== identity.clientId,
+        ) ?? null
+      : null;
+
+  const audioCount = useMemo(
+    () => shots.filter((shot) => Boolean(shot.audioUrl)).length,
+    [shots],
+  );
+  const dialogueCount = useMemo(
+    () => shots.filter((shot) => shot.dialogue.trim().length > 0).length,
+    [shots],
+  );
+
+  const tickStep = useMemo(() => {
+    if (totalDuration <= 12) return 1;
+    if (totalDuration <= 30) return 2;
+    if (totalDuration <= 60) return 5;
+    if (totalDuration <= 180) return 10;
+    return 30;
+  }, [totalDuration]);
+
+  const ticks = useMemo(() => {
+    if (totalDuration <= 0) return [];
+    const list: number[] = [];
+    for (let time = 0; time <= totalDuration + 0.0001; time += tickStep) {
+      const clamped = Math.min(time, totalDuration);
+      const previous = list[list.length - 1];
+      if (previous === undefined || clamped - previous > 0.001) {
+        list.push(clamped);
+      }
+    }
+    if (list.length === 0 || (list[list.length - 1] ?? 0) < totalDuration - 0.001) {
+      list.push(totalDuration);
+    }
+    return list;
+  }, [totalDuration, tickStep]);
+
+  const pxPerSecond =
+    totalDuration > 0 ? Math.max(28, Math.min(84, 760 / totalDuration)) : 40;
+  const timelineWidth = Math.max(760, Math.ceil(totalDuration * pxPerSecond));
+
+  /* Keep active episode aligned with store */
+  useEffect(() => {
+    if (episode && episode.id !== activeEpisodeId) {
+      setActiveEpisodeId(episode.id);
+    }
+  }, [episode, activeEpisodeId, setActiveEpisodeId]);
+
+  /* Sync BGM volume from episode */
+  useEffect(() => {
+    if (episode) setBgmVolume(episode.bgmVolume);
+  }, [episode?.id, episode?.bgmVolume]);
+
+  /* Sync duration draft with current shot */
+  useEffect(() => {
+    if (currentShot) {
+      setDurationDraft(String(currentShot.durationSec));
+    } else {
+      setDurationDraft('');
+    }
+  }, [currentShot?.id, currentShot?.durationSec]);
+
+  /* Clamp playhead / stop when timeline empties */
+  useEffect(() => {
+    if (totalDuration <= 0) {
+      setPlayhead(0);
+      setIsPlaying(false);
+      return;
+    }
+    setPlayhead((previous) => Math.min(previous, totalDuration));
+  }, [totalDuration]);
+
+  /* requestAnimationFrame previsualization playback */
+  useEffect(() => {
+    if (!isPlaying || totalDuration <= 0) return undefined;
+    let raf = 0;
+    let last = performance.now();
+    const tick = (now: number) => {
+      const delta = Math.min(0.25, Math.max(0, (now - last) / 1000));
+      last = now;
+      setPlayhead((previous) => Math.min(totalDuration, previous + delta));
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [isPlaying, totalDuration]);
+
+  /* Stop at end of episode */
+  useEffect(() => {
+    if (isPlaying && totalDuration > 0 && playhead >= totalDuration - 0.005) {
+      setIsPlaying(false);
+    }
+  }, [isPlaying, playhead, totalDuration]);
+
+  /* Sync HTMLMediaElement playback to playhead / current shot */
+  useEffect(() => {
+    const offset = Math.max(0, playhead - currentStart);
+    const applyMedia = (element: HTMLMediaElement | null) => {
+      if (!element) return;
+      try {
+        const mediaDuration = Number.isFinite(element.duration) ? element.duration : null;
+        const target =
+          mediaDuration && mediaDuration > 0
+            ? Math.min(offset, Math.max(0, mediaDuration - 0.05))
+            : offset;
+        if (Math.abs(element.currentTime - target) > 0.08) {
+          element.currentTime = target;
+        }
+        if (isPlaying) {
+          void element.play().catch(() => {
+            /* autoplay may be blocked; preview timeline still runs */
+          });
+        } else {
+          element.pause();
+        }
+      } catch {
+        /* media metadata may not be ready yet */
+      }
+    };
+    applyMedia(videoRef.current);
+    applyMedia(audioRef.current);
+    // playhead/currentStart are read intentionally at the moment playback or seek state changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    isPlaying,
+    currentShot?.id,
+    currentShot?.videoUrl,
+    currentShot?.audioUrl,
+    seekNonce,
+  ]);
+
+  /* Poll active MP4 render job as fallback to WS progress */
+  useEffect(() => {
+    if (!mp4Job || (mp4Job.status !== 'queued' && mp4Job.status !== 'running')) {
+      return undefined;
+    }
+    const timer = window.setTimeout(() => {
+      void refreshRenderJob(mp4Job.id);
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [mp4Job, refreshRenderJob]);
+
+  /* Release any director-takeover lock on unmount / shot change */
+  useEffect(
+    () => () => {
+      const held = heldShotLockRef.current;
+      if (held) {
+        heldShotLockRef.current = null;
+        releaseLock('shot', held);
+        clearActiveEntity('shot', held);
+      }
+    },
+    [releaseLock, clearActiveEntity],
+  );
+
+  useEffect(() => {
+    const held = heldShotLockRef.current;
+    if (held && held !== currentShot?.id) {
+      heldShotLockRef.current = null;
+      releaseLock('shot', held);
+      clearActiveEntity('shot', held);
+    }
+  }, [currentShot?.id, releaseLock, clearActiveEntity]);
+
+  /* If a shot was deleted, keep lock ref clean */
+  useEffect(() => {
+    const held = heldShotLockRef.current;
+    if (held && !shots.some((shot) => shot.id === held)) {
+      heldShotLockRef.current = null;
+      releaseLock('shot', held);
+      clearActiveEntity('shot', held);
+    }
+  }, [shots, releaseLock, clearActiveEntity]);
+
+  const seekTo = (seconds: number) => {
+    if (totalDuration <= 0) {
+      setPlayhead(0);
+      return;
+    }
+    setPlayhead(Math.max(0, Math.min(totalDuration, seconds)));
+    setSeekNonce((value) => value + 1);
+  };
+
+  const togglePlay = () => {
+    if (totalDuration <= 0 || !currentShot) return;
+    if (!isPlaying && playhead >= totalDuration - 0.01) {
+      seekTo(0);
+    }
+    setIsPlaying((value) => !value);
+  };
+
+  const goPrev = () => {
+    if (!currentShot) return;
+    const offset = playhead - currentStart;
+    if (offset > 0.4 || currentIndex === 0) {
+      seekTo(currentStart);
+    } else {
+      const target = Math.max(0, currentIndex - 1);
+      seekTo(starts[target] ?? 0);
+    }
+  };
+
+  const goNext = () => {
+    if (!currentShot) return;
+    if (currentIndex + 1 >= shots.length) {
+      seekTo(totalDuration);
+      setIsPlaying(false);
+      return;
+    }
+    seekTo(starts[currentIndex + 1] ?? totalDuration);
+  };
+
+  const handleClipClick = (start: number) => {
+    if (isPlaying) setIsPlaying(false);
+    seekTo(start);
+  };
+
+  const scrubFromClientX = (clientX: number) => {
+    const element = timelineContentRef.current;
+    if (!element || totalDuration <= 0) return;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    setPlayhead(ratio * totalDuration);
+    setSeekNonce((value) => value + 1);
+  };
+
+  const handleScrubDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0 || totalDuration <= 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (isPlaying) setIsPlaying(false);
+    scrubActiveRef.current = true;
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
+    scrubFromClientX(event.clientX);
+  };
+
+  const handleScrubMove = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!scrubActiveRef.current) return;
+    scrubFromClientX(event.clientX);
+  };
+
+  const handleScrubUp = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!scrubActiveRef.current) return;
+    scrubActiveRef.current = false;
+    try {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const handleTrackDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement | null;
+    if (target?.closest('button, input')) return;
+    handleScrubDown(event);
+  };
+
+  const commitBgmVolume = async (value: number) => {
+    if (!episode) return;
+    const rounded = Math.round(Math.min(1, Math.max(0, value)) * 100) / 100;
+    if (Math.abs(rounded - episode.bgmVolume) < 0.005) return;
+    await updateEpisode(
+      episode.id,
+      { bgmVolume: rounded },
+      { silent: true },
+    );
+    pushToast({
+      tone: 'success',
+      message: `本集氛围音乐音量已调整为 ${Math.round(rounded * 100)}%`,
+    });
+  };
+
+  const adjustDuration = (delta: number) => {
+    if (!currentShot) return;
+    const base = Number.parseFloat(durationDraft);
+    const current = Number.isFinite(base) ? base : currentShot.durationSec;
+    setDurationDraft(String(clampDuration(current + delta)));
+  };
+
+  const parsedDuration = Number.parseFloat(durationDraft);
+  const clampedDraft = Number.isFinite(parsedDuration)
+    ? clampDuration(parsedDuration)
+    : currentShot?.durationSec ?? 0.5;
+  const durationDirty = currentShot
+    ? Math.abs(clampedDraft - currentShot.durationSec) > 0.01
+    : false;
+  const durationRangeMax = currentShot
+    ? Math.max(
+        15,
+        Math.ceil((Math.max(currentShot.durationSec, clampedDraft) + 2) / 5) * 5,
+      )
+    : 15;
+
+  const handleSaveDuration = async () => {
+    if (!currentShot || savingDuration) return;
+    if (otherLock) {
+      pushToast({
+        tone: 'warning',
+        message: '镜头正被其他成员锁定，请等待释放或由导演强制接管。',
+      });
+      return;
+    }
+    if (!Number.isFinite(parsedDuration)) {
+      pushToast({ tone: 'warning', message: '请输入有效的镜头时长（0.5 - 120 秒）。' });
+      return;
+    }
+    if (!durationDirty) {
+      setDurationDraft(String(currentShot.durationSec));
+      return;
+    }
+    setSavingDuration(true);
+    const updated = await updateShot(
+      currentShot.id,
+      { durationSec: clampedDraft },
+      {
+        successMessage: `镜头时长已调整为 ${clampedDraft.toFixed(1)}s，时间轴已实时同步`,
+      },
+    );
+    setSavingDuration(false);
+    if (updated) {
+      setDurationDraft(String(updated.durationSec));
+    }
+  };
+
+  const handleTakeover = () => {
+    if (!currentShot) return;
+    if (identity.role !== 'director') {
+      pushToast({ tone: 'warning', message: '仅导演角色可强制接管镜头编辑权。' });
+      return;
+    }
+    const sent = acquireLock('shot', currentShot.id, true);
+    if (!sent) {
+      pushToast({ tone: 'warning', message: '实时协作未连接，无法接管编辑锁。' });
+      return;
+    }
+    const previous = heldShotLockRef.current;
+    if (previous && previous !== currentShot.id) {
+      releaseLock('shot', previous);
+      clearActiveEntity('shot', previous);
+    }
+    heldShotLockRef.current = currentShot.id;
+    setActiveEntity('shot', currentShot.id);
+  };
+
+  const handleStartExport = async () => {
+    if (!episode || startingExport) return;
+    setExportError('');
+    setStartingExport(true);
+    try {
+      const job = await startEpisodeMp4Export(episode.id);
+      if (!job) {
+        setExportError(
+          '无法启动 FFmpeg 导出任务，请确认服务端已安装 ffmpeg 且实时连接正常。',
+        );
+      }
+    } finally {
+      setStartingExport(false);
+    }
+  };
+
+  if (!bundle || !project || !episode) {
+    return (
+      <div className="flex h-full items-center justify-center p-6">
+        <div className="panel max-w-md p-8 text-center">
+          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+            <Film className="h-6 w-6" />
+          </div>
+          <h2 className="text-base font-bold text-white">暂无可剪辑的剧集</h2>
+          <p className="mt-1.5 text-xs leading-5 text-slate-400">
+            先到「剧本工坊」创建剧集并在「分镜导演台」添加镜头，即可在这里预演、剪辑并合成成片。
+          </p>
+          <button
+            type="button"
+            onClick={() => setActiveTab('script')}
+            className="btn btn-primary btn-sm mt-4"
+          >
+            前往剧本工坊
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  const srtUrl = api.exportUrl(episode.id, 'srt');
+  const csvUrl = api.exportUrl(episode.id, 'shotlist');
+  const htmlUrl = api.exportUrl(episode.id, 'storyboard-html');
+
+  const screenStyle: CSSProperties =
+    project.aspectRatio === '16:9'
+      ? { aspectRatio: '16 / 9', width: 'min(100%, 720px)' }
+      : {
+          aspectRatio: project.aspectRatio === '3:4' ? '3 / 4' : '9 / 16',
+          height: 'clamp(240px, 38vh, 380px)',
+          maxWidth: '100%',
+        };
+
+  const playProgress =
+    totalDuration > 0
+      ? Math.min(100, Math.max(0, (playhead / totalDuration) * 100))
+      : 0;
+  const playheadPercent =
+    totalDuration > 0
+      ? Math.min(100, Math.max(0, (playhead / totalDuration) * 100))
+      : 0;
+
+  return (
+    <div className="h-full overflow-y-auto">
+      <div className="mx-auto max-w-[1520px] space-y-4 px-4 py-4 lg:px-6">
+        {/* Preview monitor */}
+        <section className="panel overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border/70 bg-black/25 px-4 py-2.5">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+                <Film className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="eyebrow">Preview Monitor</div>
+                <div className="text-xs font-bold text-white">实时预演监视器</div>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+              <span className="rounded-md border border-studio-border bg-black/30 px-2 py-1">
+                {aspectShortLabel(project.aspectRatio)}
+              </span>
+              <span className="rounded-md border border-studio-border bg-black/30 px-2 py-1">
+                第 {episode.episodeNumber} 集 · {shots.length} 镜 ·{' '}
+                <span className="timecode text-amber-200/90">
+                  {formatTimecode(totalDuration)}
+                </span>
+              </span>
+            </div>
+          </div>
+
+          <div className="cinema-grid relative flex min-h-[320px] items-center justify-center overflow-hidden bg-[radial-gradient(ellipse_at_50%_0%,rgba(245,158,11,0.10),transparent_55%),linear-gradient(180deg,#06080d,#0a0d14)] px-4 py-5">
+            <div
+              className="relative overflow-hidden rounded-xl border border-amber-400/25 bg-black shadow-[0_0_0_1px_rgba(0,0,0,0.75),0_30px_80px_-30px_rgba(0,0,0,1)]"
+              style={screenStyle}
+            >
+              {currentShot ? (
+                currentShot.videoUrl ? (
+                  <video
+                    ref={videoRef}
+                    key={`${currentShot.id}:${currentShot.videoUrl}`}
+                    src={currentShot.videoUrl}
+                    poster={currentShot.startFrameUrl ?? undefined}
+                    playsInline
+                    muted
+                    preload="metadata"
+                    className="h-full w-full object-cover"
+                  />
+                ) : currentShot.startFrameUrl ? (
+                  <img
+                    src={currentShot.startFrameUrl}
+                    alt={currentShot.title}
+                    className="h-full w-full object-cover"
+                  />
+                ) : (
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[radial-gradient(circle_at_50%_30%,rgba(245,158,11,0.16),transparent_60%),linear-gradient(160deg,#090c13,#151a28)] px-4 text-center text-slate-600">
+                    <Clapperboard className="h-8 w-8 opacity-55" />
+                    <span className="text-[10px] tracking-[0.22em] uppercase">
+                      No Frame
+                    </span>
+                    <span className="line-clamp-2 max-w-[85%] text-[10px] leading-4 text-slate-500">
+                      {currentShot.visualPrompt || currentShot.title}
+                    </span>
+                  </div>
+                )
+              ) : (
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-slate-600">
+                  <Film className="h-8 w-8 opacity-50" />
+                  <span className="text-[11px] text-slate-500">
+                    本集暂无镜头可预演
+                  </span>
+                </div>
+              )}
+
+              {currentShot ? (
+                <>
+                  <div className="pointer-events-none absolute inset-x-0 top-0 h-20 bg-gradient-to-b from-black/80 via-black/30 to-transparent" />
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-32 bg-gradient-to-t from-black/90 via-black/40 to-transparent" />
+
+                  {/* Top HUD */}
+                  <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/35 bg-black/65 px-2 py-1 backdrop-blur-sm">
+                      <span className="timecode text-[10px] font-bold text-amber-200">
+                        SHOT #{pad2(currentIndex + 1)}
+                      </span>
+                    </span>
+                    <span className="rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[10px] font-medium text-slate-200 backdrop-blur-sm">
+                      {shotSizeLabel(currentShot.shotSize)}
+                    </span>
+                    <span className="rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[10px] font-medium text-slate-200 backdrop-blur-sm">
+                      {cameraMoveLabel(currentShot.cameraMove)}
+                    </span>
+                    {currentShot.videoUrl ? (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-cyan-400/35 bg-black/65 px-1.5 py-1 text-[9px] font-semibold text-cyan-200 backdrop-blur-sm">
+                        <Video className="h-2.5 w-2.5" />
+                        视频
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="absolute top-3 right-3 flex items-center gap-1.5">
+                    {isPlaying ? (
+                      <span className="inline-flex items-center gap-1 rounded-md border border-rose-400/40 bg-black/65 px-2 py-1 text-[9px] font-bold tracking-wider text-rose-300 backdrop-blur-sm">
+                        <span className="live-dot bg-rose-400" />
+                        LIVE PREVIEW
+                      </span>
+                    ) : (
+                      <span className="rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[9px] font-semibold text-slate-400 backdrop-blur-sm">
+                        PAUSED
+                      </span>
+                    )}
+                  </div>
+
+                  {/* Subtitle bar */}
+                  {currentShot.dialogue ? (
+                    <div className="pointer-events-none absolute inset-x-0 bottom-9 flex justify-center px-5">
+                      <div className="max-w-[94%] rounded-lg border border-white/10 bg-black/70 px-3 py-1.5 text-center backdrop-blur-sm">
+                        {speakerName ? (
+                          <span className="mr-1 text-[10px] font-bold text-amber-300">
+                            {speakerName}：
+                          </span>
+                        ) : null}
+                        <span className="text-[13px] leading-5 font-semibold text-white">
+                          {currentShot.dialogue}
+                        </span>
+                        {currentShot.emotion ? (
+                          <span className="ml-1.5 text-[9px] text-slate-400">
+                            （{currentShot.emotion}）
+                          </span>
+                        ) : null}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  <div className="pointer-events-none absolute bottom-2.5 left-3 max-w-[48%]">
+                    <span className="block truncate text-[10px] text-slate-300/90">
+                      {currentShot.title}
+                    </span>
+                  </div>
+                  <div className="pointer-events-none absolute right-3 bottom-2.5">
+                    <span className="timecode rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200">
+                      {formatTimecode(playhead)} / {formatTimecode(totalDuration)}
+                    </span>
+                  </div>
+                </>
+              ) : null}
+
+              {currentShot?.audioUrl ? (
+                <audio
+                  ref={audioRef}
+                  key={`${currentShot.id}:${currentShot.audioUrl}`}
+                  src={currentShot.audioUrl}
+                  preload="auto"
+                  className="hidden"
+                />
+              ) : null}
+            </div>
+          </div>
+
+          {/* Transport controls */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-studio-border/70 bg-black/30 px-4 py-3">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={goPrev}
+                disabled={!currentShot}
+                className="btn btn-secondary btn-sm !px-2.5"
+                title="上一镜"
+                aria-label="上一镜"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={togglePlay}
+                disabled={!currentShot || totalDuration <= 0}
+                className="btn btn-primary btn-sm min-w-[104px] justify-center"
+              >
+                {isPlaying ? (
+                  <Pause className="h-3.5 w-3.5" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                {isPlaying ? '暂停预演' : '播放本集'}
+              </button>
+              <button
+                type="button"
+                onClick={goNext}
+                disabled={!currentShot}
+                className="btn btn-secondary btn-sm !px-2.5"
+                title="下一镜"
+                aria-label="下一镜"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex min-w-[220px] flex-1 items-center justify-center gap-3">
+              <span className="timecode text-sm font-bold text-amber-200">
+                {formatTimecode(playhead)}
+              </span>
+              <div
+                className="relative h-2 max-w-[420px] flex-1 cursor-pointer overflow-hidden rounded-full bg-black/60 ring-1 ring-studio-border/80"
+                onClick={(event) => {
+                  const rect = event.currentTarget.getBoundingClientRect();
+                  if (rect.width <= 0 || totalDuration <= 0) return;
+                  const ratio = Math.min(
+                    1,
+                    Math.max(0, (event.clientX - rect.left) / rect.width),
+                  );
+                  if (isPlaying) setIsPlaying(false);
+                  seekTo(ratio * totalDuration);
+                }}
+                role="slider"
+                aria-label="预演进度"
+                aria-valuemin={0}
+                aria-valuemax={Math.round(totalDuration * 10) / 10}
+                aria-valuenow={Math.round(playhead * 10) / 10}
+                tabIndex={0}
+                onKeyDown={(event) => {
+                  if (event.key === 'ArrowLeft') {
+                    event.preventDefault();
+                    seekTo(playhead - 0.5);
+                  } else if (event.key === 'ArrowRight') {
+                    event.preventDefault();
+                    seekTo(playhead + 0.5);
+                  }
+                }}
+              >
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-amber-500 to-amber-300 transition-[width] duration-75"
+                  style={{ width: `${playProgress}%` }}
+                />
+                <span
+                  className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-amber-200 bg-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.7)]"
+                  style={{ left: `${playProgress}%` }}
+                />
+              </div>
+              <span className="timecode text-xs text-slate-500">
+                {formatTimecode(totalDuration)}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-2 text-[10px] text-slate-500">
+              {currentShot ? (
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-semibold',
+                    STATUS_UI[currentShot.status].badge,
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'h-1.5 w-1.5 rounded-full',
+                      STATUS_UI[currentShot.status].dot,
+                    )}
+                  />
+                  {shotStatusLabel(currentShot.status)}
+                </span>
+              ) : null}
+              <span className="timecode">
+                当前镜 #{currentShot ? pad2(currentIndex + 1) : '--'}
+              </span>
+            </div>
+          </div>
+        </section>
+
+        {/* Timeline + clip adjust */}
+        <div className="grid gap-3 xl:grid-cols-[minmax(0,1fr)_280px]">
+          <section className="panel overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border/70 bg-black/20 px-4 py-2.5">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-cyan-400/25 bg-cyan-400/10 text-cyan-300">
+                  <Clapperboard className="h-4 w-4" />
+                </span>
+                <div>
+                  <div className="eyebrow">Non-Linear Editor</div>
+                  <div className="text-xs font-bold text-white">
+                    多轨非线性时间轴 NLE
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500">
+                <span>点击 / 拖拽红色播放头定位</span>
+                <span className="text-slate-700">·</span>
+                <span>点击 V1 片段定位并微调时长</span>
+              </div>
+            </div>
+
+            <div className="flex">
+              {/* Track labels */}
+              <div className="w-[108px] shrink-0 border-r border-studio-border/80 bg-black/30">
+                <div className="h-7 border-b border-studio-border/70" />
+                <TrackLabel
+                  className="h-[92px]"
+                  icon={<Film className="h-3.5 w-3.5 text-amber-300" />}
+                  title="V1 视频/分镜"
+                  subtitle={`${shots.length} 个镜头`}
+                />
+                <TrackLabel
+                  className="h-[68px]"
+                  icon={<Mic className="h-3.5 w-3.5 text-emerald-300" />}
+                  title="A1 角色配音"
+                  subtitle={`${audioCount} 段配音`}
+                />
+                <TrackLabel
+                  className="h-[56px]"
+                  icon={<Volume2 className="h-3.5 w-3.5 text-violet-300" />}
+                  title="A2 氛围音乐"
+                  subtitle={`音量 ${Math.round(bgmVolume * 100)}%`}
+                />
+                <TrackLabel
+                  className="h-[52px]"
+                  icon={<FileText className="h-3.5 w-3.5 text-cyan-300" />}
+                  title="T1 字幕轨"
+                  subtitle={`${dialogueCount} 段字幕`}
+                />
+              </div>
+
+              {/* Scrollable timeline */}
+              <div className="min-w-0 flex-1 overflow-x-auto">
+                <div
+                  ref={timelineContentRef}
+                  className="relative select-none"
+                  style={{ minWidth: `${timelineWidth}px` }}
+                >
+                  {/* Ruler */}
+                  <div
+                    className="relative h-7 cursor-ew-resize border-b border-studio-border/70 bg-black/30"
+                    onPointerDown={handleScrubDown}
+                    onPointerMove={handleScrubMove}
+                    onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
+                  >
+                    {ticks.map((tick, index) => {
+                      const left =
+                        totalDuration > 0
+                          ? Math.min(100, (tick / totalDuration) * 100)
+                          : 0;
+                      const isLast = index === ticks.length - 1;
+                      return (
+                        <div
+                          key={`${tick}-${index}`}
+                          className="pointer-events-none absolute top-0 bottom-0"
+                          style={{ left: `${left}%` }}
+                        >
+                          <div className="h-2 w-px bg-slate-600/75" />
+                          <span
+                            className={cn(
+                              'timecode absolute top-2 text-[9px] whitespace-nowrap text-slate-500',
+                              isLast && left > 60 ? 'right-1' : 'left-1',
+                            )}
+                          >
+                            {formatRulerTick(tick)}
+                          </span>
+                        </div>
+                      );
+                    })}
+                    {ticks.length === 0 ? (
+                      <span className="absolute top-1.5 left-2 text-[9px] text-slate-600">
+                        00:00
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {/* Vertical grid lines behind tracks */}
+                  <div className="pointer-events-none absolute inset-0 top-7 z-0">
+                    {ticks.map((tick, index) => (
+                      <div
+                        key={`grid-${tick}-${index}`}
+                        className="absolute top-0 bottom-0 w-px bg-white/[0.035]"
+                        style={{
+                          left: `${
+                            totalDuration > 0
+                              ? Math.min(100, (tick / totalDuration) * 100)
+                              : 0
+                          }%`,
+                        }}
+                      />
+                    ))}
+                  </div>
+
+                  {/* V1 video / shot track */}
+                  <div
+                    className="relative z-10 h-[92px] border-b border-studio-border-soft/60 bg-black/20"
+                    onPointerDown={handleTrackDown}
+                    onPointerMove={handleScrubMove}
+                    onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
+                  >
+                    {shots.map((shot, index) => {
+                      const start = starts[index] ?? 0;
+                      const left =
+                        totalDuration > 0 ? (start / totalDuration) * 100 : 0;
+                      const width =
+                        totalDuration > 0
+                          ? (shot.durationSec / totalDuration) * 100
+                          : 0;
+                      const active = currentShot?.id === shot.id;
+                      const lockColor = locksByShotId.get(shot.id);
+                      return (
+                        <button
+                          key={shot.id}
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            handleClipClick(start);
+                          }}
+                          className={cn(
+                            'group absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border text-left transition',
+                            active
+                              ? 'z-20 border-amber-400/80 shadow-[0_0_0_1px_rgba(245,158,11,0.28),0_10px_26px_-12px_rgba(245,158,11,0.55)]'
+                              : 'border-studio-border hover:border-amber-400/50',
+                          )}
+                          style={{
+                            left: `${left}%`,
+                            width: `${width}%`,
+                            ...(lockColor
+                              ? {
+                                  borderColor: `${lockColor}aa`,
+                                  boxShadow: `inset 0 0 0 1px ${lockColor}44`,
+                                }
+                              : {}),
+                          }}
+                          title={`#${pad2(index + 1)} ${shot.title} · ${shotSizeLabel(shot.shotSize)} · ${shot.durationSec.toFixed(1)}s`}
+                        >
+                          {shot.startFrameUrl ? (
+                            <img
+                              src={shot.startFrameUrl}
+                              alt={shot.title}
+                              loading="lazy"
+                              draggable={false}
+                              className="absolute inset-0 h-full w-full object-cover opacity-70 transition group-hover:opacity-90"
+                            />
+                          ) : (
+                            <div className="absolute inset-0 bg-[linear-gradient(150deg,rgba(245,158,11,0.10),rgba(17,21,32,0.9))]" />
+                          )}
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-black/25" />
+                          <div
+                            className={cn(
+                              'absolute inset-x-0 bottom-0 h-0.5',
+                              STATUS_UI[shot.status].accentBar,
+                            )}
+                          />
+                          <div className="relative flex h-full flex-col justify-between p-1.5">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="timecode text-[9px] font-bold text-amber-200">
+                                #{pad2(index + 1)}
+                              </span>
+                              {lockColor ? (
+                                <Lock
+                                  className="h-2.5 w-2.5 shrink-0"
+                                  style={{ color: lockColor }}
+                                />
+                              ) : null}
+                            </div>
+                            <div className="min-w-0">
+                              <div className="truncate text-[10px] leading-3 font-semibold text-white">
+                                {shot.title}
+                              </div>
+                              <div className="mt-0.5 flex items-center gap-1 text-[8px] text-slate-300">
+                                <span className="timecode shrink-0">
+                                  {formatShortDuration(shot.durationSec)}
+                                </span>
+                                <span className="truncate">
+                                  {shotSizeLabel(shot.shotSize)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                    {shots.length === 0 ? (
+                      <div className="flex h-full w-full items-center justify-center text-[10px] text-slate-600">
+                        暂无镜头片段 · 请先在分镜导演台添加镜头
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* A1 voice track */}
+                  <div
+                    className="relative z-10 h-[68px] border-b border-studio-border-soft/60 bg-black/20"
+                    onPointerDown={handleTrackDown}
+                    onPointerMove={handleScrubMove}
+                    onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
+                  >
+                    {shots.map((shot, index) => {
+                      if (!shot.audioUrl) return null;
+                      const start = starts[index] ?? 0;
+                      const left =
+                        totalDuration > 0 ? (start / totalDuration) * 100 : 0;
+                      const width =
+                        totalDuration > 0
+                          ? (shot.durationSec / totalDuration) * 100
+                          : 0;
+                      const bars = waveforms.get(shot.id) ?? [];
+                      const speaker = shot.speakerAssetId
+                        ? assetMap.get(shot.speakerAssetId) ?? '旁白'
+                        : '旁白';
+                      return (
+                        <button
+                          key={`audio-${shot.id}`}
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            handleClipClick(start);
+                          }}
+                          className="group absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-emerald-400/35 bg-emerald-500/[0.08] text-left transition hover:border-emerald-300/70"
+                          style={{ left: `${left}%`, width: `${width}%` }}
+                          title={`配音 · ${speaker}：${shot.dialogue || shot.title}`}
+                        >
+                          <div className="absolute inset-0 flex items-center gap-[1.5px] px-2 opacity-55">
+                            {bars.map((height, barIndex) => (
+                              <span
+                                key={barIndex}
+                                className="min-w-[1px] flex-1 rounded-full bg-emerald-400"
+                                style={{ height: `${height}%` }}
+                              />
+                            ))}
+                          </div>
+                          <div className="relative flex h-full flex-col justify-center px-2">
+                            <span className="inline-flex items-center gap-1 text-[9px] font-semibold text-emerald-200">
+                              <Mic className="h-2.5 w-2.5 shrink-0" />
+                              <span className="truncate">{speaker}</span>
+                            </span>
+                            <span className="truncate text-[9px] text-slate-200">
+                              {shot.dialogue || '（无台词）'}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                    {audioCount === 0 ? (
+                      <div className="flex h-full w-full items-center justify-center text-[10px] text-slate-600">
+                        尚未生成角色配音 · 可在镜头详情抽屉中一键生成
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* A2 BGM track */}
+                  <div
+                    className="relative z-10 flex h-[56px] items-center border-b border-studio-border-soft/60 bg-black/20"
+                    onPointerDown={handleTrackDown}
+                    onPointerMove={handleScrubMove}
+                    onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
+                  >
+                    <div className="absolute inset-x-0 top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-violet-400/25 bg-[linear-gradient(90deg,rgba(139,92,246,0.16),rgba(99,102,241,0.09))]">
+                      <div className="absolute inset-0 flex items-center gap-[2px] px-2 opacity-45">
+                        {bgmBars.map((height, index) => (
+                          <span
+                            key={index}
+                            className="min-w-[1px] flex-1 rounded-full bg-violet-400"
+                            style={{ height: `${height}%` }}
+                          />
+                        ))}
+                      </div>
+                      <div className="relative flex h-full items-center justify-between gap-2 px-2.5">
+                        <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-violet-200">
+                          <Volume2 className="h-3 w-3 shrink-0" />
+                          <span className="truncate">氛围音乐 BGM</span>
+                        </span>
+                        <div
+                          className="flex shrink-0 items-center gap-2"
+                          onPointerDown={(event) => event.stopPropagation()}
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          <input
+                            type="range"
+                            min={0}
+                            max={1}
+                            step={0.05}
+                            value={bgmVolume}
+                            onChange={(event) =>
+                              setBgmVolume(Number(event.target.value))
+                            }
+                            onPointerUp={(event) =>
+                              void commitBgmVolume(
+                                Number((event.target as HTMLInputElement).value),
+                              )
+                            }
+                            onKeyUp={(event) =>
+                              void commitBgmVolume(
+                                Number((event.target as HTMLInputElement).value),
+                              )
+                            }
+                            onBlur={(event) =>
+                              void commitBgmVolume(
+                                Number((event.target as HTMLInputElement).value),
+                              )
+                            }
+                            className="studio-range w-24"
+                            aria-label="A2 氛围音乐音量"
+                          />
+                          <span className="timecode w-8 text-right text-[9px] text-violet-200">
+                            {Math.round(bgmVolume * 100)}%
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* T1 subtitle track */}
+                  <div
+                    className="relative z-10 h-[52px] bg-black/20"
+                    onPointerDown={handleTrackDown}
+                    onPointerMove={handleScrubMove}
+                    onPointerUp={handleScrubUp}
+                    onPointerCancel={handleScrubUp}
+                  >
+                    {shots.map((shot, index) => {
+                      if (!shot.dialogue.trim()) return null;
+                      const start = starts[index] ?? 0;
+                      const left =
+                        totalDuration > 0 ? (start / totalDuration) * 100 : 0;
+                      const width =
+                        totalDuration > 0
+                          ? (shot.durationSec / totalDuration) * 100
+                          : 0;
+                      const speaker = shot.speakerAssetId
+                        ? assetMap.get(shot.speakerAssetId) ?? ''
+                        : '';
+                      return (
+                        <button
+                          key={`sub-${shot.id}`}
+                          type="button"
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            handleClipClick(start);
+                          }}
+                          className="group absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-cyan-400/30 bg-cyan-400/[0.07] px-2 text-left transition hover:border-cyan-300/60"
+                          style={{ left: `${left}%`, width: `${width}%` }}
+                          title={`${speaker ? `${speaker}：` : ''}${shot.dialogue}`}
+                        >
+                          <span className="block truncate text-[9px] leading-4 font-semibold text-cyan-100">
+                            {speaker ? `${speaker}：` : ''}
+                            {shot.dialogue}
+                          </span>
+                          <span className="timecode block text-[8px] text-cyan-300/65">
+                            {formatTimecode(start)} →{' '}
+                            {formatTimecode(start + shot.durationSec)}
+                          </span>
+                        </button>
+                      );
+                    })}
+                    {dialogueCount === 0 ? (
+                      <div className="flex h-full w-full items-center justify-center text-[10px] text-slate-600">
+                        本集暂无对白字幕片段
+                      </div>
+                    ) : null}
+                  </div>
+
+                  {/* Playhead */}
+                  <div
+                    className="pointer-events-none absolute top-0 bottom-0 z-30"
+                    style={{ left: `${playheadPercent}%` }}
+                  >
+                    <div className="absolute top-0 bottom-0 -left-px w-0.5 bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.85)]" />
+                    <button
+                      type="button"
+                      className="pointer-events-auto absolute -top-0.5 -left-[7px] flex h-4 w-3.5 cursor-ew-resize items-center justify-center rounded-b-md bg-rose-400 text-black shadow-[0_2px_10px_rgba(251,113,133,0.75)]"
+                      onPointerDown={handleScrubDown}
+                      onPointerMove={handleScrubMove}
+                      onPointerUp={handleScrubUp}
+                      onPointerCancel={handleScrubUp}
+                      aria-label="拖拽时间轴播放头"
+                      title="拖拽播放头定位"
+                    >
+                      <span className="h-1.5 w-0.5 rounded bg-black/50" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Clip adjust panel */}
+          <aside className="panel flex flex-col gap-3 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <div className="eyebrow">Clip Adjust</div>
+                <h3 className="text-sm font-bold text-white">当前镜头微调</h3>
+              </div>
+              <span className="timecode rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] text-amber-200">
+                #{currentShot ? pad2(currentIndex + 1) : '--'}
+              </span>
+            </div>
+
+            {currentShot ? (
+              <>
+                <div className="rounded-xl border border-studio-border-soft bg-black/25 p-2.5">
+                  <div className="line-clamp-1 text-xs font-bold text-slate-100">
+                    {currentShot.title}
+                  </div>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+                    <span
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full border px-1.5 py-0.5 text-[9px] font-semibold',
+                        STATUS_UI[currentShot.status].badge,
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          'h-1.5 w-1.5 rounded-full',
+                          STATUS_UI[currentShot.status].dot,
+                        )}
+                      />
+                      {shotStatusLabel(currentShot.status)}
+                    </span>
+                    <span className="text-[10px] text-slate-500">
+                      {shotSizeLabel(currentShot.shotSize)} ·{' '}
+                      {cameraMoveLabel(currentShot.cameraMove)}
+                    </span>
+                  </div>
+                  <div className="timecode mt-2 flex items-center justify-between text-[10px] text-slate-400">
+                    <span>{formatTimecode(currentStart)}</span>
+                    <span className="text-slate-600">→</span>
+                    <span>
+                      {formatTimecode(currentStart + currentShot.durationSec)}
+                    </span>
+                  </div>
+                  {currentShot.dialogue ? (
+                    <div className="mt-2 line-clamp-2 border-t border-studio-border-soft pt-2 text-[10px] leading-4 text-slate-400">
+                      “{currentShot.dialogue}”
+                    </div>
+                  ) : null}
+                </div>
+
+                {otherLock ? (
+                  <div
+                    className="rounded-xl border px-2.5 py-2"
+                    style={{
+                      borderColor: `${otherLock.holderColor}55`,
+                      backgroundColor: `${otherLock.holderColor}12`,
+                    }}
+                  >
+                    <div
+                      className="flex items-center gap-1.5 text-[10px] font-semibold"
+                      style={{ color: otherLock.holderColor }}
+                    >
+                      <span
+                        className="live-dot shrink-0"
+                        style={{ backgroundColor: otherLock.holderColor }}
+                      />
+                      <span className="truncate">
+                        {roleLabel(otherLock.holderRole)}·{otherLock.holderName}{' '}
+                        正在编辑
+                      </span>
+                    </div>
+                    <div className="mt-1.5 flex items-center justify-between gap-2">
+                      <span className="text-[9px] text-slate-400">
+                        时长微调已被软锁保护
+                      </span>
+                      {identity.role === 'director' ? (
+                        <button
+                          type="button"
+                          onClick={handleTakeover}
+                          className="btn btn-secondary btn-xs"
+                        >
+                          <LockOpen className="h-3 w-3 text-amber-300" />
+                          强制接管
+                        </button>
+                      ) : (
+                        <span className="text-[9px] text-slate-500">
+                          仅导演可接管
+                        </span>
+                      )}
+                    </div>
+                  </div>
+                ) : null}
+
+                <div>
+                  <span className="studio-label !text-[10px]">
+                    镜头时长（秒）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => adjustDuration(-0.5)}
+                      disabled={
+                        Boolean(otherLock) ||
+                        savingDuration ||
+                        Number(durationDraft) <= 0.5
+                      }
+                      className="btn btn-secondary btn-xs !px-2"
+                      aria-label="时长减少 0.5 秒"
+                    >
+                      −0.5
+                    </button>
+                    <input
+                      type="number"
+                      min={0.5}
+                      max={120}
+                      step={0.5}
+                      value={durationDraft}
+                      onChange={(event) => setDurationDraft(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter') void handleSaveDuration();
+                      }}
+                      disabled={Boolean(otherLock) || savingDuration}
+                      className="studio-input timecode !py-1.5 text-center text-xs"
+                      aria-label="镜头时长秒数"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => adjustDuration(0.5)}
+                      disabled={
+                        Boolean(otherLock) ||
+                        savingDuration ||
+                        Number(durationDraft) >= 120
+                      }
+                      className="btn btn-secondary btn-xs !px-2"
+                      aria-label="时长增加 0.5 秒"
+                    >
+                      +0.5
+                    </button>
+                  </div>
+                  <input
+                    type="range"
+                    min={0.5}
+                    max={durationRangeMax}
+                    step={0.5}
+                    value={Math.min(durationRangeMax, clampedDraft)}
+                    onChange={(event) =>
+                      setDurationDraft(event.target.value)
+                    }
+                    disabled={Boolean(otherLock) || savingDuration}
+                    className="studio-range mt-2 w-full"
+                    aria-label="镜头时长滑块"
+                  />
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => void handleSaveDuration()}
+                  disabled={
+                    !durationDirty || savingDuration || Boolean(otherLock)
+                  }
+                  className="btn btn-primary btn-sm w-full justify-center"
+                >
+                  {savingDuration ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                  )}
+                  {savingDuration ? '保存中…' : '保存时长并同步时间轴'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    selectShot(currentShot.id);
+                    setActiveTab('storyboard');
+                  }}
+                  className="btn btn-secondary btn-sm w-full justify-center"
+                >
+                  <Clapperboard className="h-3.5 w-3.5" />
+                  在分镜导演台查看详情
+                </button>
+
+                <div className="border-t border-studio-border-soft pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="studio-label !mb-0 !text-[10px]">
+                      A2 氛围音乐音量
+                    </span>
+                    <span className="timecode text-[10px] text-violet-200">
+                      {Math.round(bgmVolume * 100)}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={1}
+                    step={0.05}
+                    value={bgmVolume}
+                    onChange={(event) => setBgmVolume(Number(event.target.value))}
+                    onPointerUp={(event) =>
+                      void commitBgmVolume(
+                        Number((event.target as HTMLInputElement).value),
+                      )
+                    }
+                    onKeyUp={(event) =>
+                      void commitBgmVolume(
+                        Number((event.target as HTMLInputElement).value),
+                      )
+                    }
+                    onBlur={(event) =>
+                      void commitBgmVolume(
+                        Number((event.target as HTMLInputElement).value),
+                      )
+                    }
+                    className="studio-range mt-2 w-full"
+                    aria-label="本集氛围音乐音量"
+                  />
+                </div>
+              </>
+            ) : (
+              <p className="rounded-xl border border-dashed border-studio-border px-3 py-5 text-center text-[11px] leading-5 text-slate-500">
+                本集还没有镜头可微调，请先在分镜导演台新增镜头。
+              </p>
+            )}
+          </aside>
+        </div>
+
+        {/* Export panel */}
+        <section className="panel overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border/70 bg-black/20 px-4 py-3">
+            <div className="flex items-center gap-2.5">
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+                <Download className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="eyebrow">Export & Delivery</div>
+                <h2 className="text-sm font-bold text-white">
+                  成片合成与交付导出
+                </h2>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={srtUrl}
+                download
+                className="btn btn-secondary btn-sm"
+                title="下载本集 SRT 字幕文件"
+              >
+                <FileText className="h-3.5 w-3.5" />
+                下载 .srt 字幕
+              </a>
+              <a
+                href={csvUrl}
+                download
+                className="btn btn-secondary btn-sm"
+                title="下载本集 CSV 分镜表"
+              >
+                <Table2 className="h-3.5 w-3.5" />
+                下载 .csv 分镜表
+              </a>
+              <a
+                href={htmlUrl}
+                target="_blank"
+                rel="noreferrer"
+                className="btn btn-secondary btn-sm"
+                title="在新标签页打开可打印的可视化分镜板 HTML"
+              >
+                <Printer className="h-3.5 w-3.5" />
+                打印分镜板 HTML
+              </a>
+              <button
+                type="button"
+                onClick={() => void handleStartExport()}
+                disabled={
+                  startingExport || exportRunning || shots.length === 0
+                }
+                className="btn btn-primary btn-sm"
+                title={
+                  shots.length === 0
+                    ? '请先添加至少一个镜头'
+                    : '调用服务端 FFmpeg 合成整集 MP4 成片'
+                }
+              >
+                {startingExport || exportRunning ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Film className="h-3.5 w-3.5" />
+                )}
+                {startingExport
+                  ? '提交导出任务…'
+                  : exportRunning
+                    ? 'FFmpeg 合成中…'
+                    : mp4Job?.status === 'completed'
+                      ? '重新合成 MP4 成片'
+                      : 'FFmpeg 合成整集 MP4'}
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3 p-4">
+            {exportError ? (
+              <div className="flex items-center gap-2 rounded-xl border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                {exportError}
+              </div>
+            ) : null}
+
+            {mp4Job ? (
+              <div className="rounded-xl border border-studio-border-soft bg-black/25 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    {mp4Job.status === 'completed' ? (
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
+                    ) : mp4Job.status === 'failed' ? (
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
+                    ) : (
+                      <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />
+                    )}
+                    <span className="text-xs font-bold text-white">
+                      {mp4Job.status === 'completed'
+                        ? '整集成片已生成'
+                        : mp4Job.status === 'failed'
+                          ? 'FFmpeg 导出失败'
+                          : mp4Job.status === 'queued'
+                            ? '已进入渲染队列'
+                            : 'FFmpeg 正在合成整集短剧…'}
+                    </span>
+                    {mp4Job.stage ? (
+                      <span className="rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] text-slate-400">
+                        {mp4Job.stage}
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="timecode text-sm font-bold text-amber-200">
+                      {Math.round(Math.min(100, Math.max(0, mp4Job.progress)))}%
+                    </span>
+                    {mp4Job.status === 'failed' ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleStartExport()}
+                        disabled={startingExport}
+                        className="btn btn-secondary btn-xs"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        重试
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                <div className="mt-2.5 h-2 overflow-hidden rounded-full bg-black/55">
+                  <div
+                    className={cn(
+                      'h-full rounded-full transition-all duration-300',
+                      mp4Job.status === 'failed'
+                        ? 'bg-rose-500'
+                        : mp4Job.status === 'completed'
+                          ? 'bg-emerald-400'
+                          : 'bg-gradient-to-r from-amber-500 to-amber-300',
+                    )}
+                    style={{
+                      width: `${Math.min(100, Math.max(0, mp4Job.progress))}%`,
+                    }}
+                  />
+                </div>
+
+                {mp4Job.status === 'failed' ? (
+                  <p className="mt-2 text-[11px] leading-4 text-rose-200">
+                    {mp4Job.error ||
+                      'FFmpeg 合成失败，请检查服务端 ffmpeg 安装与日志后重试。'}
+                  </p>
+                ) : null}
+
+                {mp4Job.status === 'completed' && mp4Job.outputUrl ? (
+                  <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_240px]">
+                    <video
+                      key={mp4Job.outputUrl}
+                      controls
+                      playsInline
+                      preload="metadata"
+                      src={mp4Job.outputUrl}
+                      className="max-h-[360px] w-full rounded-xl border border-studio-border bg-black object-contain"
+                    />
+                    <div className="flex flex-col justify-center gap-2">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-300">
+                        <CheckCircle2 className="h-4 w-4" />
+                        成片渲染完成，可在线预览与下载交付
+                      </div>
+                      <p className="text-[10px] leading-4 text-slate-500">
+                        已合成第 {episode.episodeNumber} 集全部 {shots.length}{' '}
+                        个镜头、配音、字幕与 BGM 音量设置（总时长{' '}
+                        {formatTimecode(totalDuration)}）。
+                      </p>
+                      <a
+                        href={mp4Job.outputUrl}
+                        download={`dramamesh-ep${episode.episodeNumber}.mp4`}
+                        className="btn btn-primary btn-sm justify-center"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        下载 MP4 成片
+                      </a>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-studio-border bg-black/15 px-4 py-3">
+                <div className="text-[11px] leading-5 text-slate-400">
+                  一键调用服务端 FFmpeg 将本集 {shots.length} 个镜头（总时长{' '}
+                  <span className="timecode text-amber-200">
+                    {formatTimecode(totalDuration)}
+                  </span>
+                  ）合成 MP4 成片，并实时回传渲染进度与阶段说明。
+                </div>
+                <span className="text-[10px] text-slate-600">
+                  同时支持 SRT 字幕 / CSV 分镜表 / 可打印 HTML 分镜板
+                </span>
+              </div>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+}
+
+function TrackLabel({
+  className,
+  icon,
+  title,
+  subtitle,
+}: {
+  className?: string;
+  icon: ReactNode;
+  title: string;
+  subtitle: string;
+}) {
+  return (
+    <div
+      className={cn(
+        'flex flex-col justify-center gap-0.5 border-b border-studio-border-soft/60 px-2.5 last:border-b-0',
+        className,
+      )}
+    >
+      <div className="flex items-center gap-1.5">
+        {icon}
+        <span className="text-[10px] font-bold text-slate-200">{title}</span>
+      </div>
+      <span className="pl-[18px] text-[9px] text-slate-500">{subtitle}</span>
+    </div>
+  );
+}
