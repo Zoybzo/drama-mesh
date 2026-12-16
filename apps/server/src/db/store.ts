@@ -1,0 +1,1297 @@
+import { randomUUID } from 'node:crypto';
+import type {
+  ActivityLog,
+  Asset,
+  AspectRatio,
+  CameraMove,
+  ChatMessage,
+  DialogueLine,
+  EntityType,
+  Episode,
+  FrameTarget,
+  PeerPresence,
+  Project,
+  ProjectBundle,
+  ProjectSummary,
+  ProviderMode,
+  ProviderSettings,
+  ActorInfo,
+  RenderJob,
+  RenderJobStatus,
+  RenderJobType,
+  ReviewPin,
+  ScriptScene,
+  Shot,
+  ShotSize,
+  ShotStatus,
+  StudioRole,
+  WardrobeItem,
+} from '@drama-mesh/shared';
+import { newId, nowIso } from '../lib/common.js';
+import type { SqliteDatabase } from './sqlite.js';
+
+/* -------------------------------------------------------------------------- */
+/* Row helpers                                                                 */
+/* -------------------------------------------------------------------------- */
+
+type Row = Record<string, unknown>;
+
+function str(row: Row, key: string): string {
+  const value = row[key];
+  return typeof value === 'string' ? value : value == null ? '' : String(value);
+}
+
+function num(row: Row, key: string, fallback = 0): number {
+  const value = row[key];
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'bigint') return Number(value);
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function optStr(row: Row, key: string): string | undefined {
+  const value = row[key];
+  return typeof value === 'string' && value.length > 0 ? value : undefined;
+}
+
+function jsonArray<T>(value: unknown): T[] {
+  if (typeof value !== 'string' || value.trim().length === 0) return [];
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return Array.isArray(parsed) ? (parsed as T[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export class StoreError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
+    super(message);
+    this.name = 'StoreError';
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Row mappers                                                                 */
+/* -------------------------------------------------------------------------- */
+
+function mapProject(row: Row): Project {
+  return {
+    id: str(row, 'id'),
+    title: str(row, 'title'),
+    logline: str(row, 'logline'),
+    genre: str(row, 'genre'),
+    visualStyle: str(row, 'visual_style'),
+    aspectRatio: str(row, 'aspect_ratio') as AspectRatio,
+    revision: num(row, 'revision', 1),
+    createdAt: str(row, 'created_at'),
+    updatedAt: str(row, 'updated_at'),
+  };
+}
+
+function mapProjectSummary(row: Row): ProjectSummary {
+  const summary: ProjectSummary = {
+    ...mapProject(row),
+    episodeCount: num(row, 'episode_count'),
+    shotCount: num(row, 'shot_count'),
+    approvedShotCount: num(row, 'approved_shot_count'),
+    assetCount: num(row, 'asset_count'),
+  };
+  const cover = optStr(row, 'cover_image_url');
+  if (cover) summary.coverImageUrl = cover;
+  return summary;
+}
+
+function mapEpisode(row: Row): Episode {
+  return {
+    id: str(row, 'id'),
+    projectId: str(row, 'project_id'),
+    episodeNumber: num(row, 'episode_number', 1),
+    title: str(row, 'title'),
+    synopsis: str(row, 'synopsis'),
+    orderIndex: num(row, 'order_index', 0),
+    bgmVolume: num(row, 'bgm_volume', 0.8),
+    createdAt: str(row, 'created_at'),
+    updatedAt: str(row, 'updated_at'),
+  };
+}
+
+function mapDialogueLines(value: unknown): DialogueLine[] {
+  return jsonArray<Partial<DialogueLine>>(value)
+    .filter((line) => line && typeof line.text === 'string')
+    .map((line) => ({
+      id: typeof line.id === 'string' && line.id ? line.id : newId('dlg'),
+      speaker: typeof line.speaker === 'string' ? line.speaker : '',
+      emotion: typeof line.emotion === 'string' ? line.emotion : '平静',
+      text: typeof line.text === 'string' ? line.text : '',
+    }));
+}
+
+function mapScene(row: Row): ScriptScene {
+  const scene: ScriptScene = {
+    id: str(row, 'id'),
+    episodeId: str(row, 'episode_id'),
+    orderIndex: num(row, 'order_index', 0),
+    heading: str(row, 'heading'),
+    location: str(row, 'location'),
+    timeOfDay: str(row, 'time_of_day'),
+    action: str(row, 'action'),
+    dialogueLines: mapDialogueLines(row.dialogue_lines),
+    notes: str(row, 'notes'),
+    updatedBy: str(row, 'updated_by'),
+    updatedAt: str(row, 'updated_at'),
+  };
+  const hookTag = optStr(row, 'hook_tag');
+  if (hookTag) scene.hookTag = hookTag;
+  return scene;
+}
+
+function mapAsset(row: Row): Asset {
+  const wardrobes = jsonArray<Partial<WardrobeItem>>(row.wardrobes)
+    .filter((item) => item && typeof item.name === 'string')
+    .map((item) => {
+      const wardrobe: WardrobeItem = {
+        id: typeof item.id === 'string' && item.id ? item.id : newId('wd'),
+        name: typeof item.name === 'string' ? item.name : '',
+        description: typeof item.description === 'string' ? item.description : '',
+      };
+      if (typeof item.imageUrl === 'string' && item.imageUrl) wardrobe.imageUrl = item.imageUrl;
+      return wardrobe;
+    });
+  return {
+    id: str(row, 'id'),
+    projectId: str(row, 'project_id'),
+    type: str(row, 'type') as Asset['type'],
+    name: str(row, 'name'),
+    summary: str(row, 'summary'),
+    appearancePrompt: str(row, 'appearance_prompt'),
+    consistencySeed: str(row, 'consistency_seed'),
+    voiceProfile: str(row, 'voice_profile'),
+    referenceImageUrl: str(row, 'reference_image_url'),
+    wardrobes,
+    tags: jsonArray<string>(row.tags).filter((tag) => typeof tag === 'string'),
+    updatedBy: str(row, 'updated_by'),
+    updatedAt: str(row, 'updated_at'),
+  };
+}
+
+function mapShot(row: Row): Shot {
+  const shot: Shot = {
+    id: str(row, 'id'),
+    episodeId: str(row, 'episode_id'),
+    orderIndex: num(row, 'order_index', 0),
+    title: str(row, 'title'),
+    shotSize: str(row, 'shot_size') as ShotSize,
+    cameraMove: str(row, 'camera_move') as CameraMove,
+    durationSec: num(row, 'duration_sec', 4),
+    transition: str(row, 'transition'),
+    visualPrompt: str(row, 'visual_prompt'),
+    negativePrompt: str(row, 'negative_prompt'),
+    dialogue: str(row, 'dialogue'),
+    emotion: str(row, 'emotion'),
+    boundAssetIds: jsonArray<string>(row.bound_asset_ids).filter((id) => typeof id === 'string'),
+    status: str(row, 'status') as ShotStatus,
+    version: num(row, 'version', 1),
+    updatedBy: str(row, 'updated_by'),
+    updatedAt: str(row, 'updated_at'),
+  };
+  const optional: Array<[keyof Shot, string]> = [
+    ['sceneId', 'scene_id'],
+    ['speakerAssetId', 'speaker_asset_id'],
+    ['assigneeName', 'assignee_name'],
+    ['assigneeRole', 'assignee_role'],
+    ['startFrameUrl', 'start_frame_url'],
+    ['endFrameUrl', 'end_frame_url'],
+    ['videoUrl', 'video_url'],
+    ['audioUrl', 'audio_url'],
+  ];
+  for (const [prop, column] of optional) {
+    const value = optStr(row, column);
+    if (value !== undefined) {
+      (shot as unknown as Record<string, unknown>)[prop] = value;
+    }
+  }
+  return shot;
+}
+
+function mapPin(row: Row): ReviewPin {
+  return {
+    id: str(row, 'id'),
+    shotId: str(row, 'shot_id'),
+    frameTarget: str(row, 'frame_target') as FrameTarget,
+    xPercent: num(row, 'x_percent', 50),
+    yPercent: num(row, 'y_percent', 50),
+    authorName: str(row, 'author_name'),
+    authorRole: str(row, 'author_role') as StudioRole,
+    authorColor: str(row, 'author_color'),
+    content: str(row, 'content'),
+    resolved: num(row, 'resolved', 0) === 1,
+    createdAt: str(row, 'created_at'),
+    updatedAt: str(row, 'updated_at'),
+  };
+}
+
+function mapActivity(row: Row): ActivityLog {
+  const activity: ActivityLog = {
+    id: str(row, 'id'),
+    projectId: str(row, 'project_id'),
+    actorName: str(row, 'actor_name'),
+    actorRole: str(row, 'actor_role') as StudioRole,
+    actorColor: str(row, 'actor_color'),
+    actionType: str(row, 'action_type'),
+    summary: str(row, 'summary'),
+    createdAt: str(row, 'created_at'),
+  };
+  const entityType = optStr(row, 'entity_type');
+  if (entityType) activity.entityType = entityType;
+  const entityId = optStr(row, 'entity_id');
+  if (entityId) activity.entityId = entityId;
+  return activity;
+}
+
+function mapChat(row: Row): ChatMessage {
+  const message: ChatMessage = {
+    id: str(row, 'id'),
+    projectId: str(row, 'project_id'),
+    actorName: str(row, 'actor_name'),
+    actorRole: str(row, 'actor_role') as StudioRole,
+    actorColor: str(row, 'actor_color'),
+    content: str(row, 'content'),
+    createdAt: str(row, 'created_at'),
+  };
+  const shotRefId = optStr(row, 'shot_ref_id');
+  if (shotRefId) message.shotRefId = shotRefId;
+  return message;
+}
+
+function mapJob(row: Row): RenderJob {
+  const job: RenderJob = {
+    id: str(row, 'id'),
+    projectId: str(row, 'project_id'),
+    episodeId: str(row, 'episode_id'),
+    type: str(row, 'type') as RenderJobType,
+    status: str(row, 'status') as RenderJobStatus,
+    progress: num(row, 'progress', 0),
+    stage: str(row, 'stage'),
+    createdAt: str(row, 'created_at'),
+    updatedAt: str(row, 'updated_at'),
+  };
+  const outputUrl = optStr(row, 'output_url');
+  if (outputUrl) job.outputUrl = outputUrl;
+  const error = optStr(row, 'error');
+  if (error) job.error = error;
+  return job;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Settings defaults                                                           */
+/* -------------------------------------------------------------------------- */
+
+export const DEFAULT_PROVIDER_SETTINGS: ProviderSettings = {
+  mode: 'local_studio',
+  llm: {
+    enabled: false,
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    model: 'gpt-4o-mini',
+  },
+  image: {
+    enabled: false,
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    model: 'gpt-image-1',
+  },
+  video: {
+    enabled: false,
+    baseUrl: '',
+    apiKey: '',
+    model: '',
+  },
+  tts: {
+    enabled: false,
+    baseUrl: 'https://api.openai.com/v1',
+    apiKey: '',
+    model: 'tts-1',
+    defaultVoice: 'alloy',
+  },
+};
+
+/* -------------------------------------------------------------------------- */
+/* Input shapes (already validated by Zod in routes)                           */
+/* -------------------------------------------------------------------------- */
+
+export interface CreateProjectData {
+  title: string;
+  logline: string;
+  genre: string;
+  visualStyle: string;
+  aspectRatio: AspectRatio;
+}
+
+export interface UpdateProjectData {
+  title?: string;
+  logline?: string;
+  genre?: string;
+  visualStyle?: string;
+  aspectRatio?: AspectRatio;
+}
+
+export interface CreateEpisodeData {
+  title: string;
+  synopsis: string;
+  episodeNumber?: number;
+  orderIndex?: number;
+  bgmVolume: number;
+}
+
+export type UpdateEpisodeData = Partial<Omit<CreateEpisodeData, 'orderIndex'>> & { orderIndex?: number };
+
+export interface DialogueLineData {
+  id?: string;
+  speaker: string;
+  emotion: string;
+  text: string;
+}
+
+export interface CreateSceneData {
+  orderIndex?: number;
+  heading: string;
+  location: string;
+  timeOfDay: string;
+  action: string;
+  dialogueLines: DialogueLineData[];
+  hookTag?: string | null;
+  notes: string;
+}
+
+export interface UpdateSceneData {
+  heading?: string;
+  location?: string;
+  timeOfDay?: string;
+  action?: string;
+  dialogueLines?: DialogueLineData[];
+  hookTag?: string | null;
+  notes?: string;
+}
+
+export interface CreateAssetData {
+  type: Asset['type'];
+  name: string;
+  summary: string;
+  appearancePrompt: string;
+  consistencySeed: string;
+  voiceProfile: string;
+  referenceImageUrl: string;
+  wardrobes: Array<{ id?: string; name: string; description: string; imageUrl?: string }>;
+  tags: string[];
+}
+
+export type UpdateAssetData = Partial<CreateAssetData>;
+
+export interface CreateShotData {
+  sceneId?: string | null;
+  title: string;
+  shotSize: ShotSize;
+  cameraMove: CameraMove;
+  durationSec: number;
+  transition: string;
+  visualPrompt: string;
+  negativePrompt: string;
+  dialogue: string;
+  speakerAssetId?: string | null;
+  emotion: string;
+  boundAssetIds: string[];
+  orderIndex?: number;
+  status: ShotStatus;
+}
+
+export interface UpdateShotData {
+  sceneId?: string | null;
+  title?: string;
+  shotSize?: ShotSize;
+  cameraMove?: CameraMove;
+  durationSec?: number;
+  transition?: string;
+  visualPrompt?: string;
+  negativePrompt?: string;
+  dialogue?: string;
+  speakerAssetId?: string | null;
+  emotion?: string;
+  boundAssetIds?: string[];
+  orderIndex?: number;
+  status?: ShotStatus;
+  assigneeName?: string | null;
+  assigneeRole?: StudioRole | null;
+  startFrameUrl?: string | null;
+  endFrameUrl?: string | null;
+  videoUrl?: string | null;
+  audioUrl?: string | null;
+}
+
+export interface CreatePinData {
+  frameTarget: FrameTarget;
+  xPercent: number;
+  yPercent: number;
+  content: string;
+}
+
+export interface UpdatePinData {
+  frameTarget?: FrameTarget;
+  xPercent?: number;
+  yPercent?: number;
+  content?: string;
+  resolved?: boolean;
+}
+
+export interface ShotContext {
+  shot: Shot;
+  episode: Episode;
+  projectId: string;
+}
+
+export interface SceneContext {
+  scene: ScriptScene;
+  episode: Episode;
+  projectId: string;
+}
+
+export interface PinContext {
+  pin: ReviewPin;
+  shot: Shot;
+  projectId: string;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Store                                                                       */
+/* -------------------------------------------------------------------------- */
+
+export class StudioStore {
+  constructor(readonly db: SqliteDatabase) {}
+
+  /* ----------------------------- Projects ------------------------------- */
+
+  listProjects(): ProjectSummary[] {
+    const rows = this.db.all<Row>(
+      `SELECT p.*,
+        (SELECT COUNT(*) FROM episodes e WHERE e.project_id = p.id) AS episode_count,
+        (SELECT COUNT(*) FROM shots s JOIN episodes e ON s.episode_id = e.id WHERE e.project_id = p.id) AS shot_count,
+        (SELECT COUNT(*) FROM shots s JOIN episodes e ON s.episode_id = e.id WHERE e.project_id = p.id AND s.status = 'approved') AS approved_shot_count,
+        (SELECT COUNT(*) FROM assets a WHERE a.project_id = p.id) AS asset_count,
+        (SELECT s.start_frame_url FROM shots s JOIN episodes e ON s.episode_id = e.id
+           WHERE e.project_id = p.id AND s.start_frame_url IS NOT NULL AND s.start_frame_url != ''
+           ORDER BY e.order_index ASC, s.order_index ASC LIMIT 1) AS cover_image_url
+       FROM projects p
+       ORDER BY p.updated_at DESC, p.created_at DESC`,
+    );
+    return rows.map(mapProjectSummary);
+  }
+
+  getProject(id: string): Project | undefined {
+    const row = this.db.get<Row>('SELECT * FROM projects WHERE id = ?', id);
+    return row ? mapProject(row) : undefined;
+  }
+
+  getProjectSummary(id: string): ProjectSummary | undefined {
+    const row = this.db.get<Row>(
+      `SELECT p.*,
+        (SELECT COUNT(*) FROM episodes e WHERE e.project_id = p.id) AS episode_count,
+        (SELECT COUNT(*) FROM shots s JOIN episodes e ON s.episode_id = e.id WHERE e.project_id = p.id) AS shot_count,
+        (SELECT COUNT(*) FROM shots s JOIN episodes e ON s.episode_id = e.id WHERE e.project_id = p.id AND s.status = 'approved') AS approved_shot_count,
+        (SELECT COUNT(*) FROM assets a WHERE a.project_id = p.id) AS asset_count,
+        (SELECT s.start_frame_url FROM shots s JOIN episodes e ON s.episode_id = e.id
+           WHERE e.project_id = p.id AND s.start_frame_url IS NOT NULL AND s.start_frame_url != ''
+           ORDER BY e.order_index ASC, s.order_index ASC LIMIT 1) AS cover_image_url
+       FROM projects p WHERE p.id = ?`,
+      id,
+    );
+    return row ? mapProjectSummary(row) : undefined;
+  }
+
+  createProject(data: CreateProjectData, actorName: string): { project: Project; episode: Episode } {
+    const ts = nowIso();
+    const projectId = newId('prj');
+    const episodeId = newId('ep');
+    return this.db.transaction(() => {
+      this.db.run(
+        `INSERT INTO projects (id, title, logline, genre, visual_style, aspect_ratio, revision, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+        projectId,
+        data.title,
+        data.logline,
+        data.genre,
+        data.visualStyle,
+        data.aspectRatio,
+        ts,
+        ts,
+      );
+      this.db.run(
+        `INSERT INTO episodes (id, project_id, episode_number, title, synopsis, order_index, bgm_volume, created_at, updated_at)
+         VALUES (?, ?, 1, ?, '', 0, 0.8, ?, ?)`,
+        episodeId,
+        projectId,
+        '第01集',
+        ts,
+        ts,
+      );
+      void actorName;
+      return { project: this.getProject(projectId)!, episode: this.getEpisode(episodeId)! };
+    });
+  }
+
+  updateProject(id: string, data: UpdateProjectData): Project | undefined {
+    const existing = this.getProject(id);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    this.db.run(
+      `UPDATE projects SET title = ?, logline = ?, genre = ?, visual_style = ?, aspect_ratio = ?, updated_at = ? WHERE id = ?`,
+      data.title ?? existing.title,
+      data.logline ?? existing.logline,
+      data.genre ?? existing.genre,
+      data.visualStyle ?? existing.visualStyle,
+      data.aspectRatio ?? existing.aspectRatio,
+      ts,
+      id,
+    );
+    return this.getProject(id);
+  }
+
+  deleteProject(id: string): boolean {
+    const result = this.db.run('DELETE FROM projects WHERE id = ?', id);
+    return Number(result.changes) > 0;
+  }
+
+  bumpRevision(projectId: string): number | undefined {
+    const ts = nowIso();
+    const result = this.db.run(
+      'UPDATE projects SET revision = revision + 1, updated_at = ? WHERE id = ?',
+      ts,
+      projectId,
+    );
+    if (Number(result.changes) === 0) return undefined;
+    const row = this.db.get<Row>('SELECT revision FROM projects WHERE id = ?', projectId);
+    return row ? num(row, 'revision', 1) : undefined;
+  }
+
+  getBundle(projectId: string): ProjectBundle | undefined {
+    const project = this.getProject(projectId);
+    if (!project) return undefined;
+    return {
+      project,
+      episodes: this.listEpisodes(projectId),
+      scenes: this.listScenesByProject(projectId),
+      assets: this.listAssets(projectId),
+      shots: this.listShotsByProject(projectId),
+      pins: this.listPins(projectId),
+      activities: this.listActivities(projectId, 80),
+      chatMessages: this.listChat(projectId, 300),
+    };
+  }
+
+  /* ----------------------------- Episodes ------------------------------- */
+
+  listEpisodes(projectId: string): Episode[] {
+    return this.db
+      .all<Row>(
+        'SELECT * FROM episodes WHERE project_id = ? ORDER BY order_index ASC, episode_number ASC, created_at ASC',
+        projectId,
+      )
+      .map(mapEpisode);
+  }
+
+  getEpisode(id: string): Episode | undefined {
+    const row = this.db.get<Row>('SELECT * FROM episodes WHERE id = ?', id);
+    return row ? mapEpisode(row) : undefined;
+  }
+
+  getEpisodeContext(id: string): { episode: Episode; projectId: string } | undefined {
+    const episode = this.getEpisode(id);
+    if (!episode) return undefined;
+    return { episode, projectId: episode.projectId };
+  }
+
+  createEpisode(projectId: string, data: CreateEpisodeData): Episode {
+    const ts = nowIso();
+    const id = newId('ep');
+    const existing = this.listEpisodes(projectId);
+    const nextNumber =
+      data.episodeNumber ?? (existing.reduce((max, ep) => Math.max(max, ep.episodeNumber), 0) + 1);
+    const nextOrder =
+      data.orderIndex ?? (existing.reduce((max, ep) => Math.max(max, ep.orderIndex), -1) + 1);
+    this.db.run(
+      `INSERT INTO episodes (id, project_id, episode_number, title, synopsis, order_index, bgm_volume, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      projectId,
+      nextNumber,
+      data.title,
+      data.synopsis,
+      nextOrder,
+      data.bgmVolume,
+      ts,
+      ts,
+    );
+    return this.getEpisode(id)!;
+  }
+
+  updateEpisode(id: string, data: UpdateEpisodeData): Episode | undefined {
+    const existing = this.getEpisode(id);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    this.db.run(
+      `UPDATE episodes SET episode_number = ?, title = ?, synopsis = ?, order_index = ?, bgm_volume = ?, updated_at = ? WHERE id = ?`,
+      data.episodeNumber ?? existing.episodeNumber,
+      data.title ?? existing.title,
+      data.synopsis ?? existing.synopsis,
+      data.orderIndex ?? existing.orderIndex,
+      data.bgmVolume ?? existing.bgmVolume,
+      ts,
+      id,
+    );
+    return this.getEpisode(id);
+  }
+
+  deleteEpisode(id: string): boolean {
+    const result = this.db.run('DELETE FROM episodes WHERE id = ?', id);
+    return Number(result.changes) > 0;
+  }
+
+  /* ----------------------------- Scenes --------------------------------- */
+
+  listScenesByProject(projectId: string): ScriptScene[] {
+    return this.db
+      .all<Row>(
+        `SELECT s.* FROM scenes s JOIN episodes e ON s.episode_id = e.id
+         WHERE e.project_id = ? ORDER BY e.order_index ASC, s.order_index ASC, s.rowid ASC`,
+        projectId,
+      )
+      .map(mapScene);
+  }
+
+  listScenesByEpisode(episodeId: string): ScriptScene[] {
+    return this.db
+      .all<Row>(
+        'SELECT * FROM scenes WHERE episode_id = ? ORDER BY order_index ASC, rowid ASC',
+        episodeId,
+      )
+      .map(mapScene);
+  }
+
+  getScene(id: string): ScriptScene | undefined {
+    const row = this.db.get<Row>('SELECT * FROM scenes WHERE id = ?', id);
+    return row ? mapScene(row) : undefined;
+  }
+
+  getSceneContext(id: string): SceneContext | undefined {
+    const scene = this.getScene(id);
+    if (!scene) return undefined;
+    const episode = this.getEpisode(scene.episodeId);
+    if (!episode) return undefined;
+    return { scene, episode, projectId: episode.projectId };
+  }
+
+  private normalizeDialogueLines(lines: DialogueLineData[]): DialogueLine[] {
+    return lines.map((line) => ({
+      id: line.id && line.id.length > 0 ? line.id : randomUUID(),
+      speaker: line.speaker,
+      emotion: line.emotion,
+      text: line.text,
+    }));
+  }
+
+  createScene(episodeId: string, data: CreateSceneData, actorName: string): ScriptScene {
+    const ts = nowIso();
+    const id = newId('scn');
+    const siblings = this.listScenesByEpisode(episodeId);
+    const orderIndex =
+      data.orderIndex ?? (siblings.reduce((max, scene) => Math.max(max, scene.orderIndex), -1) + 1);
+    const lines = this.normalizeDialogueLines(data.dialogueLines);
+    this.db.run(
+      `INSERT INTO scenes (id, episode_id, order_index, heading, location, time_of_day, action, dialogue_lines, hook_tag, notes, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      episodeId,
+      orderIndex,
+      data.heading,
+      data.location,
+      data.timeOfDay,
+      data.action,
+      JSON.stringify(lines),
+      data.hookTag ?? null,
+      data.notes,
+      actorName,
+      ts,
+    );
+    return this.getScene(id)!;
+  }
+
+  updateScene(id: string, data: UpdateSceneData, actorName: string): ScriptScene | undefined {
+    const existing = this.getScene(id);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    const lines =
+      data.dialogueLines !== undefined
+        ? this.normalizeDialogueLines(data.dialogueLines)
+        : existing.dialogueLines;
+    const hookTag = data.hookTag === undefined ? (existing.hookTag ?? null) : data.hookTag;
+    this.db.run(
+      `UPDATE scenes SET heading = ?, location = ?, time_of_day = ?, action = ?, dialogue_lines = ?, hook_tag = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      data.heading ?? existing.heading,
+      data.location ?? existing.location,
+      data.timeOfDay ?? existing.timeOfDay,
+      data.action ?? existing.action,
+      JSON.stringify(lines),
+      hookTag,
+      data.notes ?? existing.notes,
+      actorName,
+      ts,
+      id,
+    );
+    return this.getScene(id);
+  }
+
+  deleteScene(id: string): boolean {
+    const result = this.db.run('DELETE FROM scenes WHERE id = ?', id);
+    return Number(result.changes) > 0;
+  }
+
+  reorderScenes(episodeId: string, ids: string[], actorName: string): ScriptScene[] {
+    return this.db.transaction(() => {
+      const existing = this.listScenesByEpisode(episodeId);
+      const existingIds = new Set(existing.map((scene) => scene.id));
+      if (ids.length !== existing.length || ids.some((id) => !existingIds.has(id))) {
+        throw new StoreError('Scene ids do not match the episode scenes', 'INVALID_REORDER');
+      }
+      const ts = nowIso();
+      ids.forEach((id, index) => {
+        this.db.run(
+          'UPDATE scenes SET order_index = ?, updated_by = ?, updated_at = ? WHERE id = ? AND episode_id = ?',
+          index,
+          actorName,
+          ts,
+          id,
+          episodeId,
+        );
+      });
+      return this.listScenesByEpisode(episodeId);
+    });
+  }
+
+  /* ----------------------------- Assets --------------------------------- */
+
+  listAssets(projectId: string): Asset[] {
+    return this.db
+      .all<Row>(
+        `SELECT * FROM assets WHERE project_id = ?
+         ORDER BY CASE type WHEN 'character' THEN 0 WHEN 'scene' THEN 1 ELSE 2 END, rowid ASC`,
+        projectId,
+      )
+      .map(mapAsset);
+  }
+
+  getAsset(id: string): Asset | undefined {
+    const row = this.db.get<Row>('SELECT * FROM assets WHERE id = ?', id);
+    return row ? mapAsset(row) : undefined;
+  }
+
+  private normalizeWardrobes(
+    wardrobes: Array<{ id?: string; name: string; description: string; imageUrl?: string }>,
+  ): WardrobeItem[] {
+    return wardrobes.map((item) => {
+      const wardrobe: WardrobeItem = {
+        id: item.id && item.id.length > 0 ? item.id : newId('wd'),
+        name: item.name,
+        description: item.description,
+      };
+      if (item.imageUrl) wardrobe.imageUrl = item.imageUrl;
+      return wardrobe;
+    });
+  }
+
+  createAsset(projectId: string, data: CreateAssetData, actorName: string): Asset {
+    const ts = nowIso();
+    const id = newId('ast');
+    const wardrobes = this.normalizeWardrobes(data.wardrobes);
+    const consistencySeed =
+      data.consistencySeed && data.consistencySeed.length > 0
+        ? data.consistencySeed
+        : newId('seed').toUpperCase();
+    this.db.run(
+      `INSERT INTO assets (id, project_id, type, name, summary, appearance_prompt, consistency_seed, voice_profile, reference_image_url, wardrobes, tags, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      projectId,
+      data.type,
+      data.name,
+      data.summary,
+      data.appearancePrompt,
+      consistencySeed,
+      data.voiceProfile,
+      data.referenceImageUrl,
+      JSON.stringify(wardrobes),
+      JSON.stringify(data.tags),
+      actorName,
+      ts,
+    );
+    return this.getAsset(id)!;
+  }
+
+  updateAsset(id: string, data: UpdateAssetData, actorName: string): Asset | undefined {
+    const existing = this.getAsset(id);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    const wardrobes =
+      data.wardrobes !== undefined ? this.normalizeWardrobes(data.wardrobes) : existing.wardrobes;
+    const type = data.type ?? existing.type;
+    const name = data.name ?? existing.name;
+    const summary = data.summary ?? existing.summary;
+    const appearancePrompt = data.appearancePrompt ?? existing.appearancePrompt;
+    const consistencySeed =
+      data.consistencySeed !== undefined
+        ? data.consistencySeed || existing.consistencySeed
+        : existing.consistencySeed;
+    const voiceProfile = data.voiceProfile ?? existing.voiceProfile;
+    const referenceImageUrl = data.referenceImageUrl ?? existing.referenceImageUrl;
+    const tags = data.tags ?? existing.tags;
+    this.db.run(
+      `UPDATE assets SET type = ?, name = ?, summary = ?, appearance_prompt = ?, consistency_seed = ?, voice_profile = ?, reference_image_url = ?, wardrobes = ?, tags = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      type,
+      name,
+      summary,
+      appearancePrompt,
+      consistencySeed,
+      voiceProfile,
+      referenceImageUrl,
+      JSON.stringify(wardrobes),
+      JSON.stringify(tags),
+      actorName,
+      ts,
+      id,
+    );
+    return this.getAsset(id);
+  }
+
+  deleteAsset(id: string): boolean {
+    const result = this.db.run('DELETE FROM assets WHERE id = ?', id);
+    return Number(result.changes) > 0;
+  }
+
+  /* ----------------------------- Shots ---------------------------------- */
+
+  listShotsByProject(projectId: string): Shot[] {
+    return this.db
+      .all<Row>(
+        `SELECT s.* FROM shots s JOIN episodes e ON s.episode_id = e.id
+         WHERE e.project_id = ? ORDER BY e.order_index ASC, s.order_index ASC, s.rowid ASC`,
+        projectId,
+      )
+      .map(mapShot);
+  }
+
+  listShotsByEpisode(episodeId: string): Shot[] {
+    return this.db
+      .all<Row>(
+        'SELECT * FROM shots WHERE episode_id = ? ORDER BY order_index ASC, rowid ASC',
+        episodeId,
+      )
+      .map(mapShot);
+  }
+
+  getShot(id: string): Shot | undefined {
+    const row = this.db.get<Row>('SELECT * FROM shots WHERE id = ?', id);
+    return row ? mapShot(row) : undefined;
+  }
+
+  getShotContext(id: string): ShotContext | undefined {
+    const shot = this.getShot(id);
+    if (!shot) return undefined;
+    const episode = this.getEpisode(shot.episodeId);
+    if (!episode) return undefined;
+    return { shot, episode, projectId: episode.projectId };
+  }
+
+  createShot(episodeId: string, data: CreateShotData, actorName: string): Shot {
+    const ts = nowIso();
+    const id = newId('sht');
+    const siblings = this.listShotsByEpisode(episodeId);
+    const orderIndex =
+      data.orderIndex ?? (siblings.reduce((max, shot) => Math.max(max, shot.orderIndex), -1) + 1);
+    this.db.run(
+      `INSERT INTO shots (id, episode_id, scene_id, order_index, title, shot_size, camera_move, duration_sec, transition, visual_prompt, negative_prompt, dialogue, speaker_asset_id, emotion, bound_asset_ids, start_frame_url, end_frame_url, video_url, audio_url, status, assignee_name, assignee_role, version, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, NULL, 1, ?, ?)`,
+      id,
+      episodeId,
+      data.sceneId ?? null,
+      orderIndex,
+      data.title,
+      data.shotSize,
+      data.cameraMove,
+      data.durationSec,
+      data.transition,
+      data.visualPrompt,
+      data.negativePrompt,
+      data.dialogue,
+      data.speakerAssetId ?? null,
+      data.emotion,
+      JSON.stringify(data.boundAssetIds),
+      data.status,
+      actorName,
+      ts,
+    );
+    return this.getShot(id)!;
+  }
+
+  updateShot(id: string, data: UpdateShotData, actorName: string): Shot | undefined {
+    const existing = this.getShot(id);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    const pickText = <K extends keyof UpdateShotData>(key: K, fallback: string): string => {
+      const value = data[key];
+      return typeof value === 'string' ? value : fallback;
+    };
+    const sceneId =
+      data.sceneId !== undefined ? data.sceneId : (existing.sceneId ?? null);
+    const speakerAssetId =
+      data.speakerAssetId !== undefined ? data.speakerAssetId : (existing.speakerAssetId ?? null);
+    const assigneeName =
+      data.assigneeName !== undefined ? data.assigneeName : (existing.assigneeName ?? null);
+    const assigneeRole =
+      data.assigneeRole !== undefined ? data.assigneeRole : (existing.assigneeRole ?? null);
+    const startFrameUrl =
+      data.startFrameUrl !== undefined ? data.startFrameUrl : (existing.startFrameUrl ?? null);
+    const endFrameUrl =
+      data.endFrameUrl !== undefined ? data.endFrameUrl : (existing.endFrameUrl ?? null);
+    const videoUrl = data.videoUrl !== undefined ? data.videoUrl : (existing.videoUrl ?? null);
+    const audioUrl = data.audioUrl !== undefined ? data.audioUrl : (existing.audioUrl ?? null);
+    this.db.run(
+      `UPDATE shots SET scene_id = ?, order_index = ?, title = ?, shot_size = ?, camera_move = ?, duration_sec = ?, transition = ?, visual_prompt = ?, negative_prompt = ?, dialogue = ?, speaker_asset_id = ?, emotion = ?, bound_asset_ids = ?, start_frame_url = ?, end_frame_url = ?, video_url = ?, audio_url = ?, status = ?, assignee_name = ?, assignee_role = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      sceneId ?? null,
+      data.orderIndex ?? existing.orderIndex,
+      pickText('title', existing.title),
+      data.shotSize ?? existing.shotSize,
+      data.cameraMove ?? existing.cameraMove,
+      data.durationSec ?? existing.durationSec,
+      pickText('transition', existing.transition),
+      pickText('visualPrompt', existing.visualPrompt),
+      pickText('negativePrompt', existing.negativePrompt),
+      pickText('dialogue', existing.dialogue),
+      speakerAssetId ?? null,
+      pickText('emotion', existing.emotion),
+      JSON.stringify(data.boundAssetIds ?? existing.boundAssetIds),
+      startFrameUrl || null,
+      endFrameUrl || null,
+      videoUrl || null,
+      audioUrl || null,
+      data.status ?? existing.status,
+      assigneeName || null,
+      assigneeRole ?? null,
+      existing.version + 1,
+      actorName,
+      ts,
+      id,
+    );
+    return this.getShot(id);
+  }
+
+  claimShot(id: string, assigneeName: string, assigneeRole: StudioRole, actorName: string): Shot | undefined {
+    const existing = this.getShot(id);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    const nextStatus: ShotStatus = existing.status === 'draft' ? 'in_progress' : existing.status;
+    this.db.run(
+      `UPDATE shots SET assignee_name = ?, assignee_role = ?, status = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      assigneeName,
+      assigneeRole,
+      nextStatus,
+      existing.version + 1,
+      actorName,
+      ts,
+      id,
+    );
+    return this.getShot(id);
+  }
+
+  deleteShot(id: string): boolean {
+    const result = this.db.run('DELETE FROM shots WHERE id = ?', id);
+    return Number(result.changes) > 0;
+  }
+
+  reorderShots(episodeId: string, ids: string[], actorName: string): Shot[] {
+    return this.db.transaction(() => {
+      const existing = this.listShotsByEpisode(episodeId);
+      const existingIds = new Set(existing.map((shot) => shot.id));
+      if (ids.length !== existing.length || ids.some((id) => !existingIds.has(id))) {
+        throw new StoreError('Shot ids do not match the episode shots', 'INVALID_REORDER');
+      }
+      const ts = nowIso();
+      ids.forEach((id, index) => {
+        this.db.run(
+          'UPDATE shots SET order_index = ?, updated_by = ?, updated_at = ? WHERE id = ? AND episode_id = ?',
+          index,
+          actorName,
+          ts,
+          id,
+          episodeId,
+        );
+      });
+      return this.listShotsByEpisode(episodeId);
+    });
+  }
+
+  /* ----------------------------- Pins ----------------------------------- */
+
+  listPins(projectId: string): ReviewPin[] {
+    return this.db
+      .all<Row>(
+        `SELECT p.* FROM pins p JOIN shots s ON p.shot_id = s.id JOIN episodes e ON s.episode_id = e.id
+         WHERE e.project_id = ? ORDER BY p.created_at ASC, p.rowid ASC`,
+        projectId,
+      )
+      .map(mapPin);
+  }
+
+  listPinsByShot(shotId: string): ReviewPin[] {
+    return this.db
+      .all<Row>('SELECT * FROM pins WHERE shot_id = ? ORDER BY created_at ASC, rowid ASC', shotId)
+      .map(mapPin);
+  }
+
+  getPin(id: string): ReviewPin | undefined {
+    const row = this.db.get<Row>('SELECT * FROM pins WHERE id = ?', id);
+    return row ? mapPin(row) : undefined;
+  }
+
+  getPinContext(id: string): PinContext | undefined {
+    const pin = this.getPin(id);
+    if (!pin) return undefined;
+    const ctx = this.getShotContext(pin.shotId);
+    if (!ctx) return undefined;
+    return { pin, shot: ctx.shot, projectId: ctx.projectId };
+  }
+
+  createPin(shotId: string, data: CreatePinData, actor: ActorInfo): ReviewPin {
+    const ts = nowIso();
+    const id = newId('pin');
+    this.db.run(
+      `INSERT INTO pins (id, shot_id, frame_target, x_percent, y_percent, author_name, author_role, author_color, content, resolved, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
+      id,
+      shotId,
+      data.frameTarget,
+      data.xPercent,
+      data.yPercent,
+      actor.name,
+      actor.role,
+      actor.color,
+      data.content,
+      ts,
+      ts,
+    );
+    return this.getPin(id)!;
+  }
+
+  updatePin(id: string, data: UpdatePinData): ReviewPin | undefined {
+    const existing = this.getPin(id);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    this.db.run(
+      `UPDATE pins SET frame_target = ?, x_percent = ?, y_percent = ?, content = ?, resolved = ?, updated_at = ? WHERE id = ?`,
+      data.frameTarget ?? existing.frameTarget,
+      data.xPercent ?? existing.xPercent,
+      data.yPercent ?? existing.yPercent,
+      data.content ?? existing.content,
+      (data.resolved ?? existing.resolved) ? 1 : 0,
+      ts,
+      id,
+    );
+    return this.getPin(id);
+  }
+
+  deletePin(id: string): boolean {
+    const result = this.db.run('DELETE FROM pins WHERE id = ?', id);
+    return Number(result.changes) > 0;
+  }
+
+  /* --------------------------- Activities ------------------------------- */
+
+  listActivities(projectId: string, limit = 80): ActivityLog[] {
+    return this.db
+      .all<Row>(
+        'SELECT * FROM activities WHERE project_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?',
+        projectId,
+        limit,
+      )
+      .map(mapActivity);
+  }
+
+  addActivity(input: {
+    projectId: string;
+    actor: ActorInfo;
+    actionType: string;
+    summary: string;
+    entityType?: EntityType | string;
+    entityId?: string;
+  }): ActivityLog {
+    const id = newId('act');
+    const ts = nowIso();
+    this.db.run(
+      `INSERT INTO activities (id, project_id, actor_name, actor_role, actor_color, action_type, summary, entity_type, entity_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.projectId,
+      input.actor.name,
+      input.actor.role,
+      input.actor.color,
+      input.actionType,
+      input.summary,
+      input.entityType ?? null,
+      input.entityId ?? null,
+      ts,
+    );
+    const row = this.db.get<Row>('SELECT * FROM activities WHERE id = ?', id);
+    return mapActivity(row!);
+  }
+
+  /* ------------------------------ Chat ---------------------------------- */
+
+  listChat(projectId: string, limit = 300): ChatMessage[] {
+    const rows = this.db.all<Row>(
+      `SELECT * FROM (
+         SELECT *, rowid AS _rid FROM chat_messages WHERE project_id = ?
+         ORDER BY created_at DESC, rowid DESC LIMIT ?
+       ) ORDER BY created_at ASC, _rid ASC`,
+      projectId,
+      limit,
+    );
+    return rows.map(mapChat);
+  }
+
+  addChat(input: {
+    projectId: string;
+    actor: ActorInfo;
+    content: string;
+    shotRefId?: string;
+  }): ChatMessage {
+    const id = newId('msg');
+    const ts = nowIso();
+    this.db.run(
+      `INSERT INTO chat_messages (id, project_id, actor_name, actor_role, actor_color, content, shot_ref_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.projectId,
+      input.actor.name,
+      input.actor.role,
+      input.actor.color,
+      input.content,
+      input.shotRefId ?? null,
+      ts,
+    );
+    const row = this.db.get<Row>('SELECT * FROM chat_messages WHERE id = ?', id);
+    return mapChat(row!);
+  }
+
+  /* ------------------------------ Jobs ---------------------------------- */
+
+  createJob(input: { projectId: string; episodeId: string; type: RenderJobType }): RenderJob {
+    const id = newId('job');
+    const ts = nowIso();
+    this.db.run(
+      `INSERT INTO render_jobs (id, project_id, episode_id, type, status, progress, stage, output_url, error, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'queued', 0, '排队中', NULL, NULL, ?, ?)`,
+      id,
+      input.projectId,
+      input.episodeId,
+      input.type,
+      ts,
+      ts,
+    );
+    return this.getJob(id)!;
+  }
+
+  updateJob(
+    id: string,
+    patch: Partial<Pick<RenderJob, 'status' | 'progress' | 'stage' | 'outputUrl' | 'error'>>,
+  ): RenderJob | undefined {
+    const existing = this.getJob(id);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    const status = patch.status ?? existing.status;
+    const progress = patch.progress ?? existing.progress;
+    const stage = patch.stage ?? existing.stage;
+    const outputUrl = patch.outputUrl !== undefined ? patch.outputUrl : (existing.outputUrl ?? null);
+    const error = patch.error !== undefined ? patch.error : (existing.error ?? null);
+    this.db.run(
+      `UPDATE render_jobs SET status = ?, progress = ?, stage = ?, output_url = ?, error = ?, updated_at = ? WHERE id = ?`,
+      status,
+      progress,
+      stage,
+      outputUrl || null,
+      error || null,
+      ts,
+      id,
+    );
+    return this.getJob(id);
+  }
+
+  getJob(id: string): RenderJob | undefined {
+    const row = this.db.get<Row>('SELECT * FROM render_jobs WHERE id = ?', id);
+    return row ? mapJob(row) : undefined;
+  }
+
+  listJobsByEpisode(episodeId: string): RenderJob[] {
+    return this.db
+      .all<Row>(
+        'SELECT * FROM render_jobs WHERE episode_id = ? ORDER BY created_at DESC, rowid DESC',
+        episodeId,
+      )
+      .map(mapJob);
+  }
+
+  markPendingJobsAfterRestart(): void {
+    const ts = nowIso();
+    this.db.run(
+      `UPDATE render_jobs SET status = 'failed', error = 'Server restarted before render finished', stage = '已中断', updated_at = ? WHERE status IN ('queued', 'running')`,
+      ts,
+    );
+  }
+
+  /* ----------------------------- Settings ------------------------------- */
+
+  getSettings(): ProviderSettings {
+    const row = this.db.get<Row>('SELECT value FROM app_settings WHERE key = ?', 'providers');
+    if (!row || typeof row.value !== 'string') return structuredClone(DEFAULT_PROVIDER_SETTINGS);
+    try {
+      const parsed = JSON.parse(row.value) as Partial<ProviderSettings>;
+      return this.mergeSettings(parsed);
+    } catch {
+      return structuredClone(DEFAULT_PROVIDER_SETTINGS);
+    }
+  }
+
+  mergeSettings(partial: Partial<ProviderSettings>): ProviderSettings {
+    const base = DEFAULT_PROVIDER_SETTINGS;
+    return {
+      mode: (partial.mode ?? base.mode) as ProviderMode,
+      llm: { ...base.llm, ...(partial.llm ?? {}) },
+      image: { ...base.image, ...(partial.image ?? {}) },
+      video: { ...base.video, ...(partial.video ?? {}) },
+      tts: { ...base.tts, ...(partial.tts ?? {}) },
+    };
+  }
+
+  saveSettings(settings: ProviderSettings): ProviderSettings {
+    const ts = nowIso();
+    this.db.run(
+      `INSERT INTO app_settings (key, value, updated_at) VALUES ('providers', ?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+      JSON.stringify(settings),
+      ts,
+    );
+    return this.getSettings();
+  }
+}
+
+/** Presence rows are ephemeral and tracked in memory by the collab hub. */
+export type StoredPeerPresence = PeerPresence;
