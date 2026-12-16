@@ -43,14 +43,15 @@ import {
   type ShotStatus,
   type UpdateShotInput,
 } from '@drama-mesh/shared';
+import { mediaUrl } from '../lib/api';
 import { useStudioStore } from '../store/useStudioStore';
 import {
   assetTypeLabel,
   cn,
   copyToClipboard,
+  formatMemberTag,
   formatRelativeTime,
   roleColor,
-  roleLabel,
   shotStatusLabel,
 } from '../lib/ui';
 import { STATUS_UI } from '../lib/ui';
@@ -585,7 +586,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                   className="truncate text-xs font-semibold"
                   style={{ color: otherLock.holderColor }}
                 >
-                  {roleLabel(otherLock.holderRole)}·{otherLock.holderName} 正在编辑此镜头
+                  {formatMemberTag(otherLock.holderRole, otherLock.holderName)} 正在编辑此镜头
                 </span>
                 <span className="hidden text-[10px] text-slate-400 sm:inline">
                   · 参数已锁定为只读
@@ -629,7 +630,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                         className="h-1.5 w-1.5 rounded-full"
                         style={{ backgroundColor: peer.color }}
                       />
-                      {roleLabel(peer.role)}·{peer.name} 在看
+                      {formatMemberTag(peer.role, peer.name)} 在看
                     </span>
                   ))}
                 </span>
@@ -655,8 +656,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                   <span className="flex h-4 w-4 items-center justify-center rounded-full bg-black/35 text-[8px] font-bold">
                     {shot.assigneeName.slice(0, 1)}
                   </span>
-                  {shot.assigneeRole ? roleLabel(shot.assigneeRole) : '成员'} ·{' '}
-                  {shot.assigneeName}
+                  {formatMemberTag(shot.assigneeRole, shot.assigneeName)}
                 </span>
               ) : (
                 <span className="rounded-full border border-dashed border-studio-border px-2 py-0.5 text-[11px] text-slate-500">
@@ -1172,7 +1172,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                 controls
                 playsInline
                 preload="metadata"
-                src={shot.videoUrl}
+                src={mediaUrl(shot.videoUrl)}
                 className="max-h-[300px] w-full rounded-xl border border-studio-border bg-black object-contain"
               />
             ) : (
@@ -1275,7 +1275,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                 key={shot.audioUrl}
                 controls
                 preload="metadata"
-                src={shot.audioUrl}
+                src={mediaUrl(shot.audioUrl)}
                 className="h-10 w-full rounded-lg"
               />
             ) : null}

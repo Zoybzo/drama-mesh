@@ -28,6 +28,7 @@ import {
   type ProjectSummary,
   type VisualStylePreset,
 } from '@drama-mesh/shared';
+import { mediaUrl } from '../lib/api';
 import { useStudioStore } from '../store/useStudioStore';
 import {
   aspectLabel,
@@ -364,7 +365,7 @@ export default function ProjectHall() {
                     >
                       {project.coverImageUrl ? (
                         <img
-                          src={project.coverImageUrl}
+                          src={mediaUrl(project.coverImageUrl)}
                           alt={project.title}
                           className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.04]"
                         />

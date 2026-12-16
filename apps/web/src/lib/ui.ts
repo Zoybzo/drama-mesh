@@ -38,6 +38,30 @@ export function roleColor(role: StudioRole): string {
   return getStudioRoleMeta(role).color;
 }
 
+/**
+ * Formats a collaborator label such as 「导演·老陈」 without duplicating the
+ * role prefix when the stored display name already carries it.
+ */
+export function formatMemberTag(
+  role: StudioRole | null | undefined,
+  name: string | null | undefined,
+): string {
+  const cleaned = (name ?? '').trim();
+  if (!role) return cleaned || '未命名';
+  const label = roleLabel(role);
+  if (!cleaned) return label;
+  if (
+    cleaned === label ||
+    cleaned.startsWith(`${label}·`) ||
+    cleaned.startsWith(`${label} ·`) ||
+    cleaned.startsWith(`${label}-`) ||
+    cleaned.startsWith(`${label} `)
+  ) {
+    return cleaned;
+  }
+  return `${label}·${cleaned}`;
+}
+
 export function styleLabel(value: string): string {
   return VISUAL_STYLES.find((style) => style.value === value)?.label ?? value;
 }

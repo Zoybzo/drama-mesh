@@ -23,8 +23,8 @@ import {
 import { useStudioStore } from '../store/useStudioStore';
 import {
   cn,
+  formatMemberTag,
   initialsOf,
-  roleLabel,
   styleLabel,
   tabLabel,
 } from '../lib/ui';
@@ -63,14 +63,14 @@ function PeerAvatar({
           borderColor: peer.color,
           color: peer.color,
         }}
-        aria-label={`${roleLabel(peer.role)}·${peer.name}`}
+        aria-label={formatMemberTag(peer.role, peer.name)}
       >
         {initialsOf(peer.name)}
       </div>
       {showTooltip ? (
         <div className="pointer-events-none absolute top-full left-1/2 z-50 mt-2 hidden -translate-x-1/2 whitespace-nowrap rounded-lg border border-studio-border bg-[#0d111b] px-2.5 py-1.5 text-[11px] leading-4 shadow-2xl group-hover/peer:block">
           <div className="font-semibold text-slate-100">
-            {roleLabel(peer.role)} · {peer.name}
+            {formatMemberTag(peer.role, peer.name)}
           </div>
           <div className="text-slate-400">
             正在查看：{tabLabel(peer.activeTab)}
@@ -295,7 +295,7 @@ export default function TopBar() {
                       key={peer.clientId}
                       className="h-2 w-2 rounded-full ring-2 ring-[#0d111b]"
                       style={{ backgroundColor: peer.color }}
-                      title={`${roleLabel(peer.role)}·${peer.name} 正在此模块`}
+                      title={`${formatMemberTag(peer.role, peer.name)} 正在此模块`}
                     />
                   ))}
                 </span>

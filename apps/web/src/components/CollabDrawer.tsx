@@ -12,9 +12,9 @@ import { useStudioStore } from '../store/useStudioStore';
 import {
   cn,
   formatClock,
+  formatMemberTag,
   formatRelativeTime,
   initialsOf,
-  roleLabel,
 } from '../lib/ui';
 
 type DrawerTab = 'chat' | 'activity';
@@ -212,7 +212,7 @@ export default function CollabDrawer() {
                         )}
                       >
                         <span style={{ color: message.actorColor }} className="font-semibold">
-                          {roleLabel(message.actorRole)} · {message.actorName}
+                          {formatMemberTag(message.actorRole, message.actorName)}
                         </span>
                         <span className="timecode">{formatClock(message.createdAt)}</span>
                       </div>
@@ -366,7 +366,7 @@ export default function CollabDrawer() {
                           className="truncate text-[11px] font-semibold"
                           style={{ color: activity.actorColor }}
                         >
-                          {roleLabel(activity.actorRole)} · {activity.actorName}
+                          {formatMemberTag(activity.actorRole, activity.actorName)}
                         </span>
                         <span className="timecode shrink-0 text-[10px] text-slate-500">
                           {formatRelativeTime(activity.createdAt)}

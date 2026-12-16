@@ -13,8 +13,9 @@ import {
   X,
 } from 'lucide-react';
 import type { AspectRatio, FrameTarget, ReviewPin } from '@drama-mesh/shared';
+import { mediaUrl } from '../lib/api';
 import { useStudioStore } from '../store/useStudioStore';
-import { cn, formatRelativeTime, roleLabel } from '../lib/ui';
+import { cn, formatMemberTag, formatRelativeTime } from '../lib/ui';
 
 interface FrameAnnotatorProps {
   shotId: string;
@@ -213,7 +214,7 @@ export default function FrameAnnotator({
               onClick={handleFrameClick}
             >
               <img
-                src={imageUrl}
+                src={mediaUrl(imageUrl)}
                 alt={`${frameLabel}画面`}
                 draggable={false}
                 className="pointer-events-none absolute inset-0 h-full w-full object-cover select-none"
@@ -257,7 +258,7 @@ export default function FrameAnnotator({
                       height: 24,
                       borderColor: isSelected ? '#ffffff' : 'rgba(255,255,255,0.82)',
                     }}
-                    title={`#${number} ${roleLabel(pin.authorRole)}·${pin.authorName}：${pin.content}`}
+                    title={`#${number} ${formatMemberTag(pin.authorRole, pin.authorName)}：${pin.content}`}
                   >
                     {pin.resolved ? (
                       <Check className="h-3 w-3 stroke-[3]" />
@@ -370,7 +371,7 @@ export default function FrameAnnotator({
                   className="h-1.5 w-1.5 rounded-full"
                   style={{ backgroundColor: identity.color }}
                 />
-                {roleLabel(identity.role)}·{identity.name}
+                {formatMemberTag(identity.role, identity.name)}
               </span>
               <div className="flex items-center gap-1">
                 <button
@@ -456,7 +457,7 @@ export default function FrameAnnotator({
                         </p>
                         <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-[9px] text-slate-500">
                           <span style={{ color: pin.authorColor }}>
-                            {roleLabel(pin.authorRole)}·{pin.authorName}
+                            {formatMemberTag(pin.authorRole, pin.authorName)}
                           </span>
                           <span>·</span>
                           <span>{formatRelativeTime(pin.createdAt)}</span>

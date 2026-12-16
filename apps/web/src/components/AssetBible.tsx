@@ -31,15 +31,16 @@ import {
   type UpdateAssetInput,
   type WardrobeItemInput,
 } from '@drama-mesh/shared';
+import { mediaUrl } from '../lib/api';
 import { useStudioStore } from '../store/useStudioStore';
 import {
   assetTypeLabel,
   cn,
+  formatMemberTag,
   formatRelativeTime,
   generateConsistencySeed,
   initialsOf,
   makeId,
-  roleLabel,
 } from '../lib/ui';
 
 const TYPE_STYLE: Record<
@@ -283,7 +284,7 @@ export default function AssetBible() {
               )}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
               {filtered.map((asset) => {
                 const style = TYPE_STYLE[asset.type];
                 const Icon = style.icon;
@@ -323,13 +324,13 @@ export default function AssetBible() {
                         : undefined
                     }
                   >
-                    <div className="relative aspect-[16/10] w-full overflow-hidden bg-studio-bg">
+                    <div className="relative aspect-[3/4] w-full overflow-hidden bg-studio-bg">
                       {preview ? (
                         <img
-                          src={preview}
+                          src={mediaUrl(preview)}
                           alt={asset.name}
-                          loading="lazy"
-                          className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.03]"
+                          loading="eager"
+                          className="h-full w-full object-cover object-top transition duration-500 group-hover:scale-[1.03]"
                         />
                       ) : (
                         <div
@@ -367,10 +368,10 @@ export default function AssetBible() {
                               borderColor: `${lock.holderColor}88`,
                               backgroundColor: `${lock.holderColor}22`,
                             }}
-                            title={`${roleLabel(lock.holderRole)}·${lock.holderName} 正在编辑`}
+                            title={`${formatMemberTag(lock.holderRole, lock.holderName)} 正在编辑`}
                           >
                             <Lock className="h-2.5 w-2.5" />
-                            {roleLabel(lock.holderRole)}·{lock.holderName} 编辑中
+                            {formatMemberTag(lock.holderRole, lock.holderName)} 编辑中
                           </span>
                         ) : viewers.length > 0 ? (
                           <span
@@ -385,7 +386,7 @@ export default function AssetBible() {
                               className="live-dot"
                               style={{ backgroundColor: viewers[0].color }}
                             />
-                            {roleLabel(viewers[0].role)}·{viewers[0].name} 在看
+                            {formatMemberTag(viewers[0].role, viewers[0].name)} 在看
                           </span>
                         ) : null}
                       </div>
@@ -1042,7 +1043,7 @@ function AssetEditorDrawer({
                   className="truncate text-xs font-semibold"
                   style={{ color: lock.holderColor }}
                 >
-                  {roleLabel(lock.holderRole)}·{lock.holderName} 正在编辑此资产
+                  {formatMemberTag(lock.holderRole, lock.holderName)} 正在编辑此资产
                 </span>
                 <span className="hidden text-[10px] text-slate-400 sm:inline">
                   · 字段已锁定为只读
@@ -1073,7 +1074,7 @@ function AssetEditorDrawer({
               {viewers.length > 0 ? (
                 <span className="flex items-center gap-1 text-slate-400">
                   <Users className="h-3 w-3" />
-                  {viewers.map((peer) => `${roleLabel(peer.role)}·${peer.name}`).join('、')} 正在查看
+                  {viewers.map((peer) => formatMemberTag(peer.role, peer.name)).join('、')} 正在查看
                 </span>
               ) : null}
             </div>
@@ -1081,17 +1082,18 @@ function AssetEditorDrawer({
 
           {/* Preview */}
           <div className="relative overflow-hidden rounded-2xl border border-studio-border bg-studio-bg">
-            <div className="relative aspect-[16/9] w-full">
+            <div className="relative flex min-h-[260px] max-h-[420px] w-full items-center justify-center bg-black/40">
               {preview ? (
                 <img
-                  src={preview}
+                  src={mediaUrl(preview)}
                   alt={asset.name}
-                  className="h-full w-full object-cover"
+                  loading="eager"
+                  className="max-h-[420px] w-full object-contain"
                 />
               ) : (
                 <div
                   className={cn(
-                    'flex h-full w-full flex-col items-center justify-center gap-2 bg-gradient-to-br',
+                    'relative flex h-[260px] w-full flex-col items-center justify-center gap-2 bg-gradient-to-br',
                     style.gradient,
                   )}
                 >
@@ -1362,8 +1364,9 @@ function AssetEditorDrawer({
                     </div>
                     {item.imageUrl.trim() ? (
                       <img
-                        src={item.imageUrl.trim()}
+                        src={mediaUrl(item.imageUrl.trim())}
                         alt={item.name || '造型图'}
+                        loading="eager"
                         className="mt-2 h-20 w-full rounded-lg border border-studio-border object-cover"
                       />
                     ) : null}

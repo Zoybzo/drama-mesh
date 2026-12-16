@@ -44,6 +44,7 @@ import {
   type ShotStatus,
   type StudioRole,
 } from '@drama-mesh/shared';
+import { mediaUrl } from '../lib/api';
 import { useStudioStore } from '../store/useStudioStore';
 import {
   STATUS_UI,
@@ -51,10 +52,10 @@ import {
   assetTypeLabel,
   cameraMoveLabel,
   cn,
+  formatMemberTag,
   formatShortDuration,
   initialsOf,
   roleColor,
-  roleLabel,
   shotSizeLabel,
   shotStatusLabel,
 } from '../lib/ui';
@@ -385,7 +386,7 @@ export default function StoryboardDesk() {
             style={{ backgroundColor: lock.holderColor }}
           />
           <span className="min-w-0 flex-1 truncate">
-            {roleLabel(lock.holderRole)}·{lock.holderName} 正在编辑
+            {formatMemberTag(lock.holderRole, lock.holderName)} 正在编辑
           </span>
           {identity.role === 'director' ? (
             <button
@@ -415,7 +416,7 @@ export default function StoryboardDesk() {
           <span className="min-w-0 truncate">
             {viewers
               .slice(0, 2)
-              .map((peer) => `${roleLabel(peer.role)}·${peer.name}`)
+              .map((peer) => formatMemberTag(peer.role, peer.name))
               .join('、')}
             {viewers.length > 2 ? ` 等 ${viewers.length} 人` : ''} 正在查看
           </span>
@@ -445,7 +446,7 @@ export default function StoryboardDesk() {
           backgroundColor: `${color}14`,
           color,
         }}
-        title={`${shot.assigneeRole ? roleLabel(shot.assigneeRole) : '成员'} · ${shot.assigneeName}`}
+        title={formatMemberTag(shot.assigneeRole, shot.assigneeName)}
       >
         <span
           className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[8px] font-bold text-black"
@@ -454,8 +455,7 @@ export default function StoryboardDesk() {
           {initialsOf(shot.assigneeName)}
         </span>
         <span className={cn('truncate font-semibold', compact ? 'text-[9px]' : 'text-[10px]')}>
-          {shot.assigneeRole ? `${roleLabel(shot.assigneeRole)}·` : ''}
-          {shot.assigneeName}
+          {formatMemberTag(shot.assigneeRole, shot.assigneeName)}
         </span>
       </span>
     );
@@ -541,9 +541,9 @@ export default function StoryboardDesk() {
             >
               {shot.startFrameUrl ? (
                 <img
-                  src={shot.startFrameUrl}
+                  src={mediaUrl(shot.startFrameUrl)}
                   alt={shot.title}
-                  loading="lazy"
+                  loading="eager"
                   draggable={false}
                   className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.04]"
                 />
@@ -702,9 +702,9 @@ export default function StoryboardDesk() {
                     >
                       {shot.startFrameUrl ? (
                         <img
-                          src={shot.startFrameUrl}
+                          src={mediaUrl(shot.startFrameUrl)}
                           alt={shot.title}
-                          loading="lazy"
+                          loading="eager"
                           draggable={false}
                           className="h-full w-full object-cover"
                         />
@@ -801,12 +801,12 @@ export default function StoryboardDesk() {
                           style={{ color: lock.holderColor }}
                         >
                           <Lock className="h-2.5 w-2.5" />
-                          {roleLabel(lock.holderRole)}·{lock.holderName} 编辑中
+                          {formatMemberTag(lock.holderRole, lock.holderName)} 编辑中
                         </span>
                       ) : viewers.length > 0 ? (
                         <span className="inline-flex items-center gap-1 text-[9px] text-cyan-300/85">
                           <span className="live-dot bg-cyan-400" />
-                          {roleLabel(viewers[0]!.role)}·{viewers[0]!.name} 在看
+                          {formatMemberTag(viewers[0]!.role, viewers[0]!.name)} 在看
                         </span>
                       ) : null}
                     </div>
@@ -929,9 +929,9 @@ export default function StoryboardDesk() {
                       >
                         {shot.startFrameUrl ? (
                           <img
-                            src={shot.startFrameUrl}
+                            src={mediaUrl(shot.startFrameUrl)}
                             alt={shot.title}
-                            loading="lazy"
+                            loading="eager"
                             draggable={false}
                             className="h-full w-full object-cover"
                           />
@@ -1150,8 +1150,7 @@ export default function StoryboardDesk() {
                   <option value="unassigned">未认领</option>
                   {assigneeOptions.map((item) => (
                     <option key={item.key} value={item.key}>
-                      {item.role ? `${roleLabel(item.role)}·` : ''}
-                      {item.name}
+                      {formatMemberTag(item.role, item.name)}
                     </option>
                   ))}
                 </select>

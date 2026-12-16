@@ -35,11 +35,11 @@ import type {
 import { useStudioStore } from '../store/useStudioStore';
 import {
   cn,
+  formatMemberTag,
   formatShortDuration,
   formatRelativeTime,
   initialsOf,
   makeId,
-  roleLabel,
   splitHookTags,
 } from '../lib/ui';
 
@@ -201,7 +201,7 @@ export default function ScriptStudio() {
       pushToast({
         tone: 'warning',
         title: '场次已被锁定',
-        message: `${roleLabel(otherLock.holderRole)}·${otherLock.holderName} 正在编辑此场次`,
+        message: `${formatMemberTag(otherLock.holderRole, otherLock.holderName)} 正在编辑此场次`,
       });
       return;
     }
@@ -768,7 +768,7 @@ function LockBanner({
         </div>
         <span className="live-dot" style={{ backgroundColor: lock.holderColor }} />
         <span className="truncate text-xs font-semibold" style={{ color: lock.holderColor }}>
-          {roleLabel(lock.holderRole)}·{lock.holderName} 正在编辑
+          {formatMemberTag(lock.holderRole, lock.holderName)} 正在编辑
         </span>
         {note ? <span className="hidden text-[10px] text-slate-400 sm:inline">· {note}</span> : null}
       </div>
@@ -946,13 +946,13 @@ function SceneCard({
                       backgroundColor: `${peer.color}14`,
                       color: peer.color,
                     }}
-                    title={`${roleLabel(peer.role)}·${peer.name} 正在查看本场`}
+                    title={`${formatMemberTag(peer.role, peer.name)} 正在查看本场`}
                   >
                     <span
                       className="h-1.5 w-1.5 rounded-full"
                       style={{ backgroundColor: peer.color }}
                     />
-                    {roleLabel(peer.role)}·{peer.name} 正在查看
+                    {formatMemberTag(peer.role, peer.name)} 正在查看
                   </span>
                 ))}
                 {isEditing ? (

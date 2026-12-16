@@ -29,16 +29,16 @@ import {
   Volume2,
 } from 'lucide-react';
 import { formatTimecode, type Shot } from '@drama-mesh/shared';
-import { api } from '../lib/api';
+import { api, mediaUrl } from '../lib/api';
 import { useStudioStore } from '../store/useStudioStore';
 import {
   STATUS_UI,
   aspectShortLabel,
   cameraMoveLabel,
   cn,
+  formatMemberTag,
   formatRulerTick,
   formatShortDuration,
-  roleLabel,
   shotSizeLabel,
   shotStatusLabel,
 } from '../lib/ui';
@@ -638,8 +638,8 @@ export default function TimelineStudio() {
                   <video
                     ref={videoRef}
                     key={`${currentShot.id}:${currentShot.videoUrl}`}
-                    src={currentShot.videoUrl}
-                    poster={currentShot.startFrameUrl ?? undefined}
+                    src={mediaUrl(currentShot.videoUrl)}
+                    poster={mediaUrl(currentShot.startFrameUrl) || undefined}
                     playsInline
                     muted
                     preload="metadata"
@@ -647,8 +647,9 @@ export default function TimelineStudio() {
                   />
                 ) : currentShot.startFrameUrl ? (
                   <img
-                    src={currentShot.startFrameUrl}
+                    src={mediaUrl(currentShot.startFrameUrl)}
                     alt={currentShot.title}
+                    loading="eager"
                     className="h-full w-full object-cover"
                   />
                 ) : (
@@ -673,72 +674,59 @@ export default function TimelineStudio() {
 
               {currentShot ? (
                 <>
-                  <div className="pointer-events-none absolute inset-x-0 top-0 h-20 bg-gradient-to-b from-black/80 via-black/30 to-transparent" />
-                  <div className="pointer-events-none absolute inset-x-0 bottom-0 h-32 bg-gradient-to-t from-black/90 via-black/40 to-transparent" />
-
-                  {/* Top HUD */}
-                  <div className="absolute top-3 left-3 flex flex-wrap items-center gap-1.5">
-                    <span className="inline-flex items-center gap-1 rounded-md border border-amber-400/35 bg-black/65 px-2 py-1 backdrop-blur-sm">
-                      <span className="timecode text-[10px] font-bold text-amber-200">
-                        SHOT #{pad2(currentIndex + 1)}
+                  {/* Top HUD: flex row keeps shot info and status pill from ever overlapping */}
+                  <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/30 to-transparent px-2.5 py-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400/35 bg-black/65 px-2 py-1 backdrop-blur-sm">
+                        <span className="timecode text-[10px] font-bold whitespace-nowrap text-amber-200">
+                          SHOT #{pad2(currentIndex + 1)}
+                        </span>
                       </span>
-                    </span>
-                    <span className="rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[10px] font-medium text-slate-200 backdrop-blur-sm">
-                      {shotSizeLabel(currentShot.shotSize)}
-                    </span>
-                    <span className="rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[10px] font-medium text-slate-200 backdrop-blur-sm">
-                      {cameraMoveLabel(currentShot.cameraMove)}
-                    </span>
-                    {currentShot.videoUrl ? (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-cyan-400/35 bg-black/65 px-1.5 py-1 text-[9px] font-semibold text-cyan-200 backdrop-blur-sm">
-                        <Video className="h-2.5 w-2.5" />
-                        视频
+                      <span className="min-w-0 truncate rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[10px] font-medium text-slate-200 backdrop-blur-sm">
+                        {shotSizeLabel(currentShot.shotSize)}
                       </span>
-                    ) : null}
-                  </div>
-                  <div className="absolute top-3 right-3 flex items-center gap-1.5">
+                    </div>
                     {isPlaying ? (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-rose-400/40 bg-black/65 px-2 py-1 text-[9px] font-bold tracking-wider text-rose-300 backdrop-blur-sm">
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/40 bg-black/65 px-2 py-1 text-[9px] font-bold tracking-wider whitespace-nowrap text-rose-300 backdrop-blur-sm">
                         <span className="live-dot bg-rose-400" />
-                        LIVE PREVIEW
+                        PLAYING
                       </span>
                     ) : (
-                      <span className="rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[9px] font-semibold text-slate-400 backdrop-blur-sm">
+                      <span className="shrink-0 rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[9px] font-semibold whitespace-nowrap text-slate-400 backdrop-blur-sm">
                         PAUSED
                       </span>
                     )}
                   </div>
 
-                  {/* Subtitle bar */}
-                  {currentShot.dialogue ? (
-                    <div className="pointer-events-none absolute inset-x-0 bottom-9 flex justify-center px-5">
-                      <div className="max-w-[94%] rounded-lg border border-white/10 bg-black/70 px-3 py-1.5 text-center backdrop-blur-sm">
-                        {speakerName ? (
-                          <span className="mr-1 text-[10px] font-bold text-amber-300">
-                            {speakerName}：
+                  {/* Bottom HUD: subtitle and metadata bar stack in normal flow, so they cannot overlap */}
+                  <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col gap-1.5 bg-gradient-to-t from-black/90 via-black/45 to-transparent px-2.5 pt-8 pb-2">
+                    {currentShot.dialogue ? (
+                      <div className="flex justify-center">
+                        <div className="line-clamp-3 max-w-full rounded-lg border border-white/10 bg-black/70 px-2.5 py-1.5 text-center backdrop-blur-sm">
+                          {speakerName ? (
+                            <span className="mr-1 text-[10px] font-bold text-amber-300">
+                              {speakerName}：
+                            </span>
+                          ) : null}
+                          <span className="text-[12px] leading-5 font-semibold break-words text-white">
+                            {currentShot.dialogue}
                           </span>
-                        ) : null}
-                        <span className="text-[13px] leading-5 font-semibold text-white">
-                          {currentShot.dialogue}
-                        </span>
-                        {currentShot.emotion ? (
-                          <span className="ml-1.5 text-[9px] text-slate-400">
-                            （{currentShot.emotion}）
-                          </span>
-                        ) : null}
+                          {currentShot.emotion ? (
+                            <span className="ml-1.5 text-[9px] text-slate-400">
+                              （{currentShot.emotion}）
+                            </span>
+                          ) : null}
+                        </div>
                       </div>
+                    ) : null}
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="min-w-0 flex-1 truncate text-[10px] text-slate-300/90">
+                        {currentShot.title}
+                      </span>
+                      <span className="timecode shrink-0 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap tabular-nums text-slate-200">
+                        {formatTimecode(playhead)} / {formatTimecode(totalDuration)}
+                      </span>
                     </div>
-                  ) : null}
-
-                  <div className="pointer-events-none absolute bottom-2.5 left-3 max-w-[48%]">
-                    <span className="block truncate text-[10px] text-slate-300/90">
-                      {currentShot.title}
-                    </span>
-                  </div>
-                  <div className="pointer-events-none absolute right-3 bottom-2.5">
-                    <span className="timecode rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold text-slate-200">
-                      {formatTimecode(playhead)} / {formatTimecode(totalDuration)}
-                    </span>
                   </div>
                 </>
               ) : null}
@@ -747,7 +735,7 @@ export default function TimelineStudio() {
                 <audio
                   ref={audioRef}
                   key={`${currentShot.id}:${currentShot.audioUrl}`}
-                  src={currentShot.audioUrl}
+                  src={mediaUrl(currentShot.audioUrl)}
                   preload="auto"
                   className="hidden"
                 />
@@ -1024,9 +1012,9 @@ export default function TimelineStudio() {
                         >
                           {shot.startFrameUrl ? (
                             <img
-                              src={shot.startFrameUrl}
+                              src={mediaUrl(shot.startFrameUrl)}
                               alt={shot.title}
-                              loading="lazy"
+                              loading="eager"
                               draggable={false}
                               className="absolute inset-0 h-full w-full object-cover opacity-70 transition group-hover:opacity-90"
                             />
@@ -1343,8 +1331,7 @@ export default function TimelineStudio() {
                         style={{ backgroundColor: otherLock.holderColor }}
                       />
                       <span className="truncate">
-                        {roleLabel(otherLock.holderRole)}·{otherLock.holderName}{' '}
-                        正在编辑
+                        {formatMemberTag(otherLock.holderRole, otherLock.holderName)} 正在编辑
                       </span>
                     </div>
                     <div className="mt-1.5 flex items-center justify-between gap-2">
@@ -1518,7 +1505,7 @@ export default function TimelineStudio() {
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <a
-                href={srtUrl}
+                href={mediaUrl(srtUrl)}
                 download
                 className="btn btn-secondary btn-sm"
                 title="下载本集 SRT 字幕文件"
@@ -1527,7 +1514,7 @@ export default function TimelineStudio() {
                 下载 .srt 字幕
               </a>
               <a
-                href={csvUrl}
+                href={mediaUrl(csvUrl)}
                 download
                 className="btn btn-secondary btn-sm"
                 title="下载本集 CSV 分镜表"
@@ -1536,7 +1523,7 @@ export default function TimelineStudio() {
                 下载 .csv 分镜表
               </a>
               <a
-                href={htmlUrl}
+                href={mediaUrl(htmlUrl)}
                 target="_blank"
                 rel="noreferrer"
                 className="btn btn-secondary btn-sm"
@@ -1656,7 +1643,7 @@ export default function TimelineStudio() {
                       controls
                       playsInline
                       preload="metadata"
-                      src={mp4Job.outputUrl}
+                      src={mediaUrl(mp4Job.outputUrl)}
                       className="max-h-[360px] w-full rounded-xl border border-studio-border bg-black object-contain"
                     />
                     <div className="flex flex-col justify-center gap-2">
@@ -1670,7 +1657,7 @@ export default function TimelineStudio() {
                         {formatTimecode(totalDuration)}）。
                       </p>
                       <a
-                        href={mp4Job.outputUrl}
+                        href={mediaUrl(mp4Job.outputUrl)}
                         download={`dramamesh-ep${episode.episodeNumber}.mp4`}
                         className="btn btn-primary btn-sm justify-center"
                       >

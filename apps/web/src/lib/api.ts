@@ -183,6 +183,23 @@ function enc(value: string): string {
   return encodeURIComponent(value);
 }
 
+/**
+ * Resolves a backend media URL for <img>/<video>/<audio> and download links.
+ *
+ * When the room PIN gate is enabled the server requires `x-room-pin` or `?pin=`
+ * for `/media/*`. Browser media elements cannot send custom headers, so the PIN
+ * saved by this device is appended to the query string. Non-media URLs and
+ * empty values are returned unchanged.
+ */
+export function mediaUrl(url?: string | null): string {
+  if (!url) return '';
+  if (!url.startsWith('/media/')) return url;
+  const pin = getStoredRoomPin();
+  if (!pin) return url;
+  const separator = url.includes('?') ? '&' : '?';
+  return `${url}${separator}pin=${encodeURIComponent(pin)}`;
+}
+
 export const api = {
   /* ----------------------------- Health & LAN ----------------------------- */
   getHealth: () => request<HealthInfo>('/api/health'),
