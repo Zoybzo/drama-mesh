@@ -8,6 +8,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import {
+  AlertTriangle,
   ArrowRight,
   CheckCircle2,
   Clapperboard,
@@ -35,6 +36,7 @@ import {
   formatTimecode,
   type Asset,
   type AssetType,
+  type BatchDryRunPreview,
   type BatchShotTarget,
   type CameraMove,
   type CreateShotInput,
@@ -48,6 +50,7 @@ import {
   type StudioRole,
 } from '@drama-mesh/shared';
 import { mediaUrl } from '../lib/api';
+import { previewBatchShots } from '../lib/api-director';
 import { listEpisodeRenderJobs, useStudioStore } from '../store/useStudioStore';
 import {
   STATUS_UI,
@@ -58,10 +61,12 @@ import {
   formatMemberTag,
   formatShortDuration,
   initialsOf,
+  messageOf,
   roleColor,
   shotSizeLabel,
   shotStatusLabel,
 } from '../lib/ui';
+import BatchDryRunModal from './BatchDryRunModal';
 import ShotInspector from './ShotInspector';
 
 type ViewMode = 'grid' | 'table' | 'kanban';
@@ -122,10 +127,16 @@ export default function StoryboardDesk() {
   const claimShot = useStudioStore((state) => state.claimShot);
   const acquireLock = useStudioStore((state) => state.acquireLock);
   const startBatchGenerateShots = useStudioStore((state) => state.startBatchGenerateShots);
+  const retryFailedRenderJob = useStudioStore((state) => state.retryFailedRenderJob);
   const loadEpisodeJobs = useStudioStore((state) => state.loadEpisodeJobs);
   const renderJobs = useStudioStore((state) => state.renderJobs);
   const pushToast = useStudioStore((state) => state.pushToast);
   const [batchBusy, setBatchBusy] = useState<BatchShotTarget | null>(null);
+  const [dryRun, setDryRun] = useState<{
+    target: BatchShotTarget;
+    preview: BatchDryRunPreview;
+  } | null>(null);
+  const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
 
   const [view, setView] = useState<ViewMode>('grid');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -201,6 +212,19 @@ export default function StoryboardDesk() {
             job.type === 'batch_videos' ||
             job.type === 'batch_audio') &&
           (job.status === 'queued' || job.status === 'running'),
+      ),
+    [renderJobs, episode?.id],
+  );
+
+  const failedBatchJobs = useMemo(
+    () =>
+      listEpisodeRenderJobs(renderJobs, episode?.id).filter(
+        (job) =>
+          (job.type === 'batch_frames' ||
+            job.type === 'batch_videos' ||
+            job.type === 'batch_audio') &&
+          (job.status === 'failed' || job.status === 'completed') &&
+          (job.failedItemIds?.length ?? 0) > 0,
       ),
     [renderJobs, episode?.id],
   );
@@ -309,8 +333,42 @@ export default function StoryboardDesk() {
   const handleBatchGenerate = async (target: BatchShotTarget) => {
     if (!episode || batchBusy) return;
     setBatchBusy(target);
-    await startBatchGenerateShots(episode.id, { target, onlyMissing: true });
-    setBatchBusy(null);
+    try {
+      const { preview } = await previewBatchShots(episode.id, {
+        target,
+        onlyMissing: true,
+      });
+      setDryRun({ target, preview });
+    } catch (error) {
+      pushToast({
+        tone: 'error',
+        title: '预算预览失败',
+        message: messageOf(error, '无法获取批量任务预览，请稍后重试'),
+      });
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleConfirmBatch = async () => {
+    if (!episode || !dryRun || batchBusy) return;
+    setBatchBusy(dryRun.target);
+    try {
+      const job = await startBatchGenerateShots(episode.id, {
+        target: dryRun.target,
+        onlyMissing: true,
+      });
+      if (job) setDryRun(null);
+    } finally {
+      setBatchBusy(null);
+    }
+  };
+
+  const handleRetryFailedJob = async (jobId: string) => {
+    if (retryingJobId) return;
+    setRetryingJobId(jobId);
+    await retryFailedRenderJob(jobId);
+    setRetryingJobId(null);
   };
 
   const handleClaim = async (event: ReactMouseEvent, shot: Shot) => {
@@ -630,6 +688,15 @@ export default function StoryboardDesk() {
                     #{String(shotNumber).padStart(2, '0')}
                   </span>
                 </span>
+                {shot.groupId ? (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-md border border-violet-400/50 bg-violet-500/25 px-1.5 py-0.5 font-mono text-[9px] font-bold text-violet-100 backdrop-blur-sm"
+                    title={`多镜合生分组 ${shot.groupId}`}
+                  >
+                    <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
+                    {shot.groupId}
+                  </span>
+                ) : null}
                 {shot.videoUrl ? (
                   <span
                     className="inline-flex items-center gap-1 rounded-md border border-cyan-400/35 bg-black/65 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200 backdrop-blur-sm"
@@ -764,6 +831,17 @@ export default function StoryboardDesk() {
                       <GripVertical className="h-3 w-3 cursor-grab text-slate-600" />
                       #{String(shotNumber).padStart(2, '0')}
                     </div>
+                    {shot.groupId ? (
+                      <div className="mt-1">
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full border border-violet-400/45 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-violet-100"
+                          title={`多镜合生分组 ${shot.groupId}`}
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
+                          {shot.groupId}
+                        </span>
+                      </div>
+                    ) : null}
                     {unresolved > 0 ? (
                       <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-rose-200">
                         <MessageSquare className="h-2.5 w-2.5" />
@@ -1027,12 +1105,22 @@ export default function StoryboardDesk() {
                             <GripVertical className="h-2.5 w-2.5 text-slate-600" />
                             #{String(shotNumber).padStart(2, '0')}
                           </span>
-                          {unresolved > 0 ? (
-                            <span className="inline-flex items-center gap-0.5 rounded-full border border-rose-400/40 bg-rose-500/10 px-1 py-px text-[8px] font-bold text-rose-200">
-                              <MessageSquare className="h-2 w-2" />
-                              {unresolved}
-                            </span>
-                          ) : null}
+                          <span className="flex min-w-0 items-center gap-1">
+                            {shot.groupId ? (
+                              <span
+                                className="truncate rounded border border-violet-400/40 bg-violet-500/15 px-1 py-px font-mono text-[8px] font-bold text-violet-100"
+                                title={`多镜合生分组 ${shot.groupId}`}
+                              >
+                                {shot.groupId}
+                              </span>
+                            ) : null}
+                            {unresolved > 0 ? (
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-rose-400/40 bg-rose-500/10 px-1 py-px text-[8px] font-bold text-rose-200">
+                                <MessageSquare className="h-2 w-2" />
+                                {unresolved}
+                              </span>
+                            ) : null}
+                          </span>
                         </div>
                         <h4 className="mt-0.5 line-clamp-2 text-[11px] leading-4 font-bold text-slate-100">
                           {shot.title}
@@ -1292,7 +1380,7 @@ export default function StoryboardDesk() {
                   ) : (
                     <Icon className="h-3 w-3" />
                   )}
-                  {busy ? '提交中…' : `一键${item.label}`}
+                  {busy ? '预算预览中…' : `一键${item.label}`}
                 </button>
               );
             })}
@@ -1336,6 +1424,54 @@ export default function StoryboardDesk() {
                 </div>
               </div>
             ))}
+          </div>
+        ) : null}
+
+        {failedBatchJobs.length > 0 ? (
+          <div className="space-y-2 rounded-xl border border-rose-400/25 bg-rose-500/[0.05] px-3 py-2">
+            {failedBatchJobs.map((job) => {
+              const failedCount = job.failedItemIds?.length ?? 0;
+              const jobLabel =
+                job.type === 'batch_frames'
+                  ? '批量首帧生成'
+                  : job.type === 'batch_videos'
+                    ? '批量视频生成'
+                    : '批量配音生成';
+              const retrying = retryingJobId === job.id;
+              return (
+                <div key={job.id}>
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-rose-100/90">
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <AlertTriangle className="h-3 w-3 shrink-0 text-rose-300" />
+                      <span className="truncate">
+                        {jobLabel}：{job.stage || job.error || '部分条目失败'}
+                        {` · 失败 ${failedCount} 项`}
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleRetryFailedJob(job.id)}
+                      disabled={retryingJobId !== null}
+                      className="btn btn-secondary btn-xs shrink-0 !border-rose-400/40 !text-rose-100 hover:!bg-rose-500/15"
+                      title="断点续跑：仅重试本批次失败的条目"
+                    >
+                      {retrying ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Sparkles className="h-3 w-3" />
+                      )}
+                      {retrying ? '提交重试中…' : `仅重试失败项 (${failedCount})`}
+                    </button>
+                  </div>
+                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-black/45">
+                    <div
+                      className="h-full rounded-full bg-gradient-to-r from-rose-500 to-amber-400 transition-all duration-300"
+                      style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
           </div>
         ) : null}
       </div>
@@ -1431,6 +1567,17 @@ export default function StoryboardDesk() {
             setCreateOpen(false);
             selectShot(shot.id);
           }}
+        />
+      ) : null}
+
+      {dryRun ? (
+        <BatchDryRunModal
+          preview={dryRun.preview}
+          busy={batchBusy !== null}
+          onCancel={() => {
+            if (batchBusy === null) setDryRun(null);
+          }}
+          onConfirm={() => void handleConfirmBatch()}
         />
       ) : null}
 
