@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import WebSocket from 'ws';
 import {
   api,
   actorHeaders,
@@ -571,5 +572,279 @@ describe('LAN realtime collaboration hub (WebSocket) + HTTP event broadcasting',
     director.send({ type: 'sync:ping', payload: { ts: 42 } });
     const pong = await director.waitFor((m) => m.type === 'sync:pong');
     expect(pong.payload.ts).toBe(42);
+  });
+
+  it('blocks cross-site public WebSocket origins and permits LAN origins', async () => {
+    const rejectedStatus = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${t.wsUrl}?projectId=${projectId}`, {
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error('timed out waiting for origin rejection'));
+      }, 5_000);
+      ws.once('open', () => {
+        clearTimeout(timer);
+        ws.close();
+        reject(new Error('cross-site WebSocket unexpectedly opened'));
+      });
+      ws.once('unexpected-response', (_req, res) => {
+        clearTimeout(timer);
+        res.resume();
+        resolve(res.statusCode ?? 0);
+      });
+      ws.once('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    expect(rejectedStatus).toBe(403);
+
+    const lanWs = new WebSocket(`${t.wsUrl}?projectId=${projectId}`, {
+      headers: { Origin: 'http://192.168.1.50:3456' },
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('timed out waiting for LAN WebSocket')), 5_000);
+        lanWs.once('open', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        lanWs.once('unexpected-response', (_req, res) => {
+          clearTimeout(timer);
+          res.resume();
+          reject(new Error(`LAN origin rejected with ${res.statusCode}`));
+        });
+        lanWs.once('error', (err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+      });
+      expect(lanWs.readyState).toBe(WebSocket.OPEN);
+    } finally {
+      lanWs.close();
+      await sleep(50);
+    }
+  });
+
+  it('enforces hub soft locks on REST writes and allows director force-override', async () => {
+    const otherHeaders = actorHeaders('美术·小B', 'artist', '#F472B6', 'art-ws-2');
+    artist.clearMessages();
+    artist.send({ type: 'lock:acquire', payload: { entityType: 'asset', entityId: assetId } });
+    await artist.waitFor(
+      (m) => m.type === 'lock:result' && m.payload.entityId === assetId && m.payload.ok === true,
+    );
+
+    const blockedPatch = await api<any>(t.baseUrl, 'PATCH', `/api/assets/${assetId}`, {
+      headers: otherHeaders,
+      body: { tags: ['锁定冲突'] },
+    });
+    expect(blockedPatch.status).toBe(423);
+    expect(blockedPatch.body.code).toBe('ENTITY_LOCKED');
+    expect(blockedPatch.body.details.lock.clientId).toBe(ARTIST_ID);
+
+    const blockedDelete = await api<any>(t.baseUrl, 'DELETE', `/api/assets/${assetId}`, {
+      headers: otherHeaders,
+    });
+    expect(blockedDelete.status).toBe(423);
+    expect(blockedDelete.body.code).toBe('ENTITY_LOCKED');
+
+    const ownPatch = await api<any>(t.baseUrl, 'PATCH', `/api/assets/${assetId}`, {
+      headers: artistHeaders,
+      body: { tags: ['主角', '第01集'] },
+    });
+    expect(ownPatch.status).toBe(200);
+
+    // Re-acquire right before force override in case the short test TTL elapsed.
+    artist.clearMessages();
+    artist.send({ type: 'lock:acquire', payload: { entityType: 'asset', entityId: assetId } });
+    await artist.waitFor(
+      (m) => m.type === 'lock:result' && m.payload.entityId === assetId && m.payload.ok === true,
+    );
+    const forcedPatch = await api<any>(t.baseUrl, 'PATCH', `/api/assets/${assetId}`, {
+      headers: { ...directorHeaders, 'x-lock-force': '1' },
+      body: { tags: ['主角', '第01集', '导演接管'] },
+    });
+    expect(forcedPatch.status).toBe(200);
+    expect(t.instance.hub.getEntityLock('asset', assetId)).toBeUndefined();
+  });
+
+  it('rejects cross-project lock releases', async () => {
+    const created = await api<any>(t.baseUrl, 'POST', '/api/projects', {
+      headers: directorHeaders,
+      body: { title: '另一个剧组' },
+    });
+    expect(created.status).toBe(201);
+    const otherProjectId = created.body.project.id as string;
+    const intruder = await connectWs(t.wsUrl, {
+      projectId: otherProjectId,
+      name: '隔壁导演',
+      role: 'director',
+      color: '#F59E0B',
+      clientId: 'intruder-1',
+    });
+    try {
+      await intruder.waitFor(
+        (m) => m.type === 'presence:state' && m.payload.peers.some((p: any) => p.clientId === 'intruder-1'),
+      );
+      artist.clearMessages();
+      artist.send({ type: 'lock:acquire', payload: { entityType: 'asset', entityId: assetId } });
+      await artist.waitFor(
+        (m) => m.type === 'lock:result' && m.payload.entityId === assetId && m.payload.ok === true,
+      );
+
+      intruder.clearMessages();
+      intruder.send({ type: 'lock:release', payload: { entityType: 'asset', entityId: assetId } });
+      const denied = await intruder.waitFor(
+        (m) => m.type === 'lock:result' && m.payload.entityType === 'asset' && m.payload.entityId === assetId,
+      );
+      expect(denied.payload.ok).toBe(false);
+      expect(t.instance.hub.getEntityLock('asset', assetId)?.clientId).toBe(ARTIST_ID);
+
+      artist.clearMessages();
+      artist.send({ type: 'lock:release', payload: { entityType: 'asset', entityId: assetId } });
+      await artist.waitFor(
+        (m) => m.type === 'lock:result' && m.payload.entityId === assetId && m.payload.ok === true,
+      );
+    } finally {
+      await intruder.close();
+      await api(t.baseUrl, 'DELETE', `/api/projects/${otherProjectId}`, { headers: directorHeaders });
+    }
+  });
+
+  it('keeps presence and locks when one of two same-clientId tabs closes', async () => {
+    const tab1 = await connectWs(t.wsUrl, {
+      projectId,
+      name: '多标签·阿青',
+      role: 'artist',
+      color: '#F472B6',
+      clientId: 'multi-tab-1',
+    });
+    const tab2 = await connectWs(t.wsUrl, {
+      projectId,
+      name: '多标签·阿青',
+      role: 'artist',
+      color: '#F472B6',
+      clientId: 'multi-tab-1',
+    });
+    try {
+      await tab1.waitFor(
+        (m) => m.type === 'presence:state' && m.payload.peers.some((p: any) => p.clientId === 'multi-tab-1'),
+      );
+      tab1.clearMessages();
+      tab1.send({ type: 'lock:acquire', payload: { entityType: 'asset', entityId: assetId } });
+      await tab1.waitFor(
+        (m) => m.type === 'lock:result' && m.payload.entityId === assetId && m.payload.ok === true,
+      );
+
+      director.clearMessages();
+      await tab1.close();
+      const stillPresent = await director.waitFor(
+        (m) =>
+          m.type === 'presence:state' &&
+          m.payload.peers.some((p: any) => p.clientId === 'multi-tab-1') &&
+          m.payload.locks.some((l: any) => l.entityId === assetId && l.clientId === 'multi-tab-1'),
+      );
+      expect(stillPresent.payload.locks.some((l: any) => l.clientId === 'multi-tab-1')).toBe(true);
+      expect(t.instance.hub.getEntityLock('asset', assetId)?.clientId).toBe('multi-tab-1');
+
+      director.clearMessages();
+      await tab2.close();
+      const gone = await director.waitFor(
+        (m) =>
+          m.type === 'presence:state' &&
+          !m.payload.peers.some((p: any) => p.clientId === 'multi-tab-1') &&
+          !m.payload.locks.some((l: any) => l.clientId === 'multi-tab-1'),
+      );
+      expect(gone.payload.locks).toEqual([]);
+      expect(t.instance.hub.getEntityLock('asset', assetId)).toBeUndefined();
+    } finally {
+      await Promise.allSettled([tab1.close(), tab2.close()]);
+    }
+  });
+
+  it('persists and broadcasts runtime activity:created events for asset and shot updates', async () => {
+    director.clearMessages();
+    const assetUpdate = await api<any>(t.baseUrl, 'PATCH', `/api/assets/${assetId}`, {
+      headers: directorHeaders,
+      body: { summary: '动态流测试更新' },
+    });
+    expect(assetUpdate.status).toBe(200);
+    const assetEvent = await director.waitFor(
+      (m) =>
+        m.type === 'project:event' &&
+        m.payload.eventType === 'activity:created' &&
+        m.payload.payload?.activity?.entityId === assetId,
+    );
+    expect(assetEvent.payload.payload.activity.actionType).toBe('asset_updated');
+    expect(assetEvent.payload.payload.activity.summary).toContain('总导演·林');
+
+    director.clearMessages();
+    const shotUpdate = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${shotId}`, {
+      headers: directorHeaders,
+      body: { title: '火漆印特写（动态流）' },
+    });
+    expect(shotUpdate.status).toBe(200);
+    const shotEvent = await director.waitFor(
+      (m) =>
+        m.type === 'project:event' &&
+        m.payload.eventType === 'activity:created' &&
+        m.payload.payload?.activity?.entityId === shotId,
+    );
+    expect(shotEvent.payload.payload.activity.actionType).toBe('shot_updated');
+
+    const bundle = await api<any>(t.baseUrl, 'GET', `/api/projects/${projectId}`);
+    expect(bundle.body.activities.some((a: any) => a.id === assetEvent.payload.payload.activity.id)).toBe(true);
+    expect(bundle.body.activities.some((a: any) => a.id === shotEvent.payload.payload.activity.id)).toBe(true);
+  });
+
+  it('broadcasts project:deleted and clears room presence and locks when a project is deleted', async () => {
+    const created = await api<any>(t.baseUrl, 'POST', '/api/projects', {
+      headers: directorHeaders,
+      body: { title: '待删除项目' },
+    });
+    expect(created.status).toBe(201);
+    const deleteProjectId = created.body.project.id as string;
+    const assetRes = await api<any>(t.baseUrl, 'POST', `/api/projects/${deleteProjectId}/assets`, {
+      headers: directorHeaders,
+      body: { type: 'prop', name: '临时道具' },
+    });
+    expect(assetRes.status).toBe(201);
+    const tempAssetId = assetRes.body.asset.id as string;
+    const member = await connectWs(t.wsUrl, {
+      projectId: deleteProjectId,
+      name: '临时成员',
+      role: 'artist',
+      color: '#F472B6',
+      clientId: 'temp-proj-ws',
+    });
+    try {
+      await member.waitFor(
+        (m) => m.type === 'presence:state' && m.payload.peers.some((p: any) => p.clientId === 'temp-proj-ws'),
+      );
+      member.clearMessages();
+      member.send({ type: 'lock:acquire', payload: { entityType: 'asset', entityId: tempAssetId } });
+      await member.waitFor(
+        (m) => m.type === 'lock:result' && m.payload.entityId === tempAssetId && m.payload.ok === true,
+      );
+
+      member.clearMessages();
+      const deleted = await api<any>(t.baseUrl, 'DELETE', `/api/projects/${deleteProjectId}`, {
+        headers: directorHeaders,
+      });
+      expect(deleted.status).toBe(200);
+      expect(deleted.body).toEqual({ ok: true, deletedId: deleteProjectId });
+      const event = await member.waitFor(
+        (m) => m.type === 'project:event' && m.payload.eventType === 'project:deleted',
+      );
+      expect(event.payload.payload).toMatchObject({
+        projectId: deleteProjectId,
+        deletedId: deleteProjectId,
+      });
+      expect(t.instance.hub.getPeers(deleteProjectId)).toEqual([]);
+      expect(t.instance.hub.getLocks(deleteProjectId)).toEqual([]);
+    } finally {
+      await member.close();
+    }
   });
 });
