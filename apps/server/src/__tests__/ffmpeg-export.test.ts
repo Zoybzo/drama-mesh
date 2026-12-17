@@ -1380,10 +1380,12 @@ describe('Wave 4B extract-last-frame, dry-run previews, production pack, loudnor
           lockPhrase: '林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠',
           referenceViews: [
             { kind: 'front_anchor', label: '正面主视图', imageUrl: '/media/mock-ref-front.png' },
+            { kind: 'closeup', label: '面部特写', imageUrl: '/media/mock-ref-closeup.png' },
           ],
         },
       });
       expect(assetPatch.status).toBe(200);
+      expect(assetPatch.body.asset.referenceImageUrl).toBe('/media/mock-ref-front.png');
       const shotPatch = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${stagedShot.id}`, {
         headers: directorHeaders,
         body: {
@@ -1422,8 +1424,11 @@ describe('Wave 4B extract-last-frame, dry-run previews, production pack, loudnor
       expect(item.videoMotionPrompt).toContain('林晚位于画面左侧');
       expect(item.videoMotionPrompt).toContain('左眼角泪痣');
       expect(item.lockPhrases).toContain('林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠');
-      expect(item.referenceImages).toContain(character.referenceImageUrl);
       expect(item.referenceImages).toContain('/media/mock-ref-front.png');
+      expect(item.referenceImages).toContain('/media/mock-ref-closeup.png');
+      expect(item.referenceImages.indexOf('/media/mock-ref-front.png')).toBeLessThan(
+        item.referenceImages.indexOf('/media/mock-ref-closeup.png'),
+      );
       expect(item.model).toBe('sora-2');
       expect(item.alreadyHasMedia).toBe(false);
       expect(item.estimatedUnits).toBe(1);
@@ -1463,7 +1468,7 @@ describe('Wave 4B extract-last-frame, dry-run previews, production pack, loudnor
       });
       expect(assetPreview.items[0].assetId).toBe(character.id);
       expect(assetPreview.items[0].promptPreview).toContain(character.name);
-      expect(assetPreview.items[0].referenceImages).toEqual([character.referenceImageUrl]);
+      expect(assetPreview.items[0].referenceImages).toEqual(['/media/mock-ref-front.png']);
       expect(assetPreview.items[0].alreadyHasMedia).toBe(true);
 
       const missingAssetRes = await api<any>(
@@ -1502,6 +1507,7 @@ describe('Wave 4B extract-last-frame, dry-run previews, production pack, loudnor
         lockPhrase: '林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠',
         referenceViews: [
           { kind: 'front_anchor', label: '正面主视图', imageUrl: '/media/ref-front.png' },
+          { kind: 'closeup', label: '面部特写', imageUrl: '/media/ref-closeup.png' },
         ],
       },
     });
@@ -1539,8 +1545,11 @@ describe('Wave 4B extract-last-frame, dry-run previews, production pack, loudnor
     expect(packShot.videoMotionPrompt).toContain('林晚位于画面左侧');
     expect(packShot.sceneBlocking).toContain('林晚位于画面左侧');
     expect(packShot.lockPhrases).toContain('林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠');
-    expect(packShot.referenceImageUrls).toContain(character.referenceImageUrl);
     expect(packShot.referenceImageUrls).toContain('/media/ref-front.png');
+    expect(packShot.referenceImageUrls).toContain('/media/ref-closeup.png');
+    expect(packShot.referenceImageUrls.indexOf('/media/ref-front.png')).toBeLessThan(
+      packShot.referenceImageUrls.indexOf('/media/ref-closeup.png'),
+    );
     expect(packShot.referenceOrder.length).toBeGreaterThanOrEqual(2);
     expect(packShot.referenceOrder[0].order).toBe(1);
     expect(packShot.referenceOrder[0].role.length).toBeGreaterThan(0);
