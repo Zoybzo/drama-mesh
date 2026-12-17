@@ -28,7 +28,6 @@ import {
 } from '../services/frame-service.js';
 import { extractLastFramePng } from '../engines/ffmpeg-pipeline.js';
 import { generateVoiceAudio } from '../engines/audio-engine.js';
-import { installStoreOverlays } from '../services/production-pack.js';
 
 function isTargetMissing(shot: Shot, target: BatchShotTarget): boolean {
   switch (target) {
@@ -44,7 +43,6 @@ function isTargetMissing(shot: Shot, target: BatchShotTarget): boolean {
 }
 
 export function createShotsRouter(ctx: RouteContext): Router {
-  installStoreOverlays(ctx.store);
   const router = Router();
 
   const shotContextOrThrow = (shotId: string) => {

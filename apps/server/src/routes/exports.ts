@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { exportMp4Schema, formatSrtTimestamp, type Asset, type Episode, type Project, type RenderJob, type ScriptScene, type Shot } from '@drama-mesh/shared';
 import { HttpError, getActor, parseBody, queryString, type RouteContext } from './context.js';
-import { buildEpisodeProductionPack, installStoreOverlays } from '../services/production-pack.js';
+import { buildEpisodeProductionPack } from '../services/production-pack.js';
 
 function resolveEpisodeBundle(
   ctx: RouteContext,
@@ -78,7 +78,6 @@ function cameraMoveText(value: string): string {
 }
 
 export function createExportsRouter(ctx: RouteContext): Router {
-  installStoreOverlays(ctx.store);
   const router = Router();
 
   router.post('/api/episodes/:episodeId/export/mp4', (req, res) => {

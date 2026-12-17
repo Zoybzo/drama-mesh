@@ -28,6 +28,7 @@ import {
 import { createExportsRouter } from './routes/exports.js';
 import { createMediaRouter } from './routes/media.js';
 import { createPinsRouter } from './routes/pins.js';
+import { createCrewRouter } from './routes/crew.js';
 import { createProjectsRouter } from './routes/projects.js';
 import { createSettingsRouter } from './routes/settings.js';
 import { createShotsRouter } from './routes/shots.js';
@@ -194,6 +195,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
   app.use(createAiRouter(ctx));
   app.use(createExportsRouter(ctx));
   app.use(createSettingsRouter(ctx));
+  app.use(createCrewRouter(ctx));
 
   // Production hosting: serve apps/web/dist lazily so a frontend built after
   // the server started is picked up without a restart (including /assets/*).

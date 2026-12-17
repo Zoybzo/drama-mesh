@@ -72,6 +72,9 @@ export function createProjectsRouter(ctx: RouteContext): Router {
         for (const wardrobe of asset.wardrobes ?? []) {
           if (wardrobe.imageUrl) mediaUrls.add(wardrobe.imageUrl);
         }
+        for (const view of asset.referenceViews ?? []) {
+          if (view.imageUrl) mediaUrls.add(view.imageUrl);
+        }
       }
       for (const shot of bundle.shots) {
         for (const url of [shot.startFrameUrl, shot.endFrameUrl, shot.videoUrl, shot.audioUrl]) {

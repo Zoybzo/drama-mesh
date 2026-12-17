@@ -68,6 +68,22 @@ function collectReferencedMediaUrls(ctx: RouteContext): Set<string> {
       // Skip malformed wardrobe rows instead of failing the whole GC pass.
     }
   }
+  const assetReferenceViewRows = ctx.store.db.all<{ reference_views: string | null }>(
+    `SELECT reference_views FROM assets WHERE reference_views != '[]'`,
+  );
+  for (const row of assetReferenceViewRows) {
+    try {
+      const parsed = JSON.parse(row.reference_views ?? '[]');
+      if (!Array.isArray(parsed)) continue;
+      for (const item of parsed) {
+        if (item && typeof item.imageUrl === 'string' && item.imageUrl) {
+          urls.add(item.imageUrl);
+        }
+      }
+    } catch {
+      // Skip malformed reference view rows instead of failing the whole GC pass.
+    }
+  }
   const shotHistoryRows = ctx.store.db.all<{ media_history: string | null }>(
     `SELECT media_history FROM shots WHERE media_history != '[]'`,
   );
