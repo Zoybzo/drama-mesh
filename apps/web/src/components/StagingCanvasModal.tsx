@@ -102,7 +102,6 @@ export interface StagingCanvasModalProps {
 export default function StagingCanvasModal({ open, scene, onClose }: StagingCanvasModalProps) {
   const bundle = useStudioStore((state) => state.bundle);
   const updateScene = useStudioStore((state) => state.updateScene);
-  const pushToast = useStudioStore((state) => state.pushToast);
 
   const [actors, setActors] = useState<StagingActorPlacement[]>([]);
   const [roomLabel, setRoomLabel] = useState('');
@@ -336,8 +335,11 @@ export default function StagingCanvasModal({ open, scene, onClose }: StagingCanv
     setError('');
     try {
       if (actors.length === 0) {
-        await updateScene(scene.id, { staging: null });
-        pushToast({ tone: 'success', title: '已清空开场站位', message: `${scene.heading || scene.location} 不再包含开场走位句` });
+        const updated = await updateScene(scene.id, { staging: null });
+        if (!updated) {
+          setError('清空开场站位失败，请检查锁定状态或网络后重试');
+          return;
+        }
         onClose();
         return;
       }
@@ -358,12 +360,11 @@ export default function StagingCanvasModal({ open, scene, onClose }: StagingCanv
         })).trim(),
         updatedAt: new Date().toISOString(),
       };
-      await updateScene(scene.id, { staging });
-      pushToast({
-        tone: 'success',
-        title: '开场站位已保存',
-        message: '开场走位句已同步写入场次，并会自动拼入该场次的分镜提示词',
-      });
+      const updated = await updateScene(scene.id, { staging });
+      if (!updated) {
+        setError('保存开场站位失败，请检查锁定状态或网络后重试');
+        return;
+      }
       onClose();
     } catch (err) {
       setError(messageOf(err, '保存开场站位失败，请稍后重试'));

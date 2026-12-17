@@ -136,6 +136,12 @@ export default function ScriptStudio() {
   }, [editingSceneId]);
 
   useEffect(() => {
+    const handleOpenBreakdown = () => setBreakdownOpen(true);
+    window.addEventListener('drama:open-breakdown', handleOpenBreakdown);
+    return () => window.removeEventListener('drama:open-breakdown', handleOpenBreakdown);
+  }, []);
+
+  useEffect(() => {
     return () => {
       const id = editingRef.current;
       if (id) {

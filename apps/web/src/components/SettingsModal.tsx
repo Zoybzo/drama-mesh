@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Cpu,
@@ -178,12 +178,19 @@ export default function SettingsModal() {
   const [presets, setPresets] = useState<readonly ProviderPreset[]>(PROVIDER_PRESETS);
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [agentPrompts, setAgentPrompts] = useState<AgentPromptOverrides>({});
+  const [dirty, setDirty] = useState(false);
+  const dirtyRef = useRef(false);
 
   useEffect(() => {
+    dirtyRef.current = false;
+    setDirty(false);
     if (!settingsModalOpen) return;
-    void loadProviders();
     setTests(EMPTY_TEST);
     setActivePresetId(null);
+    const state = useStudioStore.getState();
+    if (!state.providers && !state.providersLoading) {
+      void loadProviders();
+    }
     let cancelled = false;
     void getProviderPresets()
       .then(({ presets: remotePresets }) => {
@@ -198,7 +205,7 @@ export default function SettingsModal() {
   }, [settingsModalOpen, loadProviders]);
 
   useEffect(() => {
-    if (!settingsModalOpen || !providers) return;
+    if (!settingsModalOpen || !providers || dirty || dirtyRef.current) return;
     setMode(providers.mode);
     setDraft({
       llm: draftFromPublic(providers.llm, 'llm'),
@@ -214,7 +221,7 @@ export default function SettingsModal() {
         ),
       ),
     );
-  }, [settingsModalOpen, providers]);
+  }, [settingsModalOpen, providers, dirty]);
 
   useEffect(() => {
     if (!settingsModalOpen) return;
@@ -249,8 +256,7 @@ export default function SettingsModal() {
   const buildInput = (): ProviderSettingsInput => {
     const normalizedAgentPrompts: AgentPromptOverrides = {};
     for (const role of AGENT_ROLES) {
-      const value = agentPrompts[role.value]?.trim();
-      if (value) normalizedAgentPrompts[role.value] = value;
+      normalizedAgentPrompts[role.value] = agentPrompts[role.value]?.trim() ?? '';
     }
     return {
       mode,
@@ -275,9 +281,7 @@ export default function SettingsModal() {
         model: draft.video.model.trim(),
         ...(draft.video.clearApiKey ? { clearApiKey: true } : {}),
         asyncMode: draft.video.asyncMode ?? 'auto',
-        ...(draft.video.pollPath?.trim()
-          ? { pollPath: draft.video.pollPath.trim() }
-          : {}),
+        pollPath: draft.video.pollPath?.trim() ?? '',
       },
       tts: {
         enabled: draft.tts.enabled,
@@ -291,12 +295,19 @@ export default function SettingsModal() {
     };
   };
 
+  const markDirty = () => {
+    dirtyRef.current = true;
+    setDirty(true);
+  };
+
   const patchDraft = (kind: ProviderKind, patch: Partial<EndpointDraft>) => {
+    markDirty();
     setDraft((current) => ({ ...current, [kind]: { ...current[kind], ...patch } }));
     setTests((current) => ({ ...current, [kind]: { status: 'idle' } }));
   };
 
   const applyPreset = (preset: ProviderPreset) => {
+    markDirty();
     setMode('hybrid');
     setActivePresetId(preset.id);
     setDraft((current) => {
@@ -348,6 +359,8 @@ export default function SettingsModal() {
     try {
       const saved = await saveProviders(buildInput());
       if (saved) {
+        dirtyRef.current = false;
+        setDirty(false);
         setDraft((current) => ({
           llm: { ...current.llm, apiKey: '', clearApiKey: false },
           image: { ...current.image, apiKey: '', clearApiKey: false },
@@ -496,7 +509,10 @@ export default function SettingsModal() {
             <div className="grid gap-3 sm:grid-cols-2">
               <button
                 type="button"
-                onClick={() => setMode('local_studio')}
+                onClick={() => {
+                  markDirty();
+                  setMode('local_studio');
+                }}
                 className={cn(
                   'group relative overflow-hidden rounded-xl border p-4 text-left transition',
                   mode === 'local_studio'
@@ -530,7 +546,10 @@ export default function SettingsModal() {
 
               <button
                 type="button"
-                onClick={() => setMode('hybrid')}
+                onClick={() => {
+                  markDirty();
+                  setMode('hybrid');
+                }}
                 className={cn(
                   'group relative overflow-hidden rounded-xl border p-4 text-left transition',
                   mode === 'hybrid'
@@ -969,7 +988,10 @@ export default function SettingsModal() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => setAgentPrompts({})}
+                  onClick={() => {
+                    markDirty();
+                    setAgentPrompts({});
+                  }}
                   disabled={agentOverrideCount === 0}
                   className="btn btn-secondary btn-xs disabled:cursor-not-allowed disabled:opacity-40"
                   title="清空全部自定义提示词，恢复内置默认"
@@ -1013,13 +1035,14 @@ export default function SettingsModal() {
                         <button
                           type="button"
                           disabled={!customized}
-                          onClick={() =>
+                          onClick={() => {
+                            markDirty();
                             setAgentPrompts((current) => {
                               const next = { ...current };
                               delete next[role.value];
                               return next;
-                            })
-                          }
+                            });
+                          }}
                           className="btn btn-secondary btn-xs disabled:cursor-not-allowed disabled:opacity-40"
                           title={`清空并恢复${role.label}默认 System Prompt`}
                         >
@@ -1032,12 +1055,13 @@ export default function SettingsModal() {
                       </p>
                       <textarea
                         value={value}
-                        onChange={(event) =>
+                        onChange={(event) => {
+                          markDirty();
                           setAgentPrompts((current) => ({
                             ...current,
                             [role.value]: event.target.value,
-                          }))
-                        }
+                          }));
+                        }}
                         rows={5}
                         maxLength={8000}
                         placeholder={`${AGENT_ROLE_HINTS[role.value]}（留空使用内置默认 System Prompt）`}

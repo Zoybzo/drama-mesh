@@ -171,6 +171,24 @@ function makeDraft(asset: Asset): AssetDraft {
   };
 }
 
+function assetVersionOf(asset: Asset): string {
+  return JSON.stringify([
+    asset.updatedAt,
+    asset.type,
+    asset.name,
+    asset.summary,
+    asset.appearancePrompt,
+    asset.consistencySeed,
+    asset.voiceProfile,
+    asset.referenceImageUrl,
+    asset.lockPhrase ?? '',
+    asset.lightingVariants ?? [],
+    asset.referenceViews ?? [],
+    asset.tags,
+    asset.wardrobes,
+  ]);
+}
+
 export default function AssetBible() {
   const bundle = useStudioStore((state) => state.bundle);
   const identity = useStudioStore((state) => state.identity);
@@ -178,6 +196,8 @@ export default function AssetBible() {
   const peers = useStudioStore((state) => state.peers);
   const startBatchGenerateAssets = useStudioStore((state) => state.startBatchGenerateAssets);
   const setActiveTab = useStudioStore((state) => state.setActiveTab);
+  const activeEntity = useStudioStore((state) => state.activeEntity);
+  const renderJobs = useStudioStore((state) => state.renderJobs);
   const pushToast = useStudioStore((state) => state.pushToast);
 
   const [query, setQuery] = useState('');
@@ -191,7 +211,22 @@ export default function AssetBible() {
   const assetsWithImage = assets.filter((asset) => Boolean(asset.referenceImageUrl)).length;
   const missingImageCount = assets.length - assetsWithImage;
 
+  const activeBatchJob = useMemo(() => {
+    const projectId = bundle?.project.id;
+    if (!projectId) return null;
+    return (
+      Object.values(renderJobs).find(
+        (job) =>
+          job.projectId === projectId &&
+          job.type === 'batch_assets' &&
+          (job.status === 'queued' || job.status === 'running'),
+      ) ?? null
+    );
+  }, [bundle?.project.id, renderJobs]);
+  const batchBusy = batchStarting || Boolean(activeBatchJob);
+
   const handleBatchGenerate = async () => {
+    if (batchStarting || activeBatchJob) return;
     if (assets.length === 0) {
       pushToast({ tone: 'info', message: '还没有资产，请先在 Step 1 拆解剧本或手动新建资产。' });
       return;
@@ -211,6 +246,13 @@ export default function AssetBible() {
       setSelectedAssetId(null);
     }
   }, [selectedAssetId, bundle]);
+
+  useEffect(() => {
+    if (!activeEntity || activeEntity.type !== 'asset') return;
+    const target = bundle?.assets.find((asset) => asset.id === activeEntity.id);
+    if (!target) return;
+    setSelectedAssetId((current) => (current === target.id ? current : target.id));
+  }, [activeEntity, bundle?.assets]);
 
   const referenceCounts = useMemo(() => {
     const map = new Map<string, number>();
@@ -255,7 +297,7 @@ export default function AssetBible() {
     : null;
 
   return (
-    <div className="flex h-[calc(100vh-58px)] flex-col overflow-hidden">
+    <div className="flex h-full flex-col overflow-hidden">
       {/* Header */}
       <header className="shrink-0 border-b border-studio-border/70 bg-studio-bg/60 px-4 pt-4 pb-3 backdrop-blur sm:px-6">
         <div className="mx-auto max-w-[1500px]">
@@ -322,16 +364,24 @@ export default function AssetBible() {
               <button
                 type="button"
                 onClick={() => void handleBatchGenerate()}
-                disabled={batchStarting || missingImageCount === 0 || assets.length === 0}
+                disabled={batchBusy || missingImageCount === 0 || assets.length === 0}
                 className="btn btn-secondary btn-xs"
-                title="为所有尚无参考图的资产批量生成定妆视觉卡"
+                title={
+                  activeBatchJob
+                    ? '后台批量定妆任务进行中，完成前请勿重复提交'
+                    : '为所有尚无参考图的资产批量生成定妆视觉卡'
+                }
               >
-                {batchStarting ? (
+                {batchBusy ? (
                   <Loader2 className="h-3 w-3 animate-spin" />
                 ) : (
                   <Wand2 className="h-3 w-3 text-amber-300" />
                 )}
-                {batchStarting ? '正在提交批量任务…' : `一键生成全部缺失定妆卡${missingImageCount > 0 ? ` (${missingImageCount})` : ''}`}
+                {batchStarting
+                  ? '正在提交批量任务…'
+                  : activeBatchJob
+                    ? `批量定妆进行中 ${activeBatchJob.completedItems ?? 0}/${activeBatchJob.totalItems ?? assets.length} · ${Math.round(Math.min(100, Math.max(0, activeBatchJob.progress)))}%`
+                    : `一键生成全部缺失定妆卡${missingImageCount > 0 ? ` (${missingImageCount})` : ''}`}
               </button>
               <button
                 type="button"
@@ -967,10 +1017,18 @@ function AssetEditorDrawer({
 
   const lastAssetVersionRef = useRef('');
   const dirtyRef = useRef(false);
+  const isBusy = Boolean(
+    saving ||
+      generating ||
+      uploading ||
+      generatingViewKind ||
+      uploadingViewKind ||
+      uploadingWardrobeKey,
+  );
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !saving && !generating && !uploading) {
+      if (event.key === 'Escape' && !isBusy) {
         if (dirtyRef.current && !window.confirm('资产设定有未保存的修改，确定关闭并放弃修改吗？')) {
           return;
         }
@@ -979,7 +1037,7 @@ function AssetEditorDrawer({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose, saving, generating, uploading]);
+  }, [onClose, isBusy]);
 
   const lock =
     locks.find(
@@ -1029,7 +1087,7 @@ function AssetEditorDrawer({
   dirtyRef.current = dirty;
 
   const requestClose = () => {
-    if (saving || generating || uploading) return;
+    if (isBusy) return;
     if (dirty && !window.confirm('资产设定有未保存的修改，确定关闭并放弃修改吗？')) {
       return;
     }
@@ -1038,21 +1096,7 @@ function AssetEditorDrawer({
 
   // Sync remote WS updates when the local draft has no unsaved edits.
   useEffect(() => {
-    const version = JSON.stringify([
-      asset.updatedAt,
-      asset.type,
-      asset.name,
-      asset.summary,
-      asset.appearancePrompt,
-      asset.consistencySeed,
-      asset.voiceProfile,
-      asset.referenceImageUrl,
-      asset.lockPhrase ?? '',
-      asset.lightingVariants ?? [],
-      asset.referenceViews ?? [],
-      asset.tags,
-      asset.wardrobes,
-    ]);
+    const version = assetVersionOf(asset);
     if (lastAssetVersionRef.current === '') {
       lastAssetVersionRef.current = version;
       return;
@@ -1090,6 +1134,7 @@ function AssetEditorDrawer({
     const updated = await generateAssetImage(asset.id);
     setGenerating(false);
     if (updated) {
+      lastAssetVersionRef.current = assetVersionOf(updated);
       patchDraft({ referenceImageUrl: updated.referenceImageUrl });
     }
   };
@@ -1110,6 +1155,7 @@ function AssetEditorDrawer({
         { silent: true },
       );
       if (updated) {
+        lastAssetVersionRef.current = assetVersionOf(updated);
         pushToast({ tone: 'success', message: '参考图已上传并保存到资产' });
       }
     }
@@ -1153,6 +1199,7 @@ function AssetEditorDrawer({
         label: meta.label,
         ...(draft.appearancePrompt.trim() ? { prompt: draft.appearancePrompt.trim() } : {}),
       });
+      lastAssetVersionRef.current = assetVersionOf(response.asset);
       const nextView: AssetReferenceView = {
         ...response.view,
         label: response.view.label || meta.label,
@@ -1224,6 +1271,7 @@ function AssetEditorDrawer({
         { silent: true },
       );
       if (updated) {
+        lastAssetVersionRef.current = assetVersionOf(updated);
         patchDraft({ referenceViews: nextViews });
         pushToast({
           tone: 'success',
@@ -1379,21 +1427,7 @@ function AssetEditorDrawer({
     setSaving(false);
     if (updated) {
       setDraft(makeDraft(updated));
-      lastAssetVersionRef.current = JSON.stringify([
-        updated.updatedAt,
-        updated.type,
-        updated.name,
-        updated.summary,
-        updated.appearancePrompt,
-        updated.consistencySeed,
-        updated.voiceProfile,
-        updated.referenceImageUrl,
-        updated.lockPhrase ?? '',
-        updated.lightingVariants ?? [],
-        updated.referenceViews ?? [],
-        updated.tags,
-        updated.wardrobes,
-      ]);
+      lastAssetVersionRef.current = assetVersionOf(updated);
     }
     return updated ?? null;
   };
@@ -1424,7 +1458,7 @@ function AssetEditorDrawer({
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[3px]"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !saving && !generating && !uploading) {
+        if (event.target === event.currentTarget && !isBusy) {
           requestClose();
         }
       }}
