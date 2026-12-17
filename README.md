@@ -1,5 +1,9 @@
 <div align="center">
 
+<p>
+  <img src="docs/images/banner.jpg" alt="DramaMesh · 剧网工坊 — 开源 Web AI 短剧制作与局域网多人实时协作平台" width="100%" />
+</p>
+
 # 🎬 DramaMesh · 剧网工坊
 
 **开源 Web 全链路 AI 短剧 / 漫剧工业化制作平台 × 局域网零配置多人实时协作**
@@ -19,6 +23,43 @@
 </div>
 
 > **一句话核心价值**：从「一句话脑洞 / 长篇小说」到「1080p 播音级成片 / 外部投产包」，一人能用 AI 剧组跑完全流程，2–10 人小团队同一局域网扫码即刻实时联机分工。
+
+---
+
+## 📸 界面实拍预览
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/01-project-hall.png" alt="项目大厅与 5 步出片路线图" width="100%" />
+      <br />
+      <sub><strong>项目大厅 · 5 步短剧出片路线图 + 局域网零配置开房 + 引擎就绪态</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/04-infinite-canvas.png" alt="分镜导演台无限画布节点视图" width="100%" />
+      <br />
+      <sub><strong>无限画布节点视图 · 场次 → 资产 → 分镜 SVG 贝塞尔连线与拖拽同步</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/03-quality-gate.png" alt="15 道短剧质量门体检抽屉" width="100%" />
+      <br />
+      <sub><strong>15 道确定性质量门 · 0 Token 体检打分、定位问题镜头与一键自动修复</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/05-agent-crew.png" alt="多 Agent AI 剧组指挥台" width="100%" />
+      <br />
+      <sub><strong>多 Agent「AI 剧组」指挥台 · 4 岗协同规划、可审阅操作清单与一键应用</strong></sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/images/06-timeline-export.png" alt="时间轴剪辑与 9:16 实时预演监视器" width="100%" />
+  <br />
+  <sub><strong>多轨时间轴剪辑 & 9:16 实时监视器 · BGM 混音闪避、单镜裁切、-16 LUFS 响度与 1080p 成片/外部投产包导出</strong></sub>
+</p>
 
 ---
 

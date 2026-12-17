@@ -1,5 +1,9 @@
 <div align="center">
 
+<p>
+  <img src="docs/images/banner.jpg" alt="DramaMesh — Open-Source Web AI Short Drama Studio × LAN Realtime Collab" width="100%" />
+</p>
+
 # 🎬 DramaMesh
 
 **Open-Source, End-to-End Web Production Platform for AI Short Dramas & Motion Comics × Zero-Config LAN Real-Time Collaboration**
@@ -19,6 +23,43 @@ From a one-line pitch or a full-length novel to a 1080p broadcast-ready cut and 
 </div>
 
 > **One-line value proposition**: Go from a one-line idea or full-length novel to a 1080p, broadcast-grade cut or an external production pack. A solo creator can run the entire pipeline with an AI crew, while a 2–10 person team can scan a QR code on the same LAN and start collaborating in real time.
+
+---
+
+## 📸 Live UI Showcase
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/01-project-hall.png" alt="Project Hall and 5-Step Production Roadmap" width="100%" />
+      <br />
+      <sub><strong>Project Hall · 5-Step Production Roadmap + Zero-Config LAN Room + AI Engine Status</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/04-infinite-canvas.png" alt="Storyboard Infinite Node Canvas View" width="100%" />
+      <br />
+      <sub><strong>Infinite Node Canvas · Scene → Asset → Shot SVG Bezier Graph with Realtime Drag Sync</strong></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/images/03-quality-gate.png" alt="15-Rule Deterministic Quality Gate Drawer" width="100%" />
+      <br />
+      <sub><strong>15 Deterministic Quality Gates · 0-Token Health Score, Jump-to-Issue & One-Click Auto-Fix</strong></sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/images/05-agent-crew.png" alt="Multi-Agent AI Crew Command Deck" width="100%" />
+      <br />
+      <sub><strong>Multi-Agent AI Crew Command Deck · 4-Role Collaborative Plan & Reviewable Operations</strong></sub>
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/images/06-timeline-export.png" alt="Multi-Track Timeline Editor and 9:16 Live Preview Monitor" width="100%" />
+  <br />
+  <sub><strong>Multi-Track Timeline & 9:16 Live Monitor · BGM Ducking, Trim In/Out, -16 LUFS Loudnorm & 1080p MP4 / Production Pack Export</strong></sub>
+</p>
 
 ---
 
