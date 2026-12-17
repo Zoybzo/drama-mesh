@@ -94,6 +94,9 @@ export const QUALITY_STAGE_VALUES = [
   'timeline',
 ] as const;
 export const PROVIDER_PRESET_KINDS = [
+  'siliconflow',
+  'compshare',
+  'qiniu_ai',
   'openai',
   'jimeng_seedance',
   'minimax_h3',
@@ -706,9 +709,49 @@ export interface ProviderPreset {
   video?: Partial<VideoProviderConfig>;
   tts?: Partial<TtsProviderConfig>;
   docsHint: string;
+  signupUrl?: string;
+  signupLabel?: string;
+  perkBadge?: string;
 }
 
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
+  {
+    id: 'siliconflow',
+    name: '硅基流动 SiliconFlow',
+    description: '高性价比国产推理平台，一站覆盖 DeepSeek/Qwen LLM、生图与 CosyVoice 配音。',
+    llm: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'deepseek-ai/DeepSeek-V3' },
+    image: { baseUrl: 'https://api.siliconflow.cn/v1', model: 'Kwai-Kolors/Kolors' },
+    tts: {
+      baseUrl: 'https://api.siliconflow.cn/v1',
+      model: 'FunAudioLLM/CosyVoice2-0.5B',
+      defaultVoice: 'FunAudioLLM/CosyVoice2-0.5B:alex',
+    },
+    docsHint: '硅基流动控制台创建 API Key（OpenAI 兼容接口），可按需切换模型广场中的最新模型 ID。',
+    signupUrl: 'https://cloud.siliconflow.cn/i/wxmOjArF',
+    signupLabel: '注册领新人额度',
+    perkBadge: '新人送额度',
+  },
+  {
+    id: 'compshare',
+    name: '优云智算 CompShare',
+    description: 'UCloud 旗下算力与模型 API 平台，支持 OpenAI 兼容大模型与 MiniMax H3 视频生成。',
+    llm: { baseUrl: 'https://api.modelverse.cn/v1', model: 'deepseek-ai/DeepSeek-V3' },
+    video: { baseUrl: 'https://api.modelverse.cn/v1', model: 'minimax/minimax-h3', asyncMode: 'async' },
+    docsHint: '在优云智算（Modelverse / 视频工坊）控制台创建 API Key；具体模型 ID 与视频端点以控制台模型广场为准。',
+    signupUrl: 'https://passport.compshare.cn/register?referral_code=GZZjQhxfh8kCDBKOGYw4eN',
+    signupLabel: '注册领体验金',
+    perkBadge: '新人体验金',
+  },
+  {
+    id: 'qiniu_ai',
+    name: '七牛云 AI',
+    description: '企业级大模型推理服务，全面兼容 OpenAI 接口协议，适合稳定跑剧本与分镜拆解。',
+    llm: { baseUrl: 'https://api.qnaigc.com/v1', model: 'deepseek-v3' },
+    docsHint: '在七牛云 AI 控制台创建 API Key，模型名可按模型广场自由切换（如 deepseek-v3 / deepseek-r1）。',
+    signupUrl: 'https://s.qiniu.com/QN7jQf',
+    signupLabel: '注册领免费 Token',
+    perkBadge: '送免费 Token',
+  },
   {
     id: 'openai',
     name: 'OpenAI 兼容平台',

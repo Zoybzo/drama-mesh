@@ -18,13 +18,53 @@
 [![React](https://img.shields.io/badge/React-19-61dafb.svg?logo=react&logoColor=black)](#-技术架构)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-1080p%20Export-007808.svg?logo=ffmpeg&logoColor=white)](#-真实-ffmpeg-成片管线)
 [![LAN Realtime Collab](https://img.shields.io/badge/LAN-Realtime%20Collab-f97316.svg)](#-局域网协作与安全防护)
-[![AI Platform Presets](https://img.shields.io/badge/AI%20Presets-6%20Platforms-8b5cf6.svg)](#-双引擎-ai-与-6-大主流平台一键预设)
+[![AI Platform Presets](https://img.shields.io/badge/AI%20Presets-9%20Platforms-8b5cf6.svg)](#-双引擎-ai-与-9-大主流平台一键预设)
 
 **简体中文** | [English](README.en.md) | [架构设计](docs/ARCHITECTURE.md)
 
 </div>
 
 > **一句话核心价值**：从「一句话脑洞 / 长篇小说」到「1080p 播音级成片 / 外部投产包」，一人能用 AI 剧组跑完全流程，2–10 人小团队同一局域网扫码即刻实时联机分工。
+
+---
+
+## ⚡ 推荐 API 平台与新人算力额度
+
+DramaMesh 默认内置离线引擎（**零 API Key 即可完整体验**），且永久开源、不绑定任何厂商。启用混合模式接入真实大模型 / 生图 / 视频 / 配音时，以下 3 家正规平台已在「设置 → 主流平台一键模板」中内置开箱即用预设：
+
+<table>
+  <tr>
+    <td width="33.3%" valign="top">
+      <strong>🚀 <a href="https://cloud.siliconflow.cn/i/wxmOjArF" target="_blank" rel="noopener noreferrer">硅基流动 SiliconFlow</a></strong>
+      <br />
+      <sub><strong>覆盖能力</strong>：LLM · 图像 · TTS 配音</sub>
+      <br /><br />
+      <sub>标准 OpenAI 兼容接口，一站配齐 DeepSeek / Qwen 剧本拆解、Kolors / FLUX 生图与 CosyVoice2 角色配音，低成本跑通全链路。</sub>
+      <br /><br />
+      <sub>🎁 <a href="https://cloud.siliconflow.cn/i/wxmOjArF" target="_blank" rel="noopener noreferrer">通过推荐链接注册领新人额度 →</a></sub>
+    </td>
+    <td width="33.3%" valign="top">
+      <strong>🎬 <a href="https://passport.compshare.cn/register?referral_code=GZZjQhxfh8kCDBKOGYw4eN" target="_blank" rel="noopener noreferrer">优云智算 CompShare</a></strong>
+      <br />
+      <sub><strong>覆盖能力</strong>：LLM · MiniMax H3 视频生成</sub>
+      <br /><br />
+      <sub>UCloud 旗下算力与模型 API 平台，支持 OpenAI 兼容大模型与高性价比 MiniMax H3 视频生成，适合短剧批量出片与高并发。</sub>
+      <br /><br />
+      <sub>🎁 <a href="https://passport.compshare.cn/register?referral_code=GZZjQhxfh8kCDBKOGYw4eN" target="_blank" rel="noopener noreferrer">通过推荐链接注册领体验金 →</a></sub>
+    </td>
+    <td width="33.3%" valign="top">
+      <strong>☁️ <a href="https://s.qiniu.com/QN7jQf" target="_blank" rel="noopener noreferrer">七牛云 AI</a></strong>
+      <br />
+      <sub><strong>覆盖能力</strong>：企业级 LLM 推理（OpenAI 兼容）</sub>
+      <br /><br />
+      <sub>稳定低延迟的企业级大模型 API 推理服务，支持 DeepSeek 等主流模型，适合长篇小说大纲架构、分集拆解与 AI 剧组规划。</sub>
+      <br /><br />
+      <sub>🎁 <a href="https://s.qiniu.com/QN7jQf" target="_blank" rel="noopener noreferrer">通过推荐链接注册领免费 Token →</a></sub>
+    </td>
+  </tr>
+</table>
+
+> **透明说明**：上述为作者推荐邀请链接；通过链接注册你可领取对应平台的新人免费额度/体验金，同时作者会获得少量 Token 或算力激励，用于本项目持续维护与测试。你也可以自由填写任意其他 OpenAI 兼容平台或本地 ComfyUI。
 
 ---
 
@@ -134,7 +174,7 @@ flowchart LR
 ### Step 0 · 建项与配引擎
 
 1. 首页「我的短剧项目」点击 **新建短剧项目**，填写标题、一句话梗概，选择画幅（`9:16` 竖屏短剧 / `16:9` 横屏短剧 / `3:4` 漫剧）与 6 种视觉风格之一（如赛博霓虹黑色电影、都市写实电影、日系赛璐璐漫剧、国风武侠水墨、港风复古胶片、暗黑奇幻概念）。
-2. 默认使用 **本地离线 Local Studio 引擎**，无需任何 API Key；需要更强的模型时打开「AI 引擎与外部模型设置」，切到「混合模式」，从 6 大主流平台一键预设中套用并填入 API Key。
+2. 默认使用 **本地离线 Local Studio 引擎**，无需任何 API Key；需要更强的模型时打开「AI 引擎与外部模型设置」，切到「混合模式」，从 9 大主流平台一键预设中套用并填入 API Key。
 3. 主机点击顶栏「局域网协作」，让剧组成员扫码或输入局域网地址加入（可选开启 4–8 位房间 PIN）。
 
 ### Step 1 · 剧本工坊
@@ -167,7 +207,7 @@ flowchart LR
 
 ---
 
-## 🤖 双引擎 AI 与 6 大主流平台一键预设
+## 🤖 双引擎 AI 与 9 大主流平台一键预设
 
 ### 离线 Local Studio 引擎（默认，零配置零 Key）
 
@@ -179,16 +219,19 @@ flowchart LR
 
 ### 混合模式（外部 API 一键预设）
 
-在「AI 引擎与外部模型设置 → 主流平台一键模板」中，可一键套用以下 6 组预设并填入自己的 API Key，支持 LLM / Image / Video / TTS 能力分别开关、连接测试，未启用或调用失败自动回退离线引擎：
+在「AI 引擎与外部模型设置 → 主流平台一键模板」中，可一键套用以下 9 组预设并填入自己的 API Key，支持 LLM / Image / Video / TTS 能力分别开关、连接测试，未启用或调用失败自动回退离线引擎：
 
-| 预设 | 覆盖能力 | 默认 Base URL | 预设模型示例 |
-| --- | --- | --- | --- |
-| **OpenAI 兼容平台** | LLM · Image · TTS | `https://api.openai.com/v1` | `gpt-4o-mini` · `gpt-image-1` · `gpt-4o-mini-tts` |
-| **即梦 / Seedance** | LLM · Image · Video | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-1-5-pro-32k` · `doubao-seedream-3-0-t2i` · `doubao-seedance-1-0-pro` |
-| **MiniMax H3** | LLM · Video | `https://api.minimax.chat/v1` | `MiniMax-Text-01` · `video-01`（异步轮询） |
-| **阿里云百炼 / 通义万相** | LLM · Image · Video | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` · `wanx2.1-t2i-turbo` · `wan2.1-t2v-turbo` |
-| **可灵 Kling** | Video | `https://api.klingai.com` | `kling-v1`（异步轮询） |
-| **ComfyUI 本地工作流** | Image · Video | `http://127.0.0.1:8188` | `comfyui-workflow` |
+| 预设 | 覆盖能力 | 默认 Base URL | 预设模型示例 | 获取 Key |
+| --- | --- | --- | --- | --- |
+| **硅基流动 SiliconFlow** | LLM · Image · TTS | `https://api.siliconflow.cn/v1` | `deepseek-ai/DeepSeek-V3` · `Kwai-Kolors/Kolors` · `FunAudioLLM/CosyVoice2-0.5B` | [注册领新人额度](https://cloud.siliconflow.cn/i/wxmOjArF) |
+| **优云智算 CompShare** | LLM · Video | `https://api.modelverse.cn/v1` | `deepseek-ai/DeepSeek-V3` · `minimax/minimax-h3`（异步轮询） | [注册领体验金](https://passport.compshare.cn/register?referral_code=GZZjQhxfh8kCDBKOGYw4eN) |
+| **七牛云 AI** | LLM | `https://api.qnaigc.com/v1` | `deepseek-v3` | [注册领免费 Token](https://s.qiniu.com/QN7jQf) |
+| **OpenAI 兼容平台** | LLM · Image · TTS | `https://api.openai.com/v1` | `gpt-4o-mini` · `gpt-image-1` · `gpt-4o-mini-tts` | 自备兼容平台 |
+| **即梦 / Seedance** | LLM · Image · Video | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-1-5-pro-32k` · `doubao-seedream-3-0-t2i` · `doubao-seedance-1-0-pro` | 火山方舟控制台 |
+| **MiniMax H3** | LLM · Video | `https://api.minimax.chat/v1` | `MiniMax-Text-01` · `video-01`（异步轮询） | MiniMax 开放平台 |
+| **阿里云百炼 / 通义万相** | LLM · Image · Video | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` · `wanx2.1-t2i-turbo` · `wan2.1-t2v-turbo` | 阿里云百炼控制台 |
+| **可灵 Kling** | Video | `https://api.klingai.com` | `kling-v1`（异步轮询） | 可灵开放平台 |
+| **ComfyUI 本地工作流** | Image · Video | `http://127.0.0.1:8188` | `comfyui-workflow` | 本地 / 内网部署 |
 
 > 支持自定义视频异步轮询路径（默认 `/video/generations/{id}`）、默认音色与 5 类 AI 剧组 Agent 的 System Prompt（大纲架构师 / 分集编剧 / 美术指导 / 分镜导演 / 质检审片，留空即用默认提示词）。配置全局生效，局域网内所有连接设备共享同一套引擎设置；API Key 仅存储在服务端本地 SQLite，前端读取时做脱敏掩码。
 

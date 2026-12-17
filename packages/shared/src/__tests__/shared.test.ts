@@ -1216,6 +1216,9 @@ describe('Wave 4 shared domain contracts & schemas', () => {
       'quality_reviewer',
     ]);
     expect(PROVIDER_PRESET_KINDS).toEqual([
+      'siliconflow',
+      'compshare',
+      'qiniu_ai',
       'openai',
       'jimeng_seedance',
       'minimax_h3',
@@ -1228,6 +1231,9 @@ describe('Wave 4 shared domain contracts & schemas', () => {
       expect(preset.name.length).toBeGreaterThan(0);
       expect(preset.description.length).toBeGreaterThan(0);
       expect(preset.docsHint.length).toBeGreaterThan(0);
+      if (preset.signupUrl) {
+        expect(preset.signupUrl).toMatch(/^https:\/\//);
+      }
       expect(providerPresetKindSchema.safeParse(preset.id).success).toBe(true);
     }
   });

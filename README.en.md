@@ -18,13 +18,53 @@ From a one-line pitch or a full-length novel to a 1080p broadcast-ready cut and 
 [![React](https://img.shields.io/badge/React-19-61dafb.svg?logo=react&logoColor=black)](#-architecture)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-1080p%20Export-007808.svg?logo=ffmpeg&logoColor=white)](#-real-ffmpeg-rendering-pipeline)
 [![LAN Realtime Collab](https://img.shields.io/badge/LAN-Realtime%20Collab-f97316.svg)](#-lan-collaboration-and-security)
-[![AI Platform Presets](https://img.shields.io/badge/AI%20Presets-6%20Platforms-8b5cf6.svg)](#-dual-engine-ai-and-6-one-click-platform-presets)
+[![AI Platform Presets](https://img.shields.io/badge/AI%20Presets-9%20Platforms-8b5cf6.svg)](#-dual-engine-ai-and-9-one-click-platform-presets)
 
 [简体中文](README.md) | **English** | [Architecture](docs/ARCHITECTURE.md)
 
 </div>
 
 > **One-line value proposition**: Go from a one-line idea or full-length novel to a 1080p, broadcast-grade cut or an external production pack. A solo creator can run the entire pipeline with an AI crew, while a 2–10 person team can scan a QR code on the same LAN and start collaborating in real time.
+
+---
+
+## ⚡ Recommended API Providers & Starter Credits
+
+DramaMesh runs completely offline out of the box (**zero API keys required**) and is vendor-agnostic under the MIT license. When switching to Hybrid Mode for real LLM / Image / Video / TTS generation, the following 3 providers ship as one-click presets inside **Settings → Platform Templates**:
+
+<table>
+  <tr>
+    <td width="33.3%" valign="top">
+      <strong>🚀 <a href="https://cloud.siliconflow.cn/i/wxmOjArF" target="_blank" rel="noopener noreferrer">SiliconFlow (硅基流动)</a></strong>
+      <br />
+      <sub><strong>Capabilities</strong>: LLM · Image · TTS</sub>
+      <br /><br />
+      <sub>OpenAI-compatible inference covering DeepSeek / Qwen script breakdown, Kolors / FLUX frames, and CosyVoice2 character voiceovers in one account.</sub>
+      <br /><br />
+      <sub>🎁 <a href="https://cloud.siliconflow.cn/i/wxmOjArF" target="_blank" rel="noopener noreferrer">Sign up for starter credits →</a></sub>
+    </td>
+    <td width="33.3%" valign="top">
+      <strong>🎬 <a href="https://passport.compshare.cn/register?referral_code=GZZjQhxfh8kCDBKOGYw4eN" target="_blank" rel="noopener noreferrer">CompShare (优云智算 / UCloud)</a></strong>
+      <br />
+      <sub><strong>Capabilities</strong>: LLM · MiniMax H3 Video</sub>
+      <br /><br />
+      <sub>UCloud's GPU and model API platform offering OpenAI-compatible LLMs and cost-effective MiniMax H3 video generation built for batch drama production.</sub>
+      <br /><br />
+      <sub>🎁 <a href="https://passport.compshare.cn/register?referral_code=GZZjQhxfh8kCDBKOGYw4eN" target="_blank" rel="noopener noreferrer">Sign up for trial credits →</a></sub>
+    </td>
+    <td width="33.3%" valign="top">
+      <strong>☁️ <a href="https://s.qiniu.com/QN7jQf" target="_blank" rel="noopener noreferrer">Qiniu AI (七牛云 AI)</a></strong>
+      <br />
+      <sub><strong>Capabilities</strong>: Enterprise LLM (OpenAI-compatible)</sub>
+      <br /><br />
+      <sub>Reliable, low-latency OpenAI-compatible LLM inference (DeepSeek, etc.) well suited for long-form outline architecture, script breakdown, and AI Crew planning.</sub>
+      <br /><br />
+      <sub>🎁 <a href="https://s.qiniu.com/QN7jQf" target="_blank" rel="noopener noreferrer">Sign up for free tokens →</a></sub>
+    </td>
+  </tr>
+</table>
+
+> **Disclosure**: The links above are maintainer referral links. Signing up grants you platform starter credits/tokens while helping support ongoing development and testing of DramaMesh. You remain free to use any OpenAI-compatible provider or local ComfyUI workflow.
 
 ---
 
@@ -134,7 +174,7 @@ flowchart LR
 ### Step 0 · Create a project & configure engines
 
 1. In "My Productions", click **New Project**, fill in the title and logline, and pick an aspect ratio (`9:16` vertical short drama / `16:9` horizontal / `3:4` motion comic) plus one of 6 visual styles (Cyberpunk Neon Noir, Modern Urban Cinematic, Anime Cel-Shaded, Chinese Ink Wuxia, Retro Hong Kong Film, Dark Fantasy Concept).
-2. The **offline Local Studio engine** is enabled by default and needs no API keys. For stronger models, open "AI Engine & External Model Settings", switch to Hybrid mode and apply one of the 6 platform presets with your API key.
+2. The **offline Local Studio engine** is enabled by default and needs no API keys. For stronger models, open "AI Engine & External Model Settings", switch to Hybrid mode and apply one of the 9 platform presets with your API key.
 3. The host opens "LAN Collaboration" in the top bar so crew members can scan the QR code or enter the LAN URL and join (optionally protected by a 4–8 digit room PIN).
 
 ### Step 1 · Script Studio
@@ -167,7 +207,7 @@ flowchart LR
 
 ---
 
-## 🤖 Dual-Engine AI and 6 One-Click Platform Presets
+## 🤖 Dual-Engine AI and 9 One-Click Platform Presets
 
 ### Offline Local Studio Engine (default, zero config, zero keys)
 
@@ -179,16 +219,19 @@ flowchart LR
 
 ### Hybrid Mode (one-click external API presets)
 
-Under "AI Engine & External Model Settings → Platform Templates", apply any of the 6 presets and enter your own API key. LLM / Image / Video / TTS capabilities can be toggled individually and connection-tested; disabled or failing calls automatically fall back to the offline engine:
+Under "AI Engine & External Model Settings → Platform Templates", apply any of the 9 presets and enter your own API key. LLM / Image / Video / TTS capabilities can be toggled individually and connection-tested; disabled or failing calls automatically fall back to the offline engine:
 
-| Preset | Capabilities | Default Base URL | Sample Models |
-| --- | --- | --- | --- |
-| **OpenAI-compatible** | LLM · Image · TTS | `https://api.openai.com/v1` | `gpt-4o-mini` · `gpt-image-1` · `gpt-4o-mini-tts` |
-| **Jimeng / Seedance** | LLM · Image · Video | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-1-5-pro-32k` · `doubao-seedream-3-0-t2i` · `doubao-seedance-1-0-pro` |
-| **MiniMax H3** | LLM · Video | `https://api.minimax.chat/v1` | `MiniMax-Text-01` · `video-01` (async polling) |
-| **Alibaba Cloud Bailian / Tongyi Wanxiang** | LLM · Image · Video | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` · `wanx2.1-t2i-turbo` · `wan2.1-t2v-turbo` |
-| **Kling** | Video | `https://api.klingai.com` | `kling-v1` (async polling) |
-| **ComfyUI Local Workflow** | Image · Video | `http://127.0.0.1:8188` | `comfyui-workflow` |
+| Preset | Capabilities | Default Base URL | Sample Models | Get API Key |
+| --- | --- | --- | --- | --- |
+| **SiliconFlow (硅基流动)** | LLM · Image · TTS | `https://api.siliconflow.cn/v1` | `deepseek-ai/DeepSeek-V3` · `Kwai-Kolors/Kolors` · `FunAudioLLM/CosyVoice2-0.5B` | [Starter Credits](https://cloud.siliconflow.cn/i/wxmOjArF) |
+| **CompShare (优云智算)** | LLM · Video | `https://api.modelverse.cn/v1` | `deepseek-ai/DeepSeek-V3` · `minimax/minimax-h3` (async polling) | [Trial Credits](https://passport.compshare.cn/register?referral_code=GZZjQhxfh8kCDBKOGYw4eN) |
+| **Qiniu AI (七牛云 AI)** | LLM | `https://api.qnaigc.com/v1` | `deepseek-v3` | [Free Tokens](https://s.qiniu.com/QN7jQf) |
+| **OpenAI-compatible** | LLM · Image · TTS | `https://api.openai.com/v1` | `gpt-4o-mini` · `gpt-image-1` · `gpt-4o-mini-tts` | Any compatible host |
+| **Jimeng / Seedance** | LLM · Image · Video | `https://ark.cn-beijing.volces.com/api/v3` | `doubao-1-5-pro-32k` · `doubao-seedream-3-0-t2i` · `doubao-seedance-1-0-pro` | Volcengine Ark |
+| **MiniMax H3** | LLM · Video | `https://api.minimax.chat/v1` | `MiniMax-Text-01` · `video-01` (async polling) | MiniMax Platform |
+| **Alibaba Cloud Bailian / Tongyi Wanxiang** | LLM · Image · Video | `https://dashscope.aliyuncs.com/compatible-mode/v1` | `qwen-plus` · `wanx2.1-t2i-turbo` · `wan2.1-t2v-turbo` | Alibaba Cloud Bailian |
+| **Kling** | Video | `https://api.klingai.com` | `kling-v1` (async polling) | Kling Open Platform |
+| **ComfyUI Local Workflow** | Image · Video | `http://127.0.0.1:8188` | `comfyui-workflow` | Self-hosted |
 
 > Custom video async polling paths (default `/video/generations/{id}`), default voices and System Prompts for all 5 AI Crew agent roles (Outline Architect / Script Writer / Art Director / Storyboard Director / Quality Reviewer; leave blank to use defaults) are supported. Settings apply globally and are shared by every LAN device; API keys are stored only in the server-side SQLite database and masked when read by the frontend.
 

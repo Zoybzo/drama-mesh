@@ -332,11 +332,11 @@ SQLite 位于 `<数据目录>/dramamesh.sqlite`（WAL 模式，`node:sqlite`）�
 | 方法与路径 | 说明 |
 | --- | --- |
 | `GET /api/settings/providers` | 读取运行模式、4 类端点配置（API Key 脱敏掩码）、异步视频配置、Agent Prompt 覆盖 |
-| `GET /api/settings/presets` | 返回 6 大平台一键预设（`PROVIDER_PRESETS`） |
+| `GET /api/settings/presets` | 返回 9 大平台一键预设（`PROVIDER_PRESETS`） |
 | `PUT /api/settings/providers` | 保存设置（全局生效，所有局域网设备共享） |
 | `POST /api/settings/providers/test` | 测试指定端点连通性 |
 
-**6 大预设**：`openai`（OpenAI 兼容平台）、`jimeng_seedance`（即梦 / Seedance）、`minimax_h3`（MiniMax H3）、`bailian_wan`（阿里云百炼 / 通义万相）、`kling`（可灵 Kling）、`comfyui`（ComfyUI 本地工作流）。
+**9 大预设**：`siliconflow`（硅基流动 SiliconFlow）、`compshare`（优云智算 CompShare）、`qiniu_ai`（七牛云 AI）、`openai`（OpenAI 兼容平台）、`jimeng_seedance`（即梦 / Seedance）、`minimax_h3`（MiniMax H3）、`bailian_wan`（阿里云百炼 / 通义万相）、`kling`（可灵 Kling）、`comfyui`（ComfyUI 本地工作流）。
 
 > 说明：`routes/events.ts` 不是独立 HTTP 路由，而是项目事件 → 协作动态描述与 `publishProjectEvent` 发布辅助；所有变更路由通过它向 CollabHub 广播 `project:event` 并写入 `activities`。
 
