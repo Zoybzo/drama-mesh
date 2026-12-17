@@ -19,6 +19,8 @@ import type {
   ProviderSettingsInput,
   PublicProviderEndpointConfig,
   PublicTtsProviderConfig,
+  PublicVideoProviderConfig,
+  VideoAsyncMode,
 } from '@drama-mesh/shared';
 import { useStudioStore } from '../store/useStudioStore';
 import type { ProviderKind } from '../lib/api';
@@ -30,6 +32,9 @@ interface EndpointDraft {
   apiKey: string;
   model: string;
   defaultVoice?: string;
+  clearApiKey?: boolean;
+  asyncMode?: VideoAsyncMode;
+  pollPath?: string;
 }
 
 type DraftMap = Record<ProviderKind, EndpointDraft>;
@@ -38,7 +43,7 @@ type TestState = { status: 'idle' | 'testing' | 'done'; ok?: boolean; message?: 
 const EMPTY_DRAFT: DraftMap = {
   llm: { enabled: false, baseUrl: '', apiKey: '', model: '' },
   image: { enabled: false, baseUrl: '', apiKey: '', model: '' },
-  video: { enabled: false, baseUrl: '', apiKey: '', model: '' },
+  video: { enabled: false, baseUrl: '', apiKey: '', model: '', asyncMode: 'auto', pollPath: '' },
   tts: { enabled: false, baseUrl: '', apiKey: '', model: '', defaultVoice: '' },
 };
 
@@ -107,6 +112,13 @@ function draftFromPublic(
     model: endpoint.model ?? '',
     ...(kind === 'tts'
       ? { defaultVoice: (endpoint as PublicTtsProviderConfig).defaultVoice ?? '' }
+      : {}),
+    ...(kind === 'video'
+      ? {
+          asyncMode:
+            (endpoint as PublicVideoProviderConfig).asyncMode ?? 'auto',
+          pollPath: (endpoint as PublicVideoProviderConfig).pollPath ?? '',
+        }
       : {}),
   };
 }
@@ -181,18 +193,25 @@ export default function SettingsModal() {
       baseUrl: draft.llm.baseUrl.trim(),
       apiKey: draft.llm.apiKey,
       model: draft.llm.model.trim(),
+      ...(draft.llm.clearApiKey ? { clearApiKey: true } : {}),
     },
     image: {
       enabled: draft.image.enabled,
       baseUrl: draft.image.baseUrl.trim(),
       apiKey: draft.image.apiKey,
       model: draft.image.model.trim(),
+      ...(draft.image.clearApiKey ? { clearApiKey: true } : {}),
     },
     video: {
       enabled: draft.video.enabled,
       baseUrl: draft.video.baseUrl.trim(),
       apiKey: draft.video.apiKey,
       model: draft.video.model.trim(),
+      ...(draft.video.clearApiKey ? { clearApiKey: true } : {}),
+      asyncMode: draft.video.asyncMode ?? 'auto',
+      ...(draft.video.pollPath?.trim()
+        ? { pollPath: draft.video.pollPath.trim() }
+        : {}),
     },
     tts: {
       enabled: draft.tts.enabled,
@@ -200,6 +219,7 @@ export default function SettingsModal() {
       apiKey: draft.tts.apiKey,
       model: draft.tts.model.trim(),
       defaultVoice: draft.tts.defaultVoice?.trim() ?? '',
+      ...(draft.tts.clearApiKey ? { clearApiKey: true } : {}),
     },
   });
 
@@ -214,10 +234,10 @@ export default function SettingsModal() {
       const saved = await saveProviders(buildInput());
       if (saved) {
         setDraft((current) => ({
-          llm: { ...current.llm, apiKey: '' },
-          image: { ...current.image, apiKey: '' },
-          video: { ...current.video, apiKey: '' },
-          tts: { ...current.tts, apiKey: '' },
+          llm: { ...current.llm, apiKey: '', clearApiKey: false },
+          image: { ...current.image, apiKey: '', clearApiKey: false },
+          video: { ...current.video, apiKey: '', clearApiKey: false },
+          tts: { ...current.tts, apiKey: '', clearApiKey: false },
         }));
       }
     } finally {
@@ -437,9 +457,14 @@ export default function SettingsModal() {
                           role="switch"
                           aria-checked={item.enabled}
                           aria-label={`启用 ${meta.title}`}
-                          onClick={() => patchDraft(meta.kind, { enabled: !item.enabled })}
+                          disabled={disabled}
+                          onClick={() => {
+                            if (disabled) return;
+                            patchDraft(meta.kind, { enabled: !item.enabled });
+                          }}
+                          title={disabled ? '离线 Local Studio 模式下外部端点不可启用' : undefined}
                           className={cn(
-                            'relative mt-0.5 h-5 w-9 shrink-0 rounded-full border transition',
+                            'relative mt-0.5 h-5 w-9 shrink-0 rounded-full border transition disabled:cursor-not-allowed disabled:opacity-45',
                             item.enabled
                               ? 'border-emerald-400/60 bg-emerald-500/30'
                               : 'border-studio-border bg-black/40',
@@ -480,9 +505,11 @@ export default function SettingsModal() {
                                 patchDraft(meta.kind, { apiKey: event.target.value })
                               }
                               placeholder={
-                                publicEndpoint?.hasApiKey
-                                  ? `${publicEndpoint.apiKeyMasked || '已存储'}（留空保留）`
-                                  : 'sk-...'
+                                item.clearApiKey
+                                  ? '保存后将清空已存密钥'
+                                  : publicEndpoint?.hasApiKey
+                                    ? `${publicEndpoint.apiKeyMasked || '已存储'}（留空保留）`
+                                    : 'sk-...'
                               }
                               autoComplete="off"
                               className="studio-input !py-1.5 text-xs"
@@ -519,10 +546,84 @@ export default function SettingsModal() {
                           </label>
                         ) : null}
 
+                        {meta.kind === 'video' ? (
+                          <div className="grid gap-2.5 border-t border-studio-border-soft/70 pt-2.5 sm:grid-cols-2">
+                            <label className="block">
+                              <span className="studio-label !mb-1 !text-[10px]">
+                                异步模式 Async Mode
+                              </span>
+                              <select
+                                value={item.asyncMode ?? 'auto'}
+                                onChange={(event) =>
+                                  patchDraft(meta.kind, {
+                                    asyncMode: event.target.value as VideoAsyncMode,
+                                  })
+                                }
+                                className="studio-input !py-1.5 text-xs"
+                                disabled={disabled}
+                              >
+                                <option value="auto">自动识别（推荐）</option>
+                                <option value="sync">同步返回</option>
+                                <option value="async">异步任务轮询</option>
+                              </select>
+                              <span className="mt-1 block text-[9px] leading-4 text-slate-500">
+                                自动识别兼容多数异步图生视频网关；异步模式将轮询任务状态直至完成。
+                              </span>
+                            </label>
+                            <label className="block">
+                              <span className="studio-label !mb-1 !text-[10px]">
+                                轮询路径 Poll Path（可选）
+                              </span>
+                              <input
+                                type="text"
+                                value={item.pollPath ?? ''}
+                                onChange={(event) =>
+                                  patchDraft(meta.kind, {
+                                    pollPath: event.target.value,
+                                  })
+                                }
+                                placeholder="/v1/videos/{taskId}（留空自动拼接）"
+                                className="studio-input !py-1.5 text-xs"
+                                disabled={disabled}
+                              />
+                              <span className="mt-1 block text-[9px] leading-4 text-slate-500">
+                                兼容任意异步图生视频网关，可用 {'{taskId}'} 占位符。
+                              </span>
+                            </label>
+                          </div>
+                        ) : null}
+
                         {publicEndpoint?.hasApiKey ? (
-                          <div className="flex items-center gap-1.5 text-[10px] text-emerald-300/90">
-                            <ShieldCheck className="h-3 w-3" />
-                            服务端已保存密钥：{publicEndpoint.apiKeyMasked || '••••••••'}
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-emerald-300/90">
+                            <span className="flex items-center gap-1.5">
+                              <ShieldCheck className="h-3 w-3" />
+                              {item.clearApiKey
+                                ? '保存后将清空服务端已存密钥'
+                                : `服务端已保存密钥：${publicEndpoint.apiKeyMasked || '••••••••'}`}
+                            </span>
+                            <button
+                              type="button"
+                              disabled={disabled}
+                              onClick={() =>
+                                patchDraft(meta.kind, {
+                                  clearApiKey: !item.clearApiKey,
+                                  apiKey: '',
+                                })
+                              }
+                              className={cn(
+                                'rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45',
+                                item.clearApiKey
+                                  ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
+                                  : 'border-rose-400/35 bg-rose-500/10 text-rose-200 hover:border-rose-300/60',
+                              )}
+                              title={
+                                item.clearApiKey
+                                  ? '点击撤销清空，保留已存密钥'
+                                  : '保存配置时清空服务端已存密钥'
+                              }
+                            >
+                              {item.clearApiKey ? '撤销清空' : '清空已存密钥'}
+                            </button>
                           </div>
                         ) : null}
 

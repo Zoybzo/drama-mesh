@@ -3,7 +3,10 @@ import type {
   ActivityLog,
   AiBreakdownInput,
   Asset,
+  BatchGenerateAssetsInput,
+  BatchGenerateShotsInput,
   ChatMessage,
+  CompiledShotPrompt,
   CreateAssetInput,
   CreateEpisodeInput,
   CreatePinInput,
@@ -13,6 +16,7 @@ import type {
   EntityLock,
   EntityType,
   Episode,
+  ExportMp4Options,
   FrameTarget,
   HealthInfo,
   NetworkInfo,
@@ -25,6 +29,7 @@ import type {
   RenderJob,
   ReviewPin,
   ScriptScene,
+  SelectShotTakeInput,
   Shot,
   StudioTab,
   UpdateAssetInput,
@@ -34,7 +39,14 @@ import type {
   UpdateSceneInput,
   UpdateShotInput,
 } from '@drama-mesh/shared';
-import { api, ApiError, setPinRequiredHandler, type ProviderKind } from '../lib/api';
+import {
+  api,
+  ApiError,
+  setLockConflictHandler,
+  setPinRequiredHandler,
+  type LockConflictInfo,
+  type ProviderKind,
+} from '../lib/api';
 import {
   clearStoredRoomPin,
   getLocalIdentity,
@@ -90,6 +102,8 @@ export interface StudioState {
 
   /* Render / export */
   renderJob: RenderJob | null;
+  renderJobs: Record<string, RenderJob>;
+  lockConflict: LockConflictInfo | null;
 
   /* Modal & drawer flags */
   lanModalOpen: boolean;
@@ -172,9 +186,16 @@ export interface StudioState {
   generateShotFrame: (
     shotId: string,
     frame: FrameTarget,
-  ) => Promise<{ shot: Shot; compiledPrompt: string } | null>;
+  ) => Promise<{ shot: Shot; compiledPrompt: string | CompiledShotPrompt } | null>;
   generateShotVideo: (shotId: string) => Promise<Shot | null>;
   generateShotAudio: (shotId: string) => Promise<Shot | null>;
+  selectShotTake: (shotId: string, input: SelectShotTakeInput) => Promise<Shot | null>;
+  startBatchGenerateShots: (
+    episodeId: string,
+    input: BatchGenerateShotsInput,
+  ) => Promise<RenderJob | null>;
+  startBatchGenerateAssets: (input: BatchGenerateAssetsInput) => Promise<RenderJob | null>;
+  loadEpisodeJobs: (episodeId: string) => Promise<void>;
 
   createPin: (shotId: string, input: CreatePinInput) => Promise<ReviewPin | null>;
   updatePin: (pinId: string, patch: UpdatePinInput) => Promise<ReviewPin | null>;
@@ -186,8 +207,12 @@ export interface StudioState {
     instruction?: string,
   ) => Promise<{ polishedText: string; highlights: string[]; engine: string } | null>;
 
-  startEpisodeMp4Export: (episodeId: string) => Promise<RenderJob | null>;
+  startEpisodeMp4Export: (
+    episodeId: string,
+    options?: ExportMp4Options,
+  ) => Promise<RenderJob | null>;
   refreshRenderJob: (jobId: string) => Promise<void>;
+  resolveLockConflict: (force: boolean) => void;
 
   loadProviders: () => Promise<void>;
   saveProviders: (input: ProviderSettingsInput) => Promise<ProviderSettingsPublic | null>;
@@ -324,6 +349,60 @@ function entityTypeLabel(type: EntityType): string {
   }
 }
 
+/** Latest render job (by updatedAt) belonging to a shot. */
+export function findShotRenderJob(
+  jobs: Record<string, RenderJob>,
+  shotId: string | null | undefined,
+): RenderJob | null {
+  if (!shotId) return null;
+  return (
+    Object.values(jobs)
+      .filter((job) => job.shotId === shotId)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0] ?? null
+  );
+}
+
+/** Latest job for an episode, optionally filtered by job type. */
+export function findEpisodeRenderJob(
+  jobs: Record<string, RenderJob>,
+  episodeId: string | null | undefined,
+  type?: RenderJob['type'],
+): RenderJob | null {
+  if (!episodeId) return null;
+  return (
+    Object.values(jobs)
+      .filter((job) => job.episodeId === episodeId && (!type || job.type === type))
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0] ?? null
+  );
+}
+
+/** All jobs (newest first) for an episode. */
+export function listEpisodeRenderJobs(
+  jobs: Record<string, RenderJob>,
+  episodeId: string | null | undefined,
+): RenderJob[] {
+  if (!episodeId) return [];
+  return Object.values(jobs)
+    .filter((job) => job.episodeId === episodeId)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
+export function findBlockingLock(
+  locks: EntityLock[],
+  clientId: string,
+  entityType: EntityType,
+  entityId: string,
+): EntityLock | null {
+  return (
+    locks.find(
+      (lock) =>
+        lock.entityType === entityType &&
+        lock.entityId === entityId &&
+        lock.clientId !== clientId,
+    ) ?? null
+  );
+}
+
 /* -------------------------------------------------------------------------- */
 /* Module-level WebSocket + lock bookkeeping                                   */
 /* -------------------------------------------------------------------------- */
@@ -335,6 +414,7 @@ const heldLockKeys = new Set<string>();
 let lockRenewalTimer: number | null = null;
 const LOCK_RENEW_INTERVAL_MS = 12_000;
 let refreshingBundle = false;
+let resolveLockConflictResolver: ((force: boolean) => void) | null = null;
 
 function lockKeyOf(entityType: EntityType, entityId: string): string {
   return `${entityType}:${entityId}`;
@@ -466,23 +546,61 @@ export const useStudioStore = create<StudioState>((set, get) => {
   };
 
   const applyRenderJob = (job: RenderJob) => {
-    const previous = get().renderJob;
-    set({ renderJob: job });
-    if (previous && previous.id === job.id && previous.status !== job.status) {
-      if (job.status === 'completed') {
+    const state = get();
+    const previous = state.renderJobs[job.id];
+    const renderJobs = { ...state.renderJobs, [job.id]: job };
+    set({ renderJobs, renderJob: job });
+    if (!previous || previous.status === job.status) return;
+    if (job.status === 'completed') {
+      if (job.type === 'episode_mp4') {
         pushToast({
           tone: 'success',
           title: '成片渲染完成',
-          message: job.outputUrl ? 'MP4 已生成，可在时间轴预览并下载。' : '渲染任务已完成。',
+          message: job.outputUrl ? 'MP4 已生成，可在时间轴预览并下载。' : '整集 MP4 渲染已完成。',
         });
-      } else if (job.status === 'failed') {
+      } else if (job.type === 'shot_video') {
         pushToast({
-          tone: 'error',
-          title: '渲染失败',
-          message: job.error || job.stage || '请检查 FFmpeg 环境与素材后重试。',
+          tone: 'success',
+          title: '镜头视频生成完成',
+          message: '镜头运镜视频已就绪，可继续审片或合成。',
         });
+      } else if (job.type.startsWith('batch_')) {
+        const total = job.totalItems ?? job.completedItems;
+        pushToast({
+          tone: 'success',
+          title: '批量生成完成',
+          message:
+            total !== undefined
+              ? `批量任务已完成 ${job.completedItems ?? total} / ${total} 项素材。`
+              : '批量素材生成任务已完成。',
+        });
+      } else {
+        pushToast({ tone: 'success', title: '素材生成完成', message: '渲染任务已完成。' });
       }
+    } else if (job.status === 'failed') {
+      const title =
+        job.type === 'episode_mp4'
+          ? '成片渲染失败'
+          : job.type.startsWith('batch_')
+            ? '批量生成失败'
+            : job.type === 'shot_video'
+              ? '镜头视频生成失败'
+              : '渲染失败';
+      pushToast({
+        tone: 'error',
+        title,
+        message: job.error || job.stage || '请检查 FFmpeg 环境与素材后重试。',
+      });
     }
+  };
+
+  const notifyFallback = (engine?: string, fallbackReason?: string) => {
+    if (!fallbackReason) return;
+    pushToast({
+      tone: 'warning',
+      title: '已回退本地离线引擎',
+      message: engine ? `${fallbackReason}（当前引擎：${engine}）` : fallbackReason,
+    });
   };
 
   const applyProjectEvent = (event: ProjectEventMessage) => {
@@ -490,6 +608,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
     const state = get();
     const current = state.bundle;
     if (!current) return;
+
+    if (eventType === 'project:deleted') {
+      const deletedId = pickDeletedId(payload);
+      if (deletedId && deletedId === current.project.id) {
+        pushToast({
+          tone: 'warning',
+          title: '项目已被删除',
+          message: `《${current.project.title}》已被其他成员删除，已返回项目大厅。`,
+        });
+        get().closeProject();
+      }
+      return;
+    }
 
     let bundle: ProjectBundle = current;
     let activeEpisodeOverride: string | null | undefined;
@@ -710,8 +841,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
             shots: sortShots(upsertMany(current.shots, createdShots)),
           };
         }
-        // AI breakdown can rewrite a whole episode; pull the canonical snapshot once.
-        void get().refreshBundle();
+        // AI breakdown can rewrite a whole episode; pull the canonical snapshot once,
+        // debounced so a local runBreakdown call does not double-fetch alongside WS.
+        window.setTimeout(() => {
+          const latest = get();
+          if (latest.bundle?.project.id === current.project.id) {
+            void latest.refreshBundle();
+          }
+        }, 120);
+        needsRefresh = false;
         break;
       }
       case 'activity:created': {
@@ -868,7 +1006,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
         if (state.bundle.chatMessages.some((item) => item.id === incoming.id)) break;
         const chatMessages: ChatMessage[] = [...state.bundle.chatMessages, incoming].slice(-300);
         const isSelf =
-          incoming.actorName === state.identity.name && incoming.actorColor === state.identity.color;
+          incoming.clientId && state.identity.clientId
+            ? incoming.clientId === state.identity.clientId
+            : incoming.actorName === state.identity.name &&
+              incoming.actorColor === state.identity.color;
         const unread =
           state.chatDrawerOpen || isSelf ? state.unreadChatCount : state.unreadChatCount + 1;
         set({ bundle: { ...state.bundle, chatMessages }, unreadChatCount: unread });
@@ -898,6 +1039,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
       peers: [],
       locks: [],
       renderJob: null,
+      renderJobs: {},
+      lockConflict: null,
       unreadChatCount: 0,
       chatDrawerOpen: false,
       rttMs: null,
@@ -927,6 +1070,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     chatDrawerOpen: false,
     unreadChatCount: 0,
     renderJob: null as RenderJob | null,
+    renderJobs: {} as Record<string, RenderJob>,
+    lockConflict: null as LockConflictInfo | null,
     lanModalOpen: false,
     settingsModalOpen: false,
     pinModalOpen: false,
@@ -1044,6 +1189,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
         peers: [],
         locks: [],
         renderJob: null,
+        renderJobs: {},
+        lockConflict: null,
         wsStatus: 'idle',
         rttMs: null,
         unreadChatCount: 0,
@@ -1454,17 +1601,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     generateAssetImage: async (assetId) => {
       try {
-        const { asset, revision } = await api.generateAssetImage(assetId);
+        const res = await api.generateAssetImage(assetId);
         const current = get().bundle;
-        if (!current) return asset;
-        set({
-          bundle: {
-            ...bumpRevision(current, revision),
-            assets: upsertById(current.assets, asset),
-          },
-        });
-        pushToast({ tone: 'success', message: `「${asset.name}」定妆视觉卡已生成` });
-        return asset;
+        if (current) {
+          set({
+            bundle: {
+              ...bumpRevision(current, res.revision),
+              assets: upsertById(current.assets, res.asset),
+            },
+          });
+        }
+        notifyFallback(res.engine, res.fallbackReason);
+        pushToast({ tone: 'success', message: `「${res.asset.name}」定妆视觉卡已生成` });
+        return res.asset;
       } catch (error) {
         reportError(error, '生成定妆视觉卡失败');
         return null;
@@ -1603,13 +1752,15 @@ export const useStudioStore = create<StudioState>((set, get) => {
       try {
         const res = await api.generateShotFrame(shotId, frame);
         const current = get().bundle;
-        if (!current) return { shot: res.shot, compiledPrompt: res.compiledPrompt };
-        set({
-          bundle: {
-            ...bumpRevision(current, res.revision),
-            shots: sortShots(upsertById(current.shots, res.shot)),
-          },
-        });
+        if (current) {
+          set({
+            bundle: {
+              ...bumpRevision(current, res.revision),
+              shots: sortShots(upsertById(current.shots, res.shot)),
+            },
+          });
+        }
+        notifyFallback(res.engine, res.fallbackReason);
         pushToast({
           tone: 'success',
           message: `${frame === 'start' ? '首帧' : '尾帧'}关键帧已生成`,
@@ -1625,18 +1776,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
       try {
         const res = await api.generateShotVideo(shotId);
         const current = get().bundle;
-        if (!current) {
-          set({ renderJob: res.job });
-          return res.shot;
+        if (current) {
+          set({
+            bundle: {
+              ...bumpRevision(current, res.revision),
+              shots: sortShots(upsertById(current.shots, res.shot)),
+            },
+          });
         }
-        set({
-          bundle: {
-            ...bumpRevision(current, res.revision),
-            shots: sortShots(upsertById(current.shots, res.shot)),
-          },
-          renderJob: res.job,
-        });
-        pushToast({ tone: 'success', message: '镜头运镜视频已生成' });
+        applyRenderJob(res.job);
+        notifyFallback(res.engine, res.fallbackReason);
+        pushToast({ tone: 'success', message: '镜头运镜视频已提交生成' });
         return res.shot;
       } catch (error) {
         reportError(error, '生成镜头视频失败');
@@ -1648,18 +1798,87 @@ export const useStudioStore = create<StudioState>((set, get) => {
       try {
         const res = await api.generateShotAudio(shotId);
         const current = get().bundle;
-        if (!current) return res.shot;
-        set({
-          bundle: {
-            ...bumpRevision(current, res.revision),
-            shots: sortShots(upsertById(current.shots, res.shot)),
-          },
-        });
+        if (current) {
+          set({
+            bundle: {
+              ...bumpRevision(current, res.revision),
+              shots: sortShots(upsertById(current.shots, res.shot)),
+            },
+          });
+        }
+        notifyFallback(res.engine, res.fallbackReason);
         pushToast({ tone: 'success', message: '角色配音已生成' });
         return res.shot;
       } catch (error) {
         reportError(error, '生成角色配音失败');
         return null;
+      }
+    },
+
+    selectShotTake: async (shotId, input) => {
+      try {
+        const { shot, revision } = await api.selectShotTake(shotId, input);
+        const current = get().bundle;
+        if (current) {
+          set({
+            bundle: {
+              ...bumpRevision(current, revision),
+              shots: sortShots(upsertById(current.shots, shot)),
+            },
+          });
+        }
+        pushToast({ tone: 'success', message: '已切换镜头素材版本' });
+        return shot;
+      } catch (error) {
+        reportError(error, '切换素材版本失败');
+        return null;
+      }
+    },
+
+    startBatchGenerateShots: async (episodeId, input) => {
+      try {
+        const { job } = await api.batchGenerateShots(episodeId, input);
+        applyRenderJob(job);
+        pushToast({
+          tone: 'info',
+          title: '批量生成已提交',
+          message: `后台正在批量处理，可在进度条查看实时状态。`,
+        });
+        return job;
+      } catch (error) {
+        reportError(error, '提交批量镜头生成失败');
+        return null;
+      }
+    },
+
+    startBatchGenerateAssets: async (input) => {
+      const bundle = get().bundle;
+      if (!bundle) return null;
+      try {
+        const { job } = await api.batchGenerateAssets(bundle.project.id, input);
+        applyRenderJob(job);
+        pushToast({
+          tone: 'info',
+          title: '批量定妆已提交',
+          message: '后台正在为缺失定妆卡的资产生成视觉卡。',
+        });
+        return job;
+      } catch (error) {
+        reportError(error, '提交批量定妆生成失败');
+        return null;
+      }
+    },
+
+    loadEpisodeJobs: async (episodeId) => {
+      try {
+        const { jobs } = await api.getEpisodeJobs(episodeId);
+        set((state) => {
+          const next = { ...state.renderJobs };
+          for (const job of jobs) next[job.id] = job;
+          return { renderJobs: next };
+        });
+      } catch {
+        // Jobs list is best-effort; WS progress remains authoritative.
       }
     },
 
@@ -1743,7 +1962,6 @@ export const useStudioStore = create<StudioState>((set, get) => {
           activeEntity: null,
         });
         sendPresenceUpdate();
-        await get().refreshBundle();
         pushToast({
           tone: 'success',
           title: 'AI 剧本拆解完成',
@@ -1771,10 +1989,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     /* ------------------------------- Export -------------------------------- */
-    startEpisodeMp4Export: async (episodeId) => {
+    startEpisodeMp4Export: async (episodeId, options) => {
       try {
-        const { job } = await api.startEpisodeMp4Export(episodeId);
-        set({ renderJob: job });
+        const { job } = await api.startEpisodeMp4Export(episodeId, options);
+        applyRenderJob(job);
         pushToast({ tone: 'info', title: '已提交渲染任务', message: 'FFmpeg 正在合成整集 MP4，进度将实时同步。' });
         return job;
       } catch (error) {
@@ -1786,12 +2004,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
     refreshRenderJob: async (jobId) => {
       try {
         const { job } = await api.getJob(jobId);
-        if (get().renderJob?.id === jobId) {
+        if (get().renderJobs[jobId]) {
           applyRenderJob(job);
         }
       } catch {
         // Polling is a fallback for WS progress; transient errors are ignored.
       }
+    },
+
+    resolveLockConflict: (force) => {
+      const resolve = resolveLockConflictResolver;
+      resolveLockConflictResolver = null;
+      set({ lockConflict: null });
+      resolve?.(force);
     },
 
     /* ------------------------------ Providers ------------------------------ */
@@ -1873,7 +2098,12 @@ export const useStudioStore = create<StudioState>((set, get) => {
           pinSubmitting: false,
         });
         pushToast({ tone: 'success', message: '房间 PIN 验证通过，已解锁协作' });
-        await Promise.all([get().loadProjects(), get().loadNetworkInfo(), get().loadHealth()]);
+        await Promise.all([
+          get().loadProjects(),
+          get().loadNetworkInfo(),
+          get().loadHealth(),
+          get().loadProviders(),
+        ]);
         if (get().bundle) {
           startWs(get().bundle!.project.id);
           void get().refreshBundle();
@@ -1930,3 +2160,13 @@ setPinRequiredHandler(() => {
     useStudioStore.setState({ pinModalOpen: true, pinRequired: true, pinError: null });
   }
 });
+
+// Any REST 423 / ENTITY_LOCKED opens a lock-conflict modal and lets directors force takeover.
+setLockConflictHandler(
+  (info) =>
+    new Promise<boolean>((resolve) => {
+      resolveLockConflictResolver?.(false);
+      resolveLockConflictResolver = resolve;
+      useStudioStore.setState({ lockConflict: info });
+    }),
+);

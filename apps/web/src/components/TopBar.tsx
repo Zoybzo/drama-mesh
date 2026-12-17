@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   ChevronDown,
+  ChevronRight,
   FileText,
   Film,
   FolderKanban,
@@ -16,7 +17,6 @@ import {
   WifiOff,
 } from 'lucide-react';
 import {
-  STUDIO_TABS,
   type PeerPresence,
   type StudioTab,
 } from '@drama-mesh/shared';
@@ -29,15 +29,19 @@ import {
   tabLabel,
 } from '../lib/ui';
 
+type WorkTab = Exclude<StudioTab, 'hall'>;
+
 const WORK_TABS: Array<{
-  value: Exclude<StudioTab, 'hall'>;
+  value: WorkTab;
+  step: number;
   label: string;
+  shortLabel: string;
   icon: typeof FileText;
 }> = [
-  { value: 'script', label: '剧本工坊', icon: FileText },
-  { value: 'assets', label: '资产定妆库', icon: Palette },
-  { value: 'storyboard', label: '分镜导演台', icon: LayoutGrid },
-  { value: 'timeline', label: '时间轴剪辑', icon: Scissors },
+  { value: 'script', step: 1, label: '剧本拆解', shortLabel: '剧本', icon: FileText },
+  { value: 'assets', step: 2, label: '资产定妆', shortLabel: '定妆', icon: Palette },
+  { value: 'storyboard', step: 3, label: '分镜出片', shortLabel: '出片', icon: LayoutGrid },
+  { value: 'timeline', step: 4, label: '合成导出', shortLabel: '导出', icon: Scissors },
 ];
 
 function PeerAvatar({
@@ -93,6 +97,7 @@ export default function TopBar() {
   const identity = useStudioStore((state) => state.identity);
   const unreadChatCount = useStudioStore((state) => state.unreadChatCount);
   const chatDrawerOpen = useStudioStore((state) => state.chatDrawerOpen);
+  const renderJobs = useStudioStore((state) => state.renderJobs);
   const setActiveTab = useStudioStore((state) => state.setActiveTab);
   const openProject = useStudioStore((state) => state.openProject);
   const closeProject = useStudioStore((state) => state.closeProject);
@@ -152,8 +157,61 @@ export default function TopBar() {
   const stackPeers = allPeers.slice(0, 4);
   const hiddenPeers = Math.max(0, allPeers.length - stackPeers.length);
 
+  const stepMetrics = useMemo(() => {
+    const empty = {
+      script: { metric: '0 场 · 0 镜', done: false },
+      assets: { metric: '0/0', done: false },
+      storyboard: { metric: '0/0', done: false },
+      timeline: { metric: '待合成', done: false },
+    };
+    if (!bundle) return empty;
+    const currentEpisode =
+      bundle.episodes.find((episode) => episode.id === activeEpisodeId) ?? bundle.episodes[0] ?? null;
+    const episodeScenes = currentEpisode
+      ? bundle.scenes.filter((scene) => scene.episodeId === currentEpisode.id)
+      : [];
+    const episodeShots = currentEpisode
+      ? bundle.shots.filter((shot) => shot.episodeId === currentEpisode.id)
+      : [];
+    const shotPool = episodeShots.length > 0 ? episodeShots : bundle.shots;
+
+    const assetsTotal = bundle.assets.length;
+    const assetsDressed = bundle.assets.filter((asset) => asset.referenceImageUrl.trim() !== '').length;
+    const shotsTotal = shotPool.length;
+    const shotsVideoReady = shotPool.filter((shot) => Boolean(shot.videoUrl)).length;
+    const renderable = shotPool.filter((shot) => Boolean(shot.videoUrl || shot.startFrameUrl)).length;
+    const exported = currentEpisode
+      ? Object.values(renderJobs).some(
+          (job) =>
+            job.type === 'episode_mp4' &&
+            job.episodeId === currentEpisode.id &&
+            job.status === 'completed',
+        )
+      : false;
+    const ready = shotsTotal > 0 && renderable === shotsTotal;
+
+    return {
+      script: {
+        metric: `${episodeScenes.length} 场 · ${shotPool.length} 镜`,
+        done: episodeScenes.length > 0 || shotPool.length > 0,
+      },
+      assets: {
+        metric: `${assetsDressed}/${assetsTotal}`,
+        done: assetsTotal > 0 && assetsDressed === assetsTotal,
+      },
+      storyboard: {
+        metric: `${shotsVideoReady}/${shotsTotal}`,
+        done: shotsTotal > 0 && shotsVideoReady === shotsTotal,
+      },
+      timeline: {
+        metric: exported ? '已导出' : ready ? '可合成' : '待补齐',
+        done: exported || ready,
+      },
+    };
+  }, [bundle, renderJobs, activeEpisodeId]);
+
   return (
-    <header className="glass-bar sticky top-0 z-40 flex h-[58px] shrink-0 items-center gap-3 px-3 sm:px-4">
+    <header className="glass-bar sticky top-0 z-40 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 sm:px-4 lg:h-[58px] lg:flex-nowrap lg:py-0">
       {/* Brand */}
       <button
         type="button"
@@ -183,7 +241,7 @@ export default function TopBar() {
           <button
             type="button"
             onClick={() => setMenuOpen((open) => !open)}
-            className="flex max-w-[190px] items-center gap-2 rounded-lg border border-studio-border bg-black/25 px-2.5 py-1.5 text-left transition hover:border-amber-400/40 hover:bg-studio-raised/70 sm:max-w-[240px]"
+            className="flex max-w-[150px] items-center gap-2 rounded-lg border border-studio-border bg-black/25 px-2.5 py-1.5 text-left transition hover:border-amber-400/40 hover:bg-studio-raised/70 sm:max-w-[200px] xl:max-w-[240px]"
           >
             <div className="min-w-0">
               <div className="truncate text-[13px] font-semibold text-slate-100">
@@ -265,42 +323,73 @@ export default function TopBar() {
         ) : null}
       </div>
 
-      {/* Stage tabs */}
-      <nav className="ml-1 hidden items-center gap-1 rounded-xl border border-studio-border-soft bg-black/25 p-1 lg:flex">
-        {WORK_TABS.map((tab) => {
+      {/* Desktop production step bar */}
+      <nav
+        className="ml-1 hidden items-center gap-1 rounded-xl border border-studio-border-soft bg-black/25 p-1 lg:flex"
+        aria-label="制片步骤导航"
+      >
+        {WORK_TABS.map((tab, index) => {
           const active = bundle ? activeTab === tab.value : false;
           const Icon = tab.icon;
           const tabPeers = allPeers.filter((peer) => peer.activeTab === tab.value);
+          const metrics = stepMetrics[tab.value];
+          const isLast = index === WORK_TABS.length - 1;
           return (
-            <button
-              key={tab.value}
-              type="button"
-              disabled={!bundle}
-              onClick={() => setActiveTab(tab.value)}
-              title={bundle ? tab.label : '请先进入或新建一个短剧项目'}
-              className={cn(
-                'relative flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-semibold transition',
-                active
-                  ? 'bg-gradient-to-b from-amber-400/20 to-amber-500/5 text-amber-200 shadow-[inset_0_0_0_1px_rgba(245,158,11,0.32)]'
-                  : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100',
-                !bundle && 'cursor-not-allowed opacity-40',
-              )}
-            >
-              <Icon className="h-3.5 w-3.5" />
-              {tab.label}
-              {tabPeers.length > 0 ? (
-                <span className="ml-0.5 flex items-center -space-x-1">
-                  {tabPeers.slice(0, 3).map((peer) => (
-                    <span
-                      key={peer.clientId}
-                      className="h-2 w-2 rounded-full ring-2 ring-[#0d111b]"
-                      style={{ backgroundColor: peer.color }}
-                      title={`${formatMemberTag(peer.role, peer.name)} 正在此模块`}
-                    />
-                  ))}
+            <div key={tab.value} className="flex items-center">
+              <button
+                type="button"
+                disabled={!bundle}
+                onClick={() => setActiveTab(tab.value)}
+                title={bundle ? `Step ${tab.step} · ${tab.label}（${metrics.metric}）` : '请先进入或新建一个短剧项目'}
+                className={cn(
+                  'relative flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-semibold transition xl:px-2.5',
+                  active
+                    ? 'bg-gradient-to-b from-amber-400/20 to-amber-500/5 text-amber-200 shadow-[inset_0_0_0_1px_rgba(245,158,11,0.32)]'
+                    : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-100',
+                  !bundle && 'cursor-not-allowed opacity-40',
+                )}
+              >
+                <span
+                  className={cn(
+                    'flex h-4.5 w-4.5 shrink-0 items-center justify-center rounded-full border text-[9px] font-black',
+                    metrics.done
+                      ? 'border-emerald-400/50 bg-emerald-400/15 text-emerald-300'
+                      : active
+                        ? 'border-amber-400/60 bg-amber-400/15 text-amber-200'
+                        : 'border-slate-600/70 bg-black/30 text-slate-400',
+                  )}
+                >
+                  {metrics.done ? <Check className="h-2.5 w-2.5" /> : tab.step}
                 </span>
+                <span className="hidden xl:inline">{tab.label}</span>
+                <span className="xl:hidden">{tab.shortLabel}</span>
+                <span
+                  className={cn(
+                    'timecode hidden rounded border px-1 py-[1px] text-[9px] font-semibold 2xl:inline',
+                    active
+                      ? 'border-amber-400/30 bg-black/25 text-amber-200'
+                      : 'border-studio-border-soft bg-black/20 text-slate-400',
+                  )}
+                >
+                  {metrics.metric}
+                </span>
+                {tabPeers.length > 0 ? (
+                  <span className="ml-0.5 flex items-center -space-x-1">
+                    {tabPeers.slice(0, 3).map((peer) => (
+                      <span
+                        key={peer.clientId}
+                        className="h-2 w-2 rounded-full ring-2 ring-[#0d111b]"
+                        style={{ backgroundColor: peer.color }}
+                        title={`${formatMemberTag(peer.role, peer.name)} 正在此模块`}
+                      />
+                    ))}
+                  </span>
+                ) : null}
+              </button>
+              {!isLast ? (
+                <ChevronRight className="mx-0.5 hidden h-3 w-3 shrink-0 text-slate-600 xl:block" />
               ) : null}
-            </button>
+            </div>
           );
         })}
       </nav>
@@ -311,7 +400,7 @@ export default function TopBar() {
           type="button"
           onClick={() => setLanModalOpen(true)}
           className={cn(
-            'group flex items-center gap-2.5 rounded-full border px-2.5 py-1.5 transition',
+            'group flex items-center gap-2 rounded-full border px-2 py-1.5 transition sm:gap-2.5 sm:px-2.5',
             statusTone === 'live'
               ? 'border-emerald-400/35 bg-emerald-500/[0.08] hover:border-emerald-400/60 hover:bg-emerald-500/[0.13]'
               : statusTone === 'connecting'
@@ -408,15 +497,52 @@ export default function TopBar() {
         </button>
       </div>
 
-      {/* Active tab label for medium screens where nav is hidden */}
+      {/* Mobile / narrow-screen clickable production step switcher */}
       {bundle ? (
-        <div className="pointer-events-none absolute right-3 bottom-0 left-3 flex justify-center lg:hidden">
-          <span className="rounded-t-lg border border-b-0 border-studio-border bg-[#111520] px-3 py-0.5 text-[10px] font-semibold text-amber-300">
-            {STUDIO_TABS.find((tab) => tab.value === activeTab)?.label ?? ''}
-          </span>
-        </div>
+        <nav
+          className="order-last flex w-full basis-full items-center gap-1 overflow-x-auto border-t border-studio-border-soft pt-1.5 pb-0.5 lg:hidden"
+          aria-label="制片步骤导航（移动端）"
+        >
+          {WORK_TABS.map((tab, index) => {
+            const active = activeTab === tab.value;
+            const Icon = tab.icon;
+            const metrics = stepMetrics[tab.value];
+            return (
+              <div key={tab.value} className="flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab(tab.value)}
+                  className={cn(
+                    'flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-semibold transition',
+                    active
+                      ? 'border-amber-400/45 bg-amber-400/15 text-amber-200'
+                      : 'border-studio-border-soft bg-black/20 text-slate-300 hover:border-slate-500/50 hover:text-white',
+                  )}
+                >
+                  <span
+                    className={cn(
+                      'flex h-4 w-4 items-center justify-center rounded-full border text-[9px] font-black',
+                      metrics.done
+                        ? 'border-emerald-400/50 bg-emerald-400/15 text-emerald-300'
+                        : active
+                          ? 'border-amber-400/60 text-amber-200'
+                          : 'border-slate-600/70 text-slate-400',
+                    )}
+                  >
+                    {metrics.done ? <Check className="h-2.5 w-2.5" /> : tab.step}
+                  </span>
+                  <Icon className="h-3 w-3" />
+                  {tab.label}
+                  <span className="timecode text-[9px] font-normal text-slate-400">{metrics.metric}</span>
+                </button>
+                {index < WORK_TABS.length - 1 ? (
+                  <ChevronRight className="h-3 w-3 shrink-0 text-slate-600" />
+                ) : null}
+              </div>
+            );
+          })}
+        </nav>
       ) : null}
     </header>
   );
 }
-

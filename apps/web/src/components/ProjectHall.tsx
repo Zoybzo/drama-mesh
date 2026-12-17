@@ -3,15 +3,20 @@ import {
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clapperboard,
   Clock3,
   Copy,
   Film,
   FolderOpen,
   Layers,
+  ListChecks,
   Loader2,
+  Pencil,
   Plus,
   Radio,
+  Settings2,
   Sparkles,
   Trash2,
   Users,
@@ -30,6 +35,7 @@ import {
 } from '@drama-mesh/shared';
 import { mediaUrl } from '../lib/api';
 import { useStudioStore } from '../store/useStudioStore';
+import ProjectEditModal from './ProjectEditModal';
 import {
   aspectLabel,
   cn,
@@ -57,6 +63,34 @@ const ASPECT_NOTES: Record<AspectRatio, string> = {
   '3:4': '漫剧画幅 · 小红书',
 };
 
+const ROADMAP_STEPS = [
+  {
+    title: '建项与配引擎',
+    desc: '做什么：新建短剧项目，填写剧名/画幅/风格，按需接入 AI 引擎。',
+    output: '产出：项目空间与实时协作房间',
+  },
+  {
+    title: '粘贴剧本一键拆解',
+    desc: '做什么：在剧本工坊粘贴剧本，AI 自动拆解场次、角色场景与分镜。',
+    output: '产出：分集场次表 + 首批分镜镜头',
+  },
+  {
+    title: '角色 / 场景定妆',
+    desc: '做什么：为角色、场景、道具生成定妆视觉卡，锁定形象一致性。',
+    output: '产出：x/N 定妆资产卡与衣橱造型',
+  },
+  {
+    title: '批量出图 / 视频 / 配音与审片',
+    desc: '做什么：在分镜导演台批量补齐首帧、视频、配音，多版本抽卡并审片。',
+    output: '产出：可合成的镜头素材与审片结果',
+  },
+  {
+    title: '配 BGM / 字幕一键导出成片',
+    desc: '做什么：在时间轴合成预览，上传 BGM，配置分辨率/帧率/字幕并导出。',
+    output: '产出：1080p 成片 MP4 与字幕文件',
+  },
+];
+
 function styleGradient(style: string, index = 0): string {
   return (
     STYLE_GRADIENTS[style] ??
@@ -75,16 +109,22 @@ export default function ProjectHall() {
   const identity = useStudioStore((state) => state.identity);
   const networkInfo = useStudioStore((state) => state.networkInfo);
   const health = useStudioStore((state) => state.health);
+  const providers = useStudioStore((state) => state.providers);
+  const setSettingsModalOpen = useStudioStore((state) => state.setSettingsModalOpen);
 
   const [createOpen, setCreateOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
+  const [editTarget, setEditTarget] = useState<ProjectSummary | null>(null);
+  const [roadmapOpen, setRoadmapOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('dramamesh.hall.roadmap.collapsed') !== '1';
+    } catch {
+      return true;
+    }
+  });
   const [deleting, setDeleting] = useState(false);
   const [openingId, setOpeningId] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
-
-  useEffect(() => {
-    void loadProjects();
-  }, [loadProjects]);
 
   const sampleProject = useMemo(() => {
     return projects.find((project) => project.title.includes('霓虹回响')) ?? projects[0] ?? null;
@@ -113,6 +153,23 @@ export default function ProjectHall() {
     if (ok) setDeleteTarget(null);
   };
 
+  const enabledEngineCount = providers
+    ? [providers.llm, providers.image, providers.video, providers.tts].filter((item) => item.enabled).length
+    : 0;
+  const hybridReady = Boolean(providers && providers.mode === 'hybrid' && enabledEngineCount > 0);
+
+  const toggleRoadmap = () => {
+    setRoadmapOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem('dramamesh.hall.roadmap.collapsed', next ? '0' : '1');
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
+  };
+
   const handleCopyLan = async () => {
     const url = networkInfo?.preferredUrl;
     if (!url) return;
@@ -124,7 +181,7 @@ export default function ProjectHall() {
   };
 
   return (
-    <div className="relative h-[calc(100vh-58px)] overflow-y-auto">
+    <div className="relative h-full overflow-y-auto">
       {/* Ambient cinema backdrop */}
       <div className="pointer-events-none absolute inset-0 overflow-hidden">
         <div className="absolute -top-40 left-1/4 h-[420px] w-[620px] rounded-full bg-amber-500/[0.07] blur-[110px]" />
@@ -244,6 +301,104 @@ export default function ProjectHall() {
               </div>
             </div>
           </div>
+        </section>
+
+        {/* 5-step production roadmap + AI engine status */}
+        <section className="grid gap-4 lg:grid-cols-[1fr_320px]">
+          <div className="panel relative overflow-hidden p-4 sm:p-5">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-amber-400/35 bg-amber-400/10 text-amber-300">
+                  <ListChecks className="h-4.5 w-4.5" />
+                </div>
+                <div>
+                  <div className="eyebrow !text-[9px]">5-Step Production Pipeline</div>
+                  <h2 className="mt-0.5 text-sm font-bold text-white">5 步短剧出片路线图</h2>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={toggleRoadmap}
+                className="btn btn-ghost btn-xs text-slate-400 hover:!text-slate-100"
+              >
+                {roadmapOpen ? '收起' : '展开 5 步路线'}
+                {roadmapOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
+              </button>
+            </div>
+            {roadmapOpen ? (
+              <ol className="mt-4 grid gap-2.5 md:grid-cols-5">
+                {ROADMAP_STEPS.map((step, index) => (
+                  <li
+                    key={step.title}
+                    className="relative rounded-xl border border-studio-border-soft bg-black/25 p-3"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-amber-400/45 bg-amber-400/15 text-[11px] font-black text-amber-200">
+                        {index + 1}
+                      </span>
+                      <span className="text-xs font-bold text-slate-100">{step.title}</span>
+                    </div>
+                    <p className="mt-2 text-[10px] leading-4 text-slate-400">{step.desc}</p>
+                    <p className="mt-1.5 text-[10px] leading-4 text-amber-200/80">{step.output}</p>
+                  </li>
+                ))}
+              </ol>
+            ) : (
+              <p className="mt-3 text-[11px] text-slate-400">
+                ① 建项配引擎 → ② 剧本一键拆解 → ③ 角色场景定妆 → ④ 批量出片与审片 → ⑤ 配 BGM/字幕导出成片
+              </p>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => setSettingsModalOpen(true)}
+            className={cn(
+              'panel group relative overflow-hidden p-4 text-left transition hover:shadow-[0_20px_50px_-30px_rgba(56,189,248,0.45)]',
+              hybridReady
+                ? 'border-emerald-400/30 hover:border-emerald-400/55'
+                : 'border-sky-400/25 hover:border-sky-400/50',
+            )}
+            title="点击打开 AI 引擎设置"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="eyebrow !text-[9px]">AI Engine Status</div>
+              <Settings2 className="h-4 w-4 text-slate-500 transition group-hover:text-amber-300" />
+            </div>
+            <div className="mt-2 flex items-center gap-2">
+              <span
+                className={cn(
+                  'flex h-8 w-8 items-center justify-center rounded-lg border',
+                  hybridReady
+                    ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-300'
+                    : 'border-sky-400/40 bg-sky-500/10 text-sky-300',
+                )}
+              >
+                <Sparkles className="h-4 w-4" />
+              </span>
+              <div>
+                <div className="text-sm font-bold text-white">
+                  {hybridReady ? '混合真实出片模式' : '离线预演模式（免 Key）'}
+                </div>
+                <div className="mt-0.5 text-[10px] text-slate-400">
+                  {hybridReady
+                    ? `已启用 LLM/生图/生视频/TTS ${enabledEngineCount}/4`
+                    : providers
+                      ? `已启用 LLM/生图/生视频/TTS ${enabledEngineCount}/4 · 生成占位图与本地运镜`
+                      : '正在读取 AI 引擎配置…'}
+                </div>
+              </div>
+            </div>
+            <p className="mt-3 text-[11px] leading-5 text-slate-400">
+              {hybridReady
+                ? '外部模型已接入，点击可调整密钥、模型与视频异步轮询策略。'
+                : '离线模式也可以完整走通 5 步流程；点击此处可随时接入真实大模型出片。'}
+            </p>
+            <span className="mt-2 inline-flex items-center gap-1 text-[11px] font-semibold text-amber-300">
+              打开 AI 设置
+              <ArrowRight className="h-3 w-3" />
+            </span>
+          </button>
         </section>
 
         {/* Sample episode quick-entry banner */}
@@ -494,6 +649,15 @@ export default function ProjectHall() {
                         <div className="flex items-center gap-1.5">
                           <button
                             type="button"
+                            onClick={() => setEditTarget(project)}
+                            className="btn btn-ghost btn-xs !px-2 text-slate-500 hover:!text-amber-300"
+                            aria-label={`编辑项目 ${project.title}`}
+                            title="编辑项目"
+                          >
+                            <Pencil className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
                             onClick={() => setDeleteTarget(project)}
                             className="btn btn-ghost btn-xs !px-2 text-slate-500 hover:!text-rose-300"
                             aria-label={`删除项目 ${project.title}`}
@@ -534,6 +698,7 @@ export default function ProjectHall() {
       </main>
 
       {createOpen ? <CreateProjectDialog onClose={() => setCreateOpen(false)} /> : null}
+      <ProjectEditModal project={editTarget} onClose={() => setEditTarget(null)} />
 
       {/* Delete confirmation modal */}
       {deleteTarget ? (
@@ -590,7 +755,6 @@ export default function ProjectHall() {
 
 function CreateProjectDialog({ onClose }: { onClose: () => void }) {
   const createProject = useStudioStore((state) => state.createProject);
-  const openProject = useStudioStore((state) => state.openProject);
   const [title, setTitle] = useState('');
   const [logline, setLogline] = useState('');
   const [genre, setGenre] = useState('都市异能');
@@ -627,12 +791,8 @@ function CreateProjectDialog({ onClose }: { onClose: () => void }) {
       visualStyle,
     };
     const project = await createProject(input);
-    if (!project) {
-      setSubmitting(false);
-      return;
-    }
-    await openProject(project.id, 'script');
     setSubmitting(false);
+    if (!project) return;
     onClose();
   };
 

@@ -8,6 +8,8 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import {
+  ArrowRight,
+  CheckCircle2,
   Clapperboard,
   Columns3,
   GripVertical,
@@ -33,6 +35,7 @@ import {
   formatTimecode,
   type Asset,
   type AssetType,
+  type BatchShotTarget,
   type CameraMove,
   type CreateShotInput,
   type EntityLock,
@@ -45,7 +48,7 @@ import {
   type StudioRole,
 } from '@drama-mesh/shared';
 import { mediaUrl } from '../lib/api';
-import { useStudioStore } from '../store/useStudioStore';
+import { listEpisodeRenderJobs, useStudioStore } from '../store/useStudioStore';
 import {
   STATUS_UI,
   aspectShortLabel,
@@ -118,7 +121,11 @@ export default function StoryboardDesk() {
   const reorderShots = useStudioStore((state) => state.reorderShots);
   const claimShot = useStudioStore((state) => state.claimShot);
   const acquireLock = useStudioStore((state) => state.acquireLock);
+  const startBatchGenerateShots = useStudioStore((state) => state.startBatchGenerateShots);
+  const loadEpisodeJobs = useStudioStore((state) => state.loadEpisodeJobs);
+  const renderJobs = useStudioStore((state) => state.renderJobs);
   const pushToast = useStudioStore((state) => state.pushToast);
+  const [batchBusy, setBatchBusy] = useState<BatchShotTarget | null>(null);
 
   const [view, setView] = useState<ViewMode>('grid');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -171,14 +178,42 @@ export default function StoryboardDesk() {
     );
   }, [bundle]);
 
+  const episodeShotIdSet = useMemo(
+    () => new Set(episodeShots.map((shot) => shot.id)),
+    [episodeShots],
+  );
+
+  useEffect(() => {
+    if (episode?.id) void loadEpisodeJobs(episode.id);
+  }, [episode?.id, loadEpisodeJobs]);
+
+  const shotNumberMap = useMemo(() => {
+    const map = new Map<string, number>();
+    episodeShots.forEach((shot, index) => map.set(shot.id, index + 1));
+    return map;
+  }, [episodeShots]);
+
+  const activeBatchJobs = useMemo(
+    () =>
+      listEpisodeRenderJobs(renderJobs, episode?.id).filter(
+        (job) =>
+          (job.type === 'batch_frames' ||
+            job.type === 'batch_videos' ||
+            job.type === 'batch_audio') &&
+          (job.status === 'queued' || job.status === 'running'),
+      ),
+    [renderJobs, episode?.id],
+  );
+
   const unresolvedPinsByShot = useMemo(() => {
     const map = new Map<string, number>();
     for (const pin of bundle?.pins ?? []) {
       if (pin.resolved) continue;
+      if (!episodeShotIdSet.has(pin.shotId)) continue;
       map.set(pin.shotId, (map.get(pin.shotId) ?? 0) + 1);
     }
     return map;
-  }, [bundle]);
+  }, [bundle, episodeShotIdSet]);
 
   const lockByShot = useMemo(() => {
     const map = new Map<string, EntityLock>();
@@ -230,12 +265,26 @@ export default function StoryboardDesk() {
     const total = episodeShots.length;
     const totalDuration = episodeShots.reduce((sum, shot) => sum + shot.durationSec, 0);
     const approved = episodeShots.filter((shot) => shot.status === 'approved').length;
+    const frames = episodeShots.filter((shot) => Boolean(shot.startFrameUrl)).length;
+    const videos = episodeShots.filter((shot) => Boolean(shot.videoUrl)).length;
+    const audios = episodeShots.filter(
+      (shot) => Boolean(shot.audioUrl) || !shot.dialogue.trim(),
+    ).length;
     const approvalRate = total > 0 ? Math.round((approved / total) * 100) : 0;
     const unresolvedPins = Array.from(unresolvedPinsByShot.values()).reduce(
       (sum, count) => sum + count,
       0,
     );
-    return { total, totalDuration, approved, approvalRate, unresolvedPins };
+    return {
+      total,
+      totalDuration,
+      approved,
+      approvalRate,
+      unresolvedPins,
+      frames,
+      videos,
+      audios,
+    };
   }, [episodeShots, unresolvedPinsByShot]);
 
   const filtersActive = statusFilter !== 'all' || assigneeFilter !== 'all';
@@ -255,6 +304,13 @@ export default function StoryboardDesk() {
   const openShot = (shot: Shot) => {
     if (Date.now() - dragEndAtRef.current < 140) return;
     selectShot(shot.id);
+  };
+
+  const handleBatchGenerate = async (target: BatchShotTarget) => {
+    if (!episode || batchBusy) return;
+    setBatchBusy(target);
+    await startBatchGenerateShots(episode.id, { target, onlyMissing: true });
+    setBatchBusy(null);
   };
 
   const handleClaim = async (event: ReactMouseEvent, shot: Shot) => {
@@ -322,6 +378,15 @@ export default function StoryboardDesk() {
     if (!sourceId) return;
     const shot = episodeShots.find((item) => item.id === sourceId);
     if (!shot || shot.status === status) return;
+    const lock = lockByShot.get(shot.id);
+    if (lock) {
+      pushToast({
+        tone: 'warning',
+        title: '镜头已被锁定',
+        message: `${formatMemberTag(lock.holderRole, lock.holderName)} 正在编辑此镜头，暂时无法流转状态。`,
+      });
+      return;
+    }
     await updateShot(
       shot.id,
       { status },
@@ -503,7 +568,7 @@ export default function StoryboardDesk() {
   const renderGrid = () => (
     <div className={cn('grid gap-3.5', gridCols)}>
       {filteredShots.map((shot, index) => {
-        const shotNumber = episodeShots.findIndex((item) => item.id === shot.id) + 1;
+        const shotNumber = shotNumberMap.get(shot.id) ?? 0;
         const lock = lockByShot.get(shot.id);
         const unresolved = unresolvedPinsByShot.get(shot.id) ?? 0;
         const isDragging = draggingId === shot.id;
@@ -543,7 +608,7 @@ export default function StoryboardDesk() {
                 <img
                   src={mediaUrl(shot.startFrameUrl)}
                   alt={shot.title}
-                  loading="eager"
+                  loading="lazy"
                   draggable={false}
                   className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.04]"
                 />
@@ -660,20 +725,30 @@ export default function StoryboardDesk() {
           </thead>
           <tbody className="divide-y divide-studio-border-soft/70">
             {filteredShots.map((shot) => {
-              const shotNumber = episodeShots.findIndex((item) => item.id === shot.id) + 1;
+              const shotNumber = shotNumberMap.get(shot.id) ?? 0;
               const lock = lockByShot.get(shot.id);
               const unresolved = unresolvedPinsByShot.get(shot.id) ?? 0;
               const viewers = viewersByShot.get(shot.id) ?? [];
+              const isDragOver = dragOverShotId === shot.id;
               const speaker = shot.speakerAssetId
                 ? assetMap.get(shot.speakerAssetId)
                 : null;
               return (
                 <tr
                   key={shot.id}
+                  draggable
+                  onDragStart={(event) => handleDragStart(event, shot)}
+                  onDragEnd={handleDragEnd}
+                  onDragOver={(event) => handleDragOverShot(event, shot)}
+                  onDragLeave={() => {
+                    if (dragOverShotId === shot.id) setDragOverShotId(null);
+                  }}
+                  onDrop={(event) => void handleDropOnShot(event, shot)}
                   onClick={() => openShot(shot)}
                   className={cn(
                     'cursor-pointer align-top transition hover:bg-studio-raised/50',
                     draggingId === shot.id ? 'opacity-40' : '',
+                    isDragOver ? 'bg-amber-400/[0.06] outline outline-1 outline-amber-400/60' : '',
                   )}
                   style={
                     lock
@@ -685,7 +760,8 @@ export default function StoryboardDesk() {
                   }
                 >
                   <td className="px-3 py-3 whitespace-nowrap">
-                    <div className="timecode text-xs font-bold text-amber-200">
+                    <div className="timecode flex items-center gap-1 text-xs font-bold text-amber-200">
+                      <GripVertical className="h-3 w-3 cursor-grab text-slate-600" />
                       #{String(shotNumber).padStart(2, '0')}
                     </div>
                     {unresolved > 0 ? (
@@ -704,7 +780,7 @@ export default function StoryboardDesk() {
                         <img
                           src={mediaUrl(shot.startFrameUrl)}
                           alt={shot.title}
-                          loading="eager"
+                          loading="lazy"
                           draggable={false}
                           className="h-full w-full object-cover"
                         />
@@ -895,8 +971,7 @@ export default function StoryboardDesk() {
 
             <div className="flex flex-1 flex-col gap-2">
               {columnShots.map((shot) => {
-                const shotNumber =
-                  episodeShots.findIndex((item) => item.id === shot.id) + 1;
+                const shotNumber = shotNumberMap.get(shot.id) ?? 0;
                 const lock = lockByShot.get(shot.id);
                 const unresolved = unresolvedPinsByShot.get(shot.id) ?? 0;
                 const isDragging = draggingId === shot.id;
@@ -931,7 +1006,7 @@ export default function StoryboardDesk() {
                           <img
                             src={mediaUrl(shot.startFrameUrl)}
                             alt={shot.title}
-                            loading="eager"
+                            loading="lazy"
                             draggable={false}
                             className="h-full w-full object-cover"
                           />
@@ -1089,14 +1164,36 @@ export default function StoryboardDesk() {
                 </span>
               </div>
               <div className="h-4 w-px bg-studio-border" />
+              <div className="flex items-center gap-1.5" title="已生成首帧的镜头数">
+                <ImageIcon className="h-3 w-3 text-amber-300" />
+                <span className="text-[10px] text-slate-500">首帧</span>
+                <span className="timecode text-xs font-bold text-amber-200">
+                  {stats.frames}/{stats.total}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5" title="已生成视频的镜头数">
+                <Video className="h-3 w-3 text-cyan-300" />
+                <span className="text-[10px] text-slate-500">视频</span>
+                <span className="timecode text-xs font-bold text-cyan-200">
+                  {stats.videos}/{stats.total}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5" title="已配音或无需配音的镜头数">
+                <Mic className="h-3 w-3 text-emerald-300" />
+                <span className="text-[10px] text-slate-500">配音</span>
+                <span className="timecode text-xs font-bold text-emerald-300">
+                  {stats.audios}/{stats.total}
+                </span>
+              </div>
               <div className="flex items-center gap-1.5">
+                <CheckCircle2 className="h-3 w-3 text-emerald-300" />
                 <span className="text-[10px] text-slate-500">已通过</span>
-                <span className="timecode text-sm font-bold text-emerald-300">
+                <span className="timecode text-xs font-bold text-emerald-300">
                   {stats.approved}/{stats.total}
                 </span>
               </div>
-              <div className="flex min-w-[150px] flex-1 items-center gap-2">
-                <div className="h-1.5 min-w-[70px] flex-1 overflow-hidden rounded-full bg-black/50">
+              <div className="flex min-w-[110px] flex-1 items-center gap-2">
+                <div className="h-1.5 min-w-[60px] flex-1 overflow-hidden rounded-full bg-black/50">
                   <div
                     className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-emerald-300 transition-all duration-500"
                     style={{ width: `${stats.approvalRate}%` }}
@@ -1165,6 +1262,80 @@ export default function StoryboardDesk() {
                 </button>
               ) : null}
             </div>
+          </div>
+        ) : null}
+
+        {episode ? (
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/20 bg-amber-400/[0.035] px-3 py-2">
+            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-200">
+              <Sparkles className="h-3.5 w-3.5" />
+              批量生产
+            </span>
+            {([
+              { target: 'start_frame' as BatchShotTarget, label: '补齐首帧', icon: ImageIcon },
+              { target: 'video' as BatchShotTarget, label: '补齐视频', icon: Video },
+              { target: 'audio' as BatchShotTarget, label: '补齐配音', icon: Mic },
+            ]).map((item) => {
+              const Icon = item.icon;
+              const busy = batchBusy === item.target;
+              return (
+                <button
+                  key={item.target}
+                  type="button"
+                  onClick={() => void handleBatchGenerate(item.target)}
+                  disabled={batchBusy !== null || episodeShots.length === 0}
+                  className="btn btn-secondary btn-xs"
+                  title={`仅为缺失${item.label.replace('补齐', '')}的镜头批量生成`}
+                >
+                  {busy ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Icon className="h-3 w-3" />
+                  )}
+                  {busy ? '提交中…' : `一键${item.label}`}
+                </button>
+              );
+            })}
+            <span className="hidden text-[10px] text-slate-500 xl:inline">
+              仅处理缺失镜头，可在下方查看后台任务进度
+            </span>
+            <button
+              type="button"
+              onClick={() => setActiveTab('timeline')}
+              className="btn btn-primary btn-xs ml-auto"
+            >
+              下一步：去时间轴合成成片 (Step 4)
+              <ArrowRight className="h-3 w-3" />
+            </button>
+          </div>
+        ) : null}
+
+        {activeBatchJobs.length > 0 ? (
+          <div className="space-y-2 rounded-xl border border-cyan-400/25 bg-cyan-400/[0.04] px-3 py-2">
+            {activeBatchJobs.map((job) => (
+              <div key={job.id}>
+                <div className="flex items-center justify-between gap-2 text-[10px] text-cyan-100/90">
+                  <span className="flex min-w-0 items-center gap-1.5">
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                    <span className="truncate">
+                      {job.type === 'batch_frames'
+                        ? '批量首帧生成'
+                        : job.type === 'batch_videos'
+                          ? '批量视频生成'
+                          : '批量配音生成'}
+                      ：{job.stage || '排队中…'}
+                    </span>
+                  </span>
+                  <span className="timecode shrink-0">{Math.round(job.progress)}%</span>
+                </div>
+                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-black/45">
+                  <div
+                    className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-cyan-300 transition-all duration-300"
+                    style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}
+                  />
+                </div>
+              </div>
+            ))}
           </div>
         ) : null}
       </div>

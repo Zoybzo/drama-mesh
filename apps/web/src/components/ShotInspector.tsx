@@ -39,12 +39,13 @@ import {
   type CameraMove,
   type FrameTarget,
   type Shot,
+  type ShotMediaKind,
   type ShotSize,
   type ShotStatus,
   type UpdateShotInput,
 } from '@drama-mesh/shared';
 import { mediaUrl } from '../lib/api';
-import { useStudioStore } from '../store/useStudioStore';
+import { findShotRenderJob, useStudioStore } from '../store/useStudioStore';
 import {
   assetTypeLabel,
   cn,
@@ -75,6 +76,7 @@ interface ShotDraft {
   speakerAssetId: string;
   emotion: string;
   boundAssetIds: string[];
+  wardrobeId: string;
 }
 
 const TRANSITIONS = [
@@ -107,6 +109,7 @@ function makeShotDraft(shot: Shot): ShotDraft {
     speakerAssetId: shot.speakerAssetId ?? '',
     emotion: shot.emotion,
     boundAssetIds: [...shot.boundAssetIds],
+    wardrobeId: shot.wardrobeId ?? '',
   };
 }
 
@@ -124,7 +127,8 @@ function draftsEqual(a: ShotDraft, b: ShotDraft): boolean {
     a.speakerAssetId === b.speakerAssetId &&
     a.emotion === b.emotion &&
     a.boundAssetIds.length === b.boundAssetIds.length &&
-    a.boundAssetIds.every((id, index) => id === b.boundAssetIds[index])
+    a.boundAssetIds.every((id, index) => id === b.boundAssetIds[index]) &&
+    a.wardrobeId === b.wardrobeId
   );
 }
 
@@ -149,7 +153,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   const locks = useStudioStore((state) => state.locks);
   const peers = useStudioStore((state) => state.peers);
   const wsStatus = useStudioStore((state) => state.wsStatus);
-  const renderJob = useStudioStore((state) => state.renderJob);
+  const renderJobs = useStudioStore((state) => state.renderJobs);
 
   const acquireLock = useStudioStore((state) => state.acquireLock);
   const releaseLock = useStudioStore((state) => state.releaseLock);
@@ -161,6 +165,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   const generateShotFrame = useStudioStore((state) => state.generateShotFrame);
   const generateShotVideo = useStudioStore((state) => state.generateShotVideo);
   const generateShotAudio = useStudioStore((state) => state.generateShotAudio);
+  const selectShotTake = useStudioStore((state) => state.selectShotTake);
   const uploadFile = useStudioStore((state) => state.uploadFile);
   const refreshRenderJob = useStudioStore((state) => state.refreshRenderJob);
   const refreshBundle = useStudioStore((state) => state.refreshBundle);
@@ -174,6 +179,9 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   const [frameTarget, setFrameTarget] = useState<FrameTarget>('start');
   const [frameBusy, setFrameBusy] = useState<FrameTarget | null>(null);
   const [uploadingFrame, setUploadingFrame] = useState<FrameTarget | null>(null);
+  const [uploadingVideo, setUploadingVideo] = useState(false);
+  const [uploadingAudio, setUploadingAudio] = useState(false);
+  const [selectingTakeId, setSelectingTakeId] = useState<string | null>(null);
   const [compiledOpen, setCompiledOpen] = useState(false);
   const [claiming, setClaiming] = useState(false);
   const [generatingVideo, setGeneratingVideo] = useState(false);
@@ -183,8 +191,16 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [formError, setFormError] = useState('');
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
+  const audioInputRef = useRef<HTMLInputElement | null>(null);
   const prevJobIdRef = useRef<string | null>(null);
   const prevJobStatusRef = useRef<string | null>(null);
+  const prevWsStatusRef = useRef(wsStatus);
+
+  const renderJob = useMemo(
+    () => findShotRenderJob(renderJobs, shot.id),
+    [renderJobs, shot.id],
+  );
 
   /* Lock lifecycle */
   useEffect(() => {
@@ -205,10 +221,23 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
     setDraft((current) => (draftsEqual(current, previousBase) ? baseDraft : current));
   }, [shot.updatedAt, baseDraft]);
 
+  /* Re-acquire soft lock when WS reconnects */
+  useEffect(() => {
+    if (wsStatus === 'connected' && prevWsStatusRef.current !== 'connected') {
+      acquireLock('shot', shot.id);
+    }
+    prevWsStatusRef.current = wsStatus;
+  }, [wsStatus, shot.id, acquireLock]);
+
   /* Escape to close */
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !saving && !deleting) onClose();
+      if (event.key === 'Escape' && !saving && !deleting) {
+        if (dirtyRef.current && !window.confirm('镜头有未保存的修改，确定关闭并放弃修改吗？')) {
+          return;
+        }
+        onClose();
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -255,6 +284,14 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   );
 
   const dirty = useMemo(() => !draftsEqual(draft, baseDraft), [draft, baseDraft]);
+  const dirtyRef = useRef(false);
+  dirtyRef.current = dirty;
+
+  const requestClose = () => {
+    if (saving || deleting || generatingVideo || generatingAudio || frameBusy) return;
+    if (dirty && !window.confirm('镜头有未保存的修改，确定关闭并放弃修改吗？')) return;
+    onClose();
+  };
 
   const assets = bundle?.assets ?? [];
   const sortedAssets = useMemo(() => {
@@ -308,13 +345,16 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       speakerAssetId: draft.speakerAssetId || undefined,
       emotion: draft.emotion,
       boundAssetIds: draft.boundAssetIds,
+      wardrobeId: draft.wardrobeId || undefined,
     };
     return compileShotPrompt({
       project: bundle.project,
       shot: previewShot,
       boundAssets: bundle.assets,
+      frameTarget,
+      strictBoundIds: true,
     });
-  }, [bundle, shot, draft]);
+  }, [bundle, shot, draft, frameTarget]);
 
   const speakerAsset = draft.speakerAssetId
     ? assets.find((asset) => asset.id === draft.speakerAssetId) ?? null
@@ -339,15 +379,15 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
     }
   };
 
-  const handleSave = async () => {
+  const persistDraft = async (): Promise<Shot | null> => {
     if (lockedByOther) {
       setFormError('镜头正被其他成员锁定，请等待释放或由导演强制接管。');
-      return;
+      return null;
     }
     const title = draft.title.trim();
     if (!title) {
       setFormError('请填写镜头标题');
-      return;
+      return null;
     }
     const patch: UpdateShotInput = {
       title,
@@ -362,6 +402,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       speakerAssetId: draft.speakerAssetId || null,
       emotion: draft.emotion.trim(),
       boundAssetIds: draft.boundAssetIds,
+      wardrobeId: draft.wardrobeId || null,
     };
     setFormError('');
     setSaving(true);
@@ -374,6 +415,19 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       lastSyncedAtRef.current = updated.updatedAt;
       prevBaseRef.current = makeShotDraft(updated);
     }
+    return updated ?? null;
+  };
+
+  const handleSave = async () => {
+    await persistDraft();
+  };
+
+  const ensureDraftSaved = async (reason: string): Promise<boolean> => {
+    if (!dirty) return true;
+    const saved = await persistDraft();
+    if (!saved) return false;
+    pushToast({ tone: 'info', message: `已先自动保存当前草稿，正在${reason}…` });
+    return true;
   };
 
   const handleClaim = async () => {
@@ -389,6 +443,11 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       return;
     }
     setFrameBusy(target);
+    const saved = await ensureDraftSaved(`生成${target === 'start' ? '首帧' : '尾帧'}关键帧`);
+    if (!saved) {
+      setFrameBusy(null);
+      return;
+    }
     const result = await generateShotFrame(shot.id, target);
     setFrameBusy(null);
     if (result) {
@@ -428,6 +487,11 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       return;
     }
     setGeneratingVideo(true);
+    const saved = await ensureDraftSaved('生成镜头视频');
+    if (!saved) {
+      setGeneratingVideo(false);
+      return;
+    }
     await generateShotVideo(shot.id);
     setGeneratingVideo(false);
   };
@@ -442,11 +506,66 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       return;
     }
     setGeneratingAudio(true);
+    const saved = await ensureDraftSaved('生成角色配音');
+    if (!saved) {
+      setGeneratingAudio(false);
+      return;
+    }
     await generateShotAudio(shot.id);
     setGeneratingAudio(false);
   };
 
+  const handleUploadMedia = async (media: 'video' | 'audio', file: File | undefined) => {
+    if (!file) return;
+    if (lockedByOther) {
+      pushToast({
+        tone: 'warning',
+        message: `镜头正被其他成员编辑，无法上传本地${media === 'video' ? '视频' : '配音'}`,
+      });
+      return;
+    }
+    if (media === 'video') setUploadingVideo(true);
+    else setUploadingAudio(true);
+    const uploaded = await uploadFile(file);
+    if (uploaded) {
+      await updateShot(
+        shot.id,
+        media === 'video' ? { videoUrl: uploaded.url } : { audioUrl: uploaded.url },
+        {
+          successMessage:
+            media === 'video'
+              ? '本地镜头视频已上传并同步全剧组'
+              : '本地角色配音已上传并同步全剧组',
+        },
+      );
+    }
+    if (media === 'video') setUploadingVideo(false);
+    else setUploadingAudio(false);
+  };
+
+  const handleSelectTake = async (kind: ShotMediaKind, takeId: string) => {
+    if (lockedByOther) {
+      pushToast({ tone: 'warning', message: '镜头正被其他成员编辑，无法切换素材版本' });
+      return;
+    }
+    setSelectingTakeId(takeId);
+    await selectShotTake(shot.id, { kind, takeId });
+    setSelectingTakeId(null);
+  };
+
   const handleDelete = async () => {
+    if (lockedByOther) {
+      const holder = otherLock
+        ? formatMemberTag(otherLock.holderRole, otherLock.holderName)
+        : '其他成员';
+      pushToast({
+        tone: 'warning',
+        title: '镜头已被锁定',
+        message: `${holder} 正在编辑此镜头，无法删除。`,
+      });
+      setConfirmDelete(false);
+      return;
+    }
     setDeleting(true);
     const ok = await deleteShot(shot.id);
     setDeleting(false);
@@ -503,12 +622,77 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
     ? TRANSITIONS
     : [{ value: draft.transition, label: draft.transition }, ...TRANSITIONS];
   const boundCount = draft.boundAssetIds.length;
+  const selectedWardrobeOptions = sortedAssets
+    .filter(
+      (asset) =>
+        asset.type === 'character' &&
+        draft.boundAssetIds.includes(asset.id) &&
+        asset.wardrobes.length > 0,
+    )
+    .flatMap((asset) =>
+      asset.wardrobes.map((item) => ({
+        value: item.id,
+        label: `${asset.name} · ${item.name}`,
+      })),
+    );
+
+  const renderTakeHistory = (
+    kind: ShotMediaKind,
+    currentUrl: string | undefined,
+    variant: 'image' | 'media',
+  ) => {
+    const takes = (shot.mediaHistory ?? []).filter((take) => take.kind === kind);
+    if (takes.length <= 1) return null;
+    return (
+      <div className="rounded-xl border border-studio-border-soft bg-black/20 p-2">
+        <div className="mb-1.5 px-0.5 text-[10px] font-semibold tracking-wide text-slate-400">
+          Take 多版本历史（{takes.length}）
+        </div>
+        <div className="flex flex-wrap gap-1.5">
+          {takes.map((take, index) => {
+            const active = take.url === currentUrl;
+            const selecting = selectingTakeId === take.id;
+            return (
+              <button
+                key={take.id}
+                type="button"
+                disabled={lockedByOther || selecting || active}
+                onClick={() => void handleSelectTake(kind, take.id)}
+                title={`${take.engine ? `引擎：${take.engine} · ` : ''}${formatRelativeTime(take.createdAt)}${active ? ' · 当前使用' : ''}`}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[10px] font-semibold transition disabled:cursor-default',
+                  active
+                    ? 'border-amber-400/70 bg-amber-400/15 text-amber-200'
+                    : 'border-studio-border bg-studio-panel/60 text-slate-300 hover:border-amber-400/45 hover:text-amber-200 disabled:opacity-50',
+                )}
+              >
+                {selecting ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : variant === 'image' ? (
+                  <img
+                    src={mediaUrl(take.url)}
+                    alt={`V${index + 1}`}
+                    loading="lazy"
+                    className="h-7 w-10 rounded object-cover"
+                  />
+                ) : null}
+                <span className="timecode">V{index + 1}</span>
+                {active ? <span className="text-[9px]">当前</span> : null}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
 
   return (
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[3px]"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !saving && !deleting) onClose();
+        if (event.target === event.currentTarget && !saving && !deleting) {
+          requestClose();
+        }
       }}
     >
       <aside
@@ -560,7 +744,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
             ) : null}
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
               className="rounded-lg border border-studio-border bg-studio-panel/70 p-1.5 text-slate-400 hover:text-white"
               aria-label="关闭镜头详情"
             >
@@ -751,45 +935,29 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                 />
               </label>
             </div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <label className="block">
-                <span className="studio-label !text-[10px]">转场 Transition</span>
-                <select
-                  value={draft.transition}
-                  onChange={(event) => patchDraft({ transition: event.target.value })}
-                  disabled={lockedByOther}
-                  className="studio-input text-xs"
-                >
-                  {transitionOptions.map((item) => (
-                    <option key={item.value} value={item.value}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label className="block">
-                <span className="studio-label !text-[10px]">审片状态 Status</span>
-                <select
-                  value={draft.status}
-                  onChange={(event) =>
-                    patchDraft({ status: event.target.value as ShotStatus })
-                  }
-                  disabled={lockedByOther}
-                  className="studio-input text-xs"
-                >
-                  {SHOT_STATUSES.map((item) => (
-                    <option key={item.value} value={item.value}>
-                      {item.label} · {item.labelEn}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
+            <label className="block sm:max-w-[50%]">
+              <span className="studio-label !text-[10px]">转场 Transition</span>
+              <select
+                value={draft.transition}
+                onChange={(event) => patchDraft({ transition: event.target.value })}
+                disabled={lockedByOther}
+                className="studio-input text-xs"
+              >
+                {transitionOptions.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {item.label}
+                  </option>
+                ))}
+              </select>
+            </label>
           </section>
 
           {/* Prompts */}
           <section className="panel-inset space-y-3 p-3.5">
             <h3 className="section-heading">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full border border-amber-400/40 bg-amber-400/10 text-[10px] font-bold text-amber-200">
+                1
+              </span>
               <Sparkles className="h-3.5 w-3.5 text-amber-300" />
               画面提示词 Prompt
             </h3>
@@ -825,8 +993,11 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
           <section className="panel-inset space-y-2.5 p-3.5">
             <div className="flex items-center justify-between gap-2">
               <h3 className="section-heading !mb-0">
+                <span className="flex h-5 w-5 items-center justify-center rounded-full border border-amber-400/40 bg-amber-400/10 text-[10px] font-bold text-amber-200">
+                  1
+                </span>
                 <ImageIcon className="h-3.5 w-3.5 text-cyan-300" />
-                @资产 绑定
+                @资产绑定与角色服装
                 <span className="timecode rounded bg-black/35 px-1.5 text-[10px] font-normal text-slate-400">
                   已绑 {boundCount} / {sortedAssets.length}
                 </span>
@@ -881,6 +1052,31 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                 })}
               </div>
             )}
+            {selectedWardrobeOptions.length > 0 ? (
+              <label className="block border-t border-studio-border-soft pt-2.5">
+                <span className="studio-label !text-[10px]">角色服装 Wardrobe</span>
+                <select
+                  value={draft.wardrobeId}
+                  onChange={(event) => patchDraft({ wardrobeId: event.target.value })}
+                  disabled={lockedByOther}
+                  className="studio-input text-xs"
+                >
+                  <option value="">不指定 / 使用角色默认服装</option>
+                  {selectedWardrobeOptions.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {item.label}
+                    </option>
+                  ))}
+                </select>
+                <span className="mt-1 block text-[10px] text-slate-500">
+                  绑定多个角色时，将优先按所选服装描述生成一致性提示词。
+                </span>
+              </label>
+            ) : boundCount > 0 ? (
+              <p className="border-t border-studio-border-soft pt-2 text-[10px] text-slate-600">
+                已绑定角色暂无衣橱造型，可在「资产定妆库」为角色添加多套服装。
+              </p>
+            ) : null}
           </section>
 
           {/* Compiled prompt */}
@@ -904,7 +1100,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                   </div>
                   <div className="mt-0.5 truncate text-[10px] text-slate-500">
                     {compiled
-                      ? `锚点 ${compiled.anchorAssets.length} 个 · 连续性提示 ${compiled.continuityNotes.length} 条 · 实时随草稿更新`
+                      ? `锚点 ${compiled.anchorAssets.length} 个 · 参考图 ${compiled.referenceImageUrls.length} 张 · 连续性提示 ${compiled.continuityNotes.length} 条 · 实时随草稿更新`
                       : '等待项目数据…'}
                   </div>
                 </div>
@@ -921,6 +1117,19 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
 
             {compiledOpen && compiled ? (
               <div className="mt-3 space-y-3 border-t border-studio-border-soft pt-3">
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between gap-2">
+                    <span className="text-[10px] font-semibold tracking-wide text-amber-200/90 uppercase">
+                      外部 AI 实际生成 Prompt（generationPrompt · {frameLabel}）
+                    </span>
+                    <span className="shrink-0 text-[9px] text-slate-500">
+                      参考图 {compiled.referenceImageUrls.length} 张 · 严格按已绑定资产生成
+                    </span>
+                  </div>
+                  <pre className="max-h-40 overflow-auto rounded-xl border border-amber-400/25 bg-amber-400/[0.04] p-3 font-mono text-[10px] leading-4 whitespace-pre-wrap break-words text-amber-50/90 select-text">
+                    {compiled.generationPrompt}
+                  </pre>
+                </div>
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
                     <span className="text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
@@ -1015,8 +1224,11 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
           <section className="panel-inset space-y-3 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="section-heading !mb-0">
+                <span className="flex h-5 w-5 items-center justify-center rounded-full border border-amber-400/40 bg-amber-400/10 text-[10px] font-bold text-amber-200">
+                  2
+                </span>
                 <ImageIcon className="h-3.5 w-3.5 text-amber-300" />
-                关键帧 & 画内审片
+                首/尾关键帧 & 画内审片
               </h3>
               <div className="flex flex-wrap items-center gap-1.5">
                 <div className="inline-flex rounded-lg border border-studio-border bg-black/30 p-0.5">
@@ -1096,15 +1308,18 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
               </div>
             </div>
 
+            {renderTakeHistory(
+              frameTarget === 'start' ? 'start_frame' : 'end_frame',
+              imageUrl,
+              'image',
+            )}
+
             <FrameAnnotator
               shotId={shot.id}
               frameTarget={frameTarget}
               imageUrl={imageUrl}
               pins={framePins}
               aspectRatio={bundle.project.aspectRatio}
-              onGenerate={() => void handleGenerateFrame(frameTarget)}
-              generating={frameBusy === frameTarget}
-              generateDisabled={frameBusy !== null || uploadingFrame !== null || lockedByOther}
             />
           </section>
 
@@ -1112,6 +1327,9 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
           <section className="panel-inset space-y-3 p-3.5">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <h3 className="section-heading !mb-0">
+                <span className="flex h-5 w-5 items-center justify-center rounded-full border border-cyan-400/40 bg-cyan-400/10 text-[10px] font-bold text-cyan-200">
+                  3
+                </span>
                 <Video className="h-3.5 w-3.5 text-cyan-300" />
                 镜头运镜视频
                 {shot.videoUrl ? (
@@ -1120,26 +1338,55 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                   </span>
                 ) : null}
               </h3>
-              <button
-                type="button"
-                onClick={() => void handleGenerateVideo()}
-                disabled={generatingVideo || Boolean(activeJob) || lockedByOther}
-                className="btn btn-primary btn-xs"
-              >
-                {generatingVideo || activeJob ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Film className="h-3 w-3" />
-                )}
-                {generatingVideo
-                  ? '视频生成中…'
-                  : activeJob
-                    ? '渲染队列处理中…'
-                    : shot.videoUrl
-                      ? '重新生成运镜视频'
-                      : '生成镜头运镜视频'}
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleGenerateVideo()}
+                  disabled={generatingVideo || Boolean(activeJob) || lockedByOther}
+                  className="btn btn-primary btn-xs"
+                >
+                  {generatingVideo || activeJob ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Film className="h-3 w-3" />
+                  )}
+                  {generatingVideo
+                    ? '视频生成中…'
+                    : activeJob
+                      ? '渲染队列处理中…'
+                      : shot.videoUrl
+                        ? '重新生成运镜视频'
+                        : '生成镜头运镜视频'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => videoInputRef.current?.click()}
+                  disabled={uploadingVideo || lockedByOther}
+                  className="btn btn-secondary btn-xs"
+                  title="上传本地视频文件（.mp4 / .mov / .webm）"
+                >
+                  {uploadingVideo ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Upload className="h-3 w-3" />
+                  )}
+                  {uploadingVideo ? '上传中…' : '上传本地视频'}
+                </button>
+                <input
+                  ref={videoInputRef}
+                  type="file"
+                  accept=".mp4,.mov,.webm,video/mp4,video/quicktime,video/webm"
+                  className="hidden"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = '';
+                    void handleUploadMedia('video', file);
+                  }}
+                />
+              </div>
             </div>
+
+            {renderTakeHistory('video', shot.videoUrl, 'media')}
 
             {activeJob ? (
               <div className="rounded-xl border border-amber-400/25 bg-amber-400/[0.05] p-2.5">
@@ -1188,6 +1435,9 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
           {/* Dialogue + audio */}
           <section className="panel-inset space-y-3 p-3.5">
             <h3 className="section-heading">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-400/10 text-[10px] font-bold text-emerald-200">
+                4
+              </span>
               <AudioLines className="h-3.5 w-3.5 text-emerald-300" />
               对白与角色配音
             </h3>
@@ -1250,25 +1500,54 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
               <span className="text-[10px] text-slate-500">
                 {shot.audioUrl ? '已生成配音，可直接试听' : '尚未生成角色配音'}
               </span>
-              <button
-                type="button"
-                onClick={() => void handleGenerateAudio()}
-                disabled={generatingAudio || lockedByOther || !draft.dialogue.trim()}
-                className="btn btn-primary btn-xs"
-                title={
-                  !draft.dialogue.trim()
-                    ? '请先填写对白台词'
-                    : '根据对白、情绪与角色音色生成配音'
-                }
-              >
-                {generatingAudio ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Mic className="h-3 w-3" />
-                )}
-                {generatingAudio ? '配音生成中…' : shot.audioUrl ? '重新生成角色配音' : '生成角色配音'}
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleGenerateAudio()}
+                  disabled={generatingAudio || lockedByOther || !draft.dialogue.trim()}
+                  className="btn btn-primary btn-xs"
+                  title={
+                    !draft.dialogue.trim()
+                      ? '请先填写对白台词'
+                      : '根据对白、情绪与角色音色生成配音'
+                  }
+                >
+                  {generatingAudio ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Mic className="h-3 w-3" />
+                  )}
+                  {generatingAudio ? '配音生成中…' : shot.audioUrl ? '重新生成角色配音' : '生成角色配音'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => audioInputRef.current?.click()}
+                  disabled={uploadingAudio || lockedByOther}
+                  className="btn btn-secondary btn-xs"
+                  title="上传本地配音文件（.mp3 / .wav / .m4a）"
+                >
+                  {uploadingAudio ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Upload className="h-3 w-3" />
+                  )}
+                  {uploadingAudio ? '上传中…' : '上传本地配音'}
+                </button>
+                <input
+                  ref={audioInputRef}
+                  type="file"
+                  accept=".mp3,.wav,.m4a,audio/mpeg,audio/wav,audio/mp4"
+                  className="hidden"
+                  onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    event.target.value = '';
+                    void handleUploadMedia('audio', file);
+                  }}
+                />
+              </div>
             </div>
+
+            {renderTakeHistory('audio', shot.audioUrl, 'media')}
 
             {shot.audioUrl ? (
               <audio
@@ -1279,6 +1558,43 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                 className="h-10 w-full rounded-lg"
               />
             ) : null}
+          </section>
+
+          {/* Step 5: review status */}
+          <section className="panel-inset space-y-2.5 p-3.5">
+            <h3 className="section-heading">
+              <span className="flex h-5 w-5 items-center justify-center rounded-full border border-emerald-400/40 bg-emerald-400/10 text-[10px] font-bold text-emerald-200">
+                5
+              </span>
+              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-300" />
+              审片状态
+            </h3>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="studio-label !text-[10px]">审片流转状态</span>
+                <select
+                  value={draft.status}
+                  onChange={(event) =>
+                    patchDraft({ status: event.target.value as ShotStatus })
+                  }
+                  disabled={lockedByOther}
+                  className="studio-input text-xs"
+                >
+                  {SHOT_STATUSES.map((item) => (
+                    <option key={item.value} value={item.value}>
+                      {item.label} · {item.labelEn}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <div className="rounded-xl border border-studio-border-soft bg-black/20 px-3 py-2 text-[10px] leading-4 text-slate-400">
+                画内批注 {pins.length} 条，其中{' '}
+                <span className={unresolvedPins > 0 ? 'font-bold text-rose-300' : 'text-emerald-300'}>
+                  {unresolvedPins} 条未解决
+                </span>
+                。审片通过后可在时间轴统一导出成片。
+              </div>
+            </div>
           </section>
 
           {formError ? (
@@ -1335,7 +1651,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
             >
               还原修改
             </button>
-            <button type="button" onClick={onClose} className="btn btn-secondary btn-sm">
+            <button type="button" onClick={requestClose} className="btn btn-secondary btn-sm">
               关闭
             </button>
             <button
