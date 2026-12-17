@@ -420,7 +420,30 @@ const heldLockKeys = new Set<string>();
 let lockRenewalTimer: number | null = null;
 const LOCK_RENEW_INTERVAL_MS = 12_000;
 let refreshingBundle = false;
+let openProjectSeq = 0;
 let resolveLockConflictResolver: ((force: boolean) => void) | null = null;
+
+function clearPendingLockConflict(force = false): void {
+  const resolve = resolveLockConflictResolver;
+  resolveLockConflictResolver = null;
+  resolve?.(force);
+}
+
+function pickRenderJob(value: unknown): RenderJob | null {
+  if (!value || typeof value !== 'object') return null;
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.id !== 'string' ||
+    !record.id ||
+    typeof record.projectId !== 'string' ||
+    !record.projectId ||
+    typeof record.type !== 'string' ||
+    typeof record.status !== 'string'
+  ) {
+    return null;
+  }
+  return value as RenderJob;
+}
 
 function lockKeyOf(entityType: EntityType, entityId: string): string {
   return `${entityType}:${entityId}`;
@@ -516,6 +539,40 @@ export const useStudioStore = create<StudioState>((set, get) => {
     if (state.activeEntity) {
       sendPresenceUpdate();
     }
+  };
+
+  const releaseLocksForDeletedEntities = (
+    isDeleted: (entityType: EntityType, entityId: string) => boolean,
+  ): EntityLock[] => {
+    const state = get();
+    const candidateKeys = new Set<string>();
+    for (const key of heldLockKeys) candidateKeys.add(key);
+    for (const key of pendingLockRequests.keys()) candidateKeys.add(key);
+    for (const lock of state.locks) {
+      if (isDeleted(lock.entityType, lock.entityId)) {
+        candidateKeys.add(lockKeyOf(lock.entityType, lock.entityId));
+      }
+    }
+    for (const key of candidateKeys) {
+      const separator = key.indexOf(':');
+      if (separator <= 0) continue;
+      const entityType = key.slice(0, separator) as EntityType;
+      const entityId = key.slice(separator + 1);
+      if (!isDeleted(entityType, entityId)) continue;
+      const ownedLocally =
+        heldLockKeys.has(key) ||
+        state.locks.some(
+          (lock) =>
+            lock.entityType === entityType &&
+            lock.entityId === entityId &&
+            lock.clientId === state.identity.clientId,
+        );
+      if (ownedLocally) wsClient?.sendLockRelease(entityType, entityId);
+      pendingLockRequests.delete(key);
+      heldLockKeys.delete(key);
+    }
+    if (heldLockKeys.size === 0) clearLockRenewalTimer();
+    return state.locks.filter((lock) => !isDeleted(lock.entityType, lock.entityId));
   };
 
   const stopWs = () => {
@@ -637,6 +694,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     let bundle: ProjectBundle = current;
     let activeEpisodeOverride: string | null | undefined;
     let needsRefresh = false;
+    let frameJobOverride: RenderJob | null = null;
+    let locksOverride: EntityLock[] | undefined;
 
     switch (eventType) {
       case 'project:updated': {
@@ -824,34 +883,88 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
       case 'breakdown:applied': {
         const record = asRecord(payload) ?? {};
-        const episode =
+        const rawEpisode =
           record.episode && typeof record.episode === 'object'
             ? (record.episode as Episode)
             : null;
-        const scenes = Array.isArray(record.scenes) ? (record.scenes as ScriptScene[]) : [];
+        const episode =
+          rawEpisode && typeof rawEpisode.id === 'string' && rawEpisode.id ? rawEpisode : null;
+        const scenes = Array.isArray(record.scenes)
+          ? (record.scenes as ScriptScene[]).filter(
+              (scene) => Boolean(scene) && typeof scene === 'object' && typeof scene.id === 'string',
+            )
+          : [];
         const createdAssets = Array.isArray(record.createdAssets)
-          ? (record.createdAssets as Asset[])
+          ? (record.createdAssets as Asset[]).filter(
+              (asset) => Boolean(asset) && typeof asset === 'object' && typeof asset.id === 'string',
+            )
           : Array.isArray(record.assets)
-            ? (record.assets as Asset[])
+            ? (record.assets as Asset[]).filter(
+                (asset) => Boolean(asset) && typeof asset === 'object' && typeof asset.id === 'string',
+              )
             : [];
         const createdShots = Array.isArray(record.createdShots)
-          ? (record.createdShots as Shot[])
+          ? (record.createdShots as Shot[]).filter(
+              (shot) => Boolean(shot) && typeof shot === 'object' && typeof shot.id === 'string',
+            )
           : Array.isArray(record.shots)
-            ? (record.shots as Shot[])
+            ? (record.shots as Shot[]).filter(
+                (shot) => Boolean(shot) && typeof shot === 'object' && typeof shot.id === 'string',
+              )
             : [];
+        const frameJob = pickRenderJob(record.frameJob);
+        if (frameJob && frameJob.projectId === current.project.id) {
+          frameJobOverride = frameJob;
+        }
 
         if (episode || scenes.length > 0 || createdAssets.length > 0 || createdShots.length > 0) {
           const episodes = episode ? sortEpisodes(upsertById(current.episodes, episode)) : current.episodes;
           if (episode && (!state.activeEpisodeId || state.activeEpisodeId === episode.id)) {
             activeEpisodeOverride = episode.id;
           }
-          bundle = {
-            ...current,
-            episodes,
-            scenes: sortScenes(upsertMany(current.scenes, scenes)),
-            assets: upsertMany(current.assets, createdAssets),
-            shots: sortShots(upsertMany(current.shots, createdShots)),
-          };
+          const replacesEpisode =
+            Boolean(episode) &&
+            (record.autoCreateShots === true ||
+              record.replaceEpisode === true ||
+              record.replacesEpisode === true ||
+              (record.autoCreateShots !== false && createdShots.length > 0));
+          if (replacesEpisode && episode) {
+            const removedSceneIds = new Set(
+              current.scenes
+                .filter((scene) => scene.episodeId === episode.id)
+                .map((scene) => scene.id),
+            );
+            const removedShotIds = new Set(
+              current.shots
+                .filter((shot) => shot.episodeId === episode.id)
+                .map((shot) => shot.id),
+            );
+            const remainingScenes = current.scenes.filter(
+              (scene) => scene.episodeId !== episode.id,
+            );
+            const remainingShots = current.shots.filter((shot) => shot.episodeId !== episode.id);
+            locksOverride = releaseLocksForDeletedEntities(
+              (entityType, entityId) =>
+                (entityType === 'scene' && removedSceneIds.has(entityId)) ||
+                (entityType === 'shot' && removedShotIds.has(entityId)),
+            );
+            bundle = {
+              ...current,
+              episodes,
+              scenes: sortScenes(upsertMany(remainingScenes, scenes)),
+              assets: upsertMany(current.assets, createdAssets),
+              shots: sortShots(upsertMany(remainingShots, createdShots)),
+              pins: current.pins.filter((pin) => !removedShotIds.has(pin.shotId)),
+            };
+          } else {
+            bundle = {
+              ...current,
+              episodes,
+              scenes: sortScenes(upsertMany(current.scenes, scenes)),
+              assets: upsertMany(current.assets, createdAssets),
+              shots: sortShots(upsertMany(current.shots, createdShots)),
+            };
+          }
         }
         // AI breakdown can rewrite a whole episode; pull the canonical snapshot once,
         // debounced so a local runBreakdown call does not double-fetch alongside WS.
@@ -930,7 +1043,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
       activeEpisodeId: nextActiveEpisodeId,
       selectedShotId: nextSelectedShotId,
       activeEntity: nextActiveEntity,
+      ...(locksOverride ? { locks: locksOverride } : {}),
     });
+    if (frameJobOverride) {
+      applyRenderJob(frameJobOverride);
+    }
   };
 
   const handleServerMessage = (message: ServerWsMessage) => {
@@ -1031,6 +1148,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
         applyRenderJob(message.payload.job);
         break;
       }
+      case 'error': {
+        const { code, message: errorMessage } = message.payload;
+        const detail = typeof errorMessage === 'string' ? errorMessage.trim() : '';
+        pushToast({
+          tone: 'error',
+          title: '协作服务错误',
+          message: detail || `协作服务返回错误（${code}）`,
+        });
+        if (code === 'PIN_REQUIRED' && !get().pinModalOpen) {
+          set({ pinModalOpen: true, pinRequired: true, pinError: null });
+        }
+        break;
+      }
       case 'sync:pong':
       default:
         break;
@@ -1038,6 +1168,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
   };
 
   const activateBundle = (rawBundle: ProjectBundle, tab: StudioTab) => {
+    clearPendingLockConflict();
     stopWs();
     pendingLockRequests.clear();
     resetHeldLocks();
@@ -1140,16 +1271,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     /* ------------------------------ Projects ------------------------------- */
     openProject: async (projectId, tab = 'script') => {
+      const seq = ++openProjectSeq;
       set({ bundleLoading: true });
       try {
         const bundle = await api.getProject(projectId);
+        if (seq !== openProjectSeq) return false;
         activateBundle(bundle, tab);
         return true;
       } catch (error) {
+        if (seq !== openProjectSeq) return false;
         reportError(error, '打开项目失败');
         return false;
       } finally {
-        set({ bundleLoading: false });
+        if (seq === openProjectSeq) set({ bundleLoading: false });
       }
     },
 
@@ -1180,6 +1314,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     closeProject: () => {
+      openProjectSeq += 1;
+      clearPendingLockConflict();
       const state = get();
       if (wsClient && state.bundle) {
         for (const lock of state.locks) {
@@ -1364,6 +1500,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     createEpisode: async (input) => {
       const bundle = get().bundle;
       if (!bundle) return null;
+      const originProjectId = bundle.project.id;
       try {
         const maxOrder = bundle.episodes.reduce((max, episode) => Math.max(max, episode.orderIndex), -1);
         const payload: CreateEpisodeInput = {
@@ -1375,7 +1512,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         };
         const { episode, revision } = await api.createEpisode(bundle.project.id, payload);
         const current = get().bundle;
-        if (!current) return episode;
+        if (!current || current.project.id !== originProjectId) return episode;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1395,10 +1532,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     updateEpisode: async (episodeId, patch, options) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { episode, revision } = await api.updateEpisode(episodeId, patch);
         const current = get().bundle;
-        if (!current) return episode;
+        if (!current || current.project.id !== originProjectId) return episode;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1416,10 +1554,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     deleteEpisode: async (episodeId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { revision } = await api.deleteEpisode(episodeId);
         const current = get().bundle;
-        if (!current) return true;
+        if (!current || current.project.id !== originProjectId) return true;
+        const removedSceneIds = new Set(
+          current.scenes.filter((scene) => scene.episodeId === episodeId).map((scene) => scene.id),
+        );
         const removedShotIds = new Set(
           current.shots.filter((shot) => shot.episodeId === episodeId).map((shot) => shot.id),
         );
@@ -1430,8 +1572,20 @@ export const useStudioStore = create<StudioState>((set, get) => {
         }
         let selectedShotId = get().selectedShotId;
         if (selectedShotId && removedShotIds.has(selectedShotId)) selectedShotId = null;
-        let activeEntity = get().activeEntity;
-        if (activeEntity?.type === 'shot' && removedShotIds.has(activeEntity.id)) activeEntity = null;
+        const previousActiveEntity = get().activeEntity;
+        let activeEntity = previousActiveEntity;
+        if (
+          activeEntity &&
+          ((activeEntity.type === 'shot' && removedShotIds.has(activeEntity.id)) ||
+            (activeEntity.type === 'scene' && removedSceneIds.has(activeEntity.id)))
+        ) {
+          activeEntity = null;
+        }
+        const locks = releaseLocksForDeletedEntities(
+          (entityType, entityId) =>
+            (entityType === 'shot' && removedShotIds.has(entityId)) ||
+            (entityType === 'scene' && removedSceneIds.has(entityId)),
+        );
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1443,7 +1597,9 @@ export const useStudioStore = create<StudioState>((set, get) => {
           activeEpisodeId,
           selectedShotId,
           activeEntity,
+          locks,
         });
+        if (activeEntity !== previousActiveEntity) sendPresenceUpdate();
         pushToast({ tone: 'success', message: '分集已删除' });
         return true;
       } catch (error) {
@@ -1454,10 +1610,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     /* ------------------------------- Scenes -------------------------------- */
     createScene: async (episodeId, input) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { scene, revision } = await api.createScene(episodeId, input);
         const current = get().bundle;
-        if (!current) return scene;
+        if (!current || current.project.id !== originProjectId) return scene;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1473,10 +1630,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     updateScene: async (sceneId, patch) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { scene, revision } = await api.updateScene(sceneId, patch);
         const current = get().bundle;
-        if (!current) return scene;
+        if (!current || current.project.id !== originProjectId) return scene;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1492,10 +1650,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     deleteScene: async (sceneId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { revision } = await api.deleteScene(sceneId);
         const current = get().bundle;
-        if (!current) return true;
+        if (!current || current.project.id !== originProjectId) return true;
+        const previousActiveEntity = get().activeEntity;
+        const activeEntity =
+          previousActiveEntity?.type === 'scene' && previousActiveEntity.id === sceneId
+            ? null
+            : previousActiveEntity;
+        const locks = releaseLocksForDeletedEntities(
+          (entityType, entityId) => entityType === 'scene' && entityId === sceneId,
+        );
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1504,7 +1671,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
               shot.sceneId === sceneId ? { ...shot, sceneId: undefined } : shot,
             ),
           },
+          activeEntity,
+          locks,
         });
+        if (activeEntity !== previousActiveEntity) sendPresenceUpdate();
         pushToast({ tone: 'success', message: '场次已删除' });
         return true;
       } catch (error) {
@@ -1514,10 +1684,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     reorderScenes: async (episodeId, ids) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { scenes, revision } = await api.reorderScenes(episodeId, ids);
         const current = get().bundle;
-        if (!current) return true;
+        if (!current || current.project.id !== originProjectId) return true;
         let nextScenes = current.scenes;
         if (scenes.length > 0) {
           nextScenes = sortScenes(upsertMany(current.scenes, scenes));
@@ -1541,10 +1712,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     createAsset: async (input) => {
       const bundle = get().bundle;
       if (!bundle) return null;
+      const originProjectId = bundle.project.id;
       try {
         const { asset, revision } = await api.createAsset(bundle.project.id, input);
         const current = get().bundle;
-        if (!current) return asset;
+        if (!current || current.project.id !== originProjectId) return asset;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1560,10 +1732,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     updateAsset: async (assetId, patch, options) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { asset, revision } = await api.updateAsset(assetId, patch);
         const current = get().bundle;
-        if (!current) return asset;
+        if (!current || current.project.id !== originProjectId) return asset;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1581,10 +1754,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     deleteAsset: async (assetId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { revision } = await api.deleteAsset(assetId);
         const current = get().bundle;
-        if (!current) return true;
+        if (!current || current.project.id !== originProjectId) return true;
+        const previousActiveEntity = get().activeEntity;
+        const activeEntity =
+          previousActiveEntity?.type === 'asset' && previousActiveEntity.id === assetId
+            ? null
+            : previousActiveEntity;
+        const locks = releaseLocksForDeletedEntities(
+          (entityType, entityId) => entityType === 'asset' && entityId === assetId,
+        );
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1602,7 +1784,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
               return { ...shot, boundAssetIds: nextBound, speakerAssetId: nextSpeaker };
             }),
           },
+          activeEntity,
+          locks,
         });
+        if (activeEntity !== previousActiveEntity) sendPresenceUpdate();
         pushToast({ tone: 'success', message: '资产已删除' });
         return true;
       } catch (error) {
@@ -1612,17 +1797,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     generateAssetImage: async (assetId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const res = await api.generateAssetImage(assetId);
         const current = get().bundle;
-        if (current) {
-          set({
-            bundle: {
-              ...bumpRevision(current, res.revision),
-              assets: upsertById(current.assets, res.asset),
-            },
-          });
-        }
+        if (!current || current.project.id !== originProjectId) return res.asset;
+        set({
+          bundle: {
+            ...bumpRevision(current, res.revision),
+            assets: upsertById(current.assets, res.asset),
+          },
+        });
         notifyFallback(res.engine, res.fallbackReason);
         pushToast({ tone: 'success', message: `「${res.asset.name}」定妆视觉卡已生成` });
         return res.asset;
@@ -1643,10 +1828,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     /* -------------------------------- Shots -------------------------------- */
     createShot: async (episodeId, input) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { shot, revision } = await api.createShot(episodeId, input);
         const current = get().bundle;
-        if (!current) return shot;
+        if (!current || current.project.id !== originProjectId) return shot;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1662,10 +1848,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     updateShot: async (shotId, patch, options) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { shot, revision } = await api.updateShot(shotId, patch);
         const current = get().bundle;
-        if (!current) return shot;
+        if (!current || current.project.id !== originProjectId) return shot;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1683,15 +1870,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     deleteShot: async (shotId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { revision } = await api.deleteShot(shotId);
         const current = get().bundle;
-        if (!current) return true;
+        if (!current || current.project.id !== originProjectId) return true;
         const selectedShotId = get().selectedShotId === shotId ? null : get().selectedShotId;
         const activeEntity =
           get().activeEntity?.type === 'shot' && get().activeEntity?.id === shotId
             ? null
             : get().activeEntity;
+        const locks = releaseLocksForDeletedEntities(
+          (entityType, entityId) => entityType === 'shot' && entityId === shotId,
+        );
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1700,6 +1891,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
           },
           selectedShotId,
           activeEntity,
+          locks,
         });
         sendPresenceUpdate();
         pushToast({ tone: 'success', message: '镜头已删除' });
@@ -1711,10 +1903,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     reorderShots: async (episodeId, ids) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { shots, revision } = await api.reorderShots(episodeId, ids);
         const current = get().bundle;
-        if (!current) return true;
+        if (!current || current.project.id !== originProjectId) return true;
         let nextShots = current.shots;
         if (shots.length > 0) {
           nextShots = sortShots(upsertMany(current.shots, shots));
@@ -1736,13 +1929,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     claimShot: async (shotId) => {
       const identity = get().identity;
+      const originProjectId = get().bundle?.project.id;
       try {
         const { shot, revision } = await api.claimShot(shotId, {
           assigneeName: identity.name,
           assigneeRole: identity.role,
         });
         const current = get().bundle;
-        if (!current) return shot;
+        if (!current || current.project.id !== originProjectId) return shot;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1761,17 +1955,19 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     generateShotFrame: async (shotId, frame) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const res = await api.generateShotFrame(shotId, frame);
         const current = get().bundle;
-        if (current) {
-          set({
-            bundle: {
-              ...bumpRevision(current, res.revision),
-              shots: sortShots(upsertById(current.shots, res.shot)),
-            },
-          });
+        if (!current || current.project.id !== originProjectId) {
+          return { shot: res.shot, compiledPrompt: res.compiledPrompt };
         }
+        set({
+          bundle: {
+            ...bumpRevision(current, res.revision),
+            shots: sortShots(upsertById(current.shots, res.shot)),
+          },
+        });
         notifyFallback(res.engine, res.fallbackReason);
         pushToast({
           tone: 'success',
@@ -1785,17 +1981,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     generateShotVideo: async (shotId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const res = await api.generateShotVideo(shotId);
         const current = get().bundle;
-        if (current) {
-          set({
-            bundle: {
-              ...bumpRevision(current, res.revision),
-              shots: sortShots(upsertById(current.shots, res.shot)),
-            },
-          });
-        }
+        if (!current || current.project.id !== originProjectId) return res.shot;
+        set({
+          bundle: {
+            ...bumpRevision(current, res.revision),
+            shots: sortShots(upsertById(current.shots, res.shot)),
+          },
+        });
         applyRenderJob(res.job);
         notifyFallback(res.engine, res.fallbackReason);
         pushToast({ tone: 'success', message: '镜头运镜视频已提交生成' });
@@ -1807,17 +2003,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     generateShotAudio: async (shotId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const res = await api.generateShotAudio(shotId);
         const current = get().bundle;
-        if (current) {
-          set({
-            bundle: {
-              ...bumpRevision(current, res.revision),
-              shots: sortShots(upsertById(current.shots, res.shot)),
-            },
-          });
-        }
+        if (!current || current.project.id !== originProjectId) return res.shot;
+        set({
+          bundle: {
+            ...bumpRevision(current, res.revision),
+            shots: sortShots(upsertById(current.shots, res.shot)),
+          },
+        });
         notifyFallback(res.engine, res.fallbackReason);
         pushToast({ tone: 'success', message: '角色配音已生成' });
         return res.shot;
@@ -1828,17 +2024,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     selectShotTake: async (shotId, input) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { shot, revision } = await api.selectShotTake(shotId, input);
         const current = get().bundle;
-        if (current) {
-          set({
-            bundle: {
-              ...bumpRevision(current, revision),
-              shots: sortShots(upsertById(current.shots, shot)),
-            },
-          });
-        }
+        if (!current || current.project.id !== originProjectId) return shot;
+        set({
+          bundle: {
+            ...bumpRevision(current, revision),
+            shots: sortShots(upsertById(current.shots, shot)),
+          },
+        });
         pushToast({ tone: 'success', message: '已切换镜头素材版本' });
         return shot;
       } catch (error) {
@@ -1848,17 +2044,17 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     extractLastFrameToShot: async (sourceShotId, targetShotId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const result = await extractShotLastFrame(sourceShotId, targetShotId);
         const current = get().bundle;
-        if (current) {
-          set({
-            bundle: {
-              ...bumpRevision(current, result.revision),
-              shots: sortShots(upsertById(current.shots, result.shot)),
-            },
-          });
-        }
+        if (!current || current.project.id !== originProjectId) return result.shot;
+        set({
+          bundle: {
+            ...bumpRevision(current, result.revision),
+            shots: sortShots(upsertById(current.shots, result.shot)),
+          },
+        });
         pushToast({
           tone: 'success',
           title: '尾帧已衔接',
@@ -1922,8 +2118,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     loadEpisodeJobs: async (episodeId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { jobs } = await api.getEpisodeJobs(episodeId);
+        const current = get().bundle;
+        if (!current || current.project.id !== originProjectId) return;
         set((state) => {
           const next = { ...state.renderJobs };
           for (const job of jobs) next[job.id] = job;
@@ -1936,10 +2135,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
 
     /* -------------------------------- Pins --------------------------------- */
     createPin: async (shotId, input) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { pin, revision } = await api.createPin(shotId, input);
         const current = get().bundle;
-        if (!current) return pin;
+        if (!current || current.project.id !== originProjectId) return pin;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1954,10 +2154,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     updatePin: async (pinId, patch) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { pin, revision } = await api.updatePin(pinId, patch);
         const current = get().bundle;
-        if (!current) return pin;
+        if (!current || current.project.id !== originProjectId) return pin;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1972,10 +2173,11 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     deletePin: async (pinId) => {
+      const originProjectId = get().bundle?.project.id;
       try {
         const { revision } = await api.deletePin(pinId);
         const current = get().bundle;
-        if (!current) return true;
+        if (!current || current.project.id !== originProjectId) return true;
         set({
           bundle: {
             ...bumpRevision(current, revision),
@@ -1993,6 +2195,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     runBreakdown: async (input, episodeId) => {
       const bundle = get().bundle;
       if (!bundle) return false;
+      const originProjectId = bundle.project.id;
       try {
         const res = await api.aiBreakdown(
           bundle.project.id,
@@ -2000,19 +2203,50 @@ export const useStudioStore = create<StudioState>((set, get) => {
           episodeId ?? get().activeEpisodeId ?? undefined,
         );
         const current = get().bundle;
-        if (!current) return false;
+        if (!current || current.project.id !== originProjectId) return false;
+        const replacesEpisode = input.autoCreateShots !== false;
+        const removedSceneIds = new Set<string>();
+        const removedShotIds = new Set<string>();
+        let nextScenes = current.scenes;
+        let nextShots = current.shots;
+        let nextPins = current.pins;
+        if (replacesEpisode) {
+          for (const scene of current.scenes) {
+            if (scene.episodeId === res.episode.id) removedSceneIds.add(scene.id);
+          }
+          for (const shot of current.shots) {
+            if (shot.episodeId === res.episode.id) removedShotIds.add(shot.id);
+          }
+          nextScenes = current.scenes.filter((scene) => scene.episodeId !== res.episode.id);
+          nextShots = current.shots.filter((shot) => shot.episodeId !== res.episode.id);
+          nextPins = current.pins.filter((pin) => !removedShotIds.has(pin.shotId));
+        }
+        const locks =
+          removedSceneIds.size > 0 || removedShotIds.size > 0
+            ? releaseLocksForDeletedEntities(
+                (entityType, entityId) =>
+                  (entityType === 'scene' && removedSceneIds.has(entityId)) ||
+                  (entityType === 'shot' && removedShotIds.has(entityId)),
+              )
+            : undefined;
         set({
           bundle: {
             ...bumpRevision(current, res.revision),
             episodes: sortEpisodes(upsertById(current.episodes, res.episode)),
-            scenes: sortScenes(upsertMany(current.scenes, res.scenes)),
+            scenes: sortScenes(upsertMany(nextScenes, res.scenes)),
             assets: upsertMany(current.assets, res.createdAssets),
-            shots: sortShots(upsertMany(current.shots, res.createdShots)),
+            shots: sortShots(upsertMany(nextShots, res.createdShots)),
+            pins: nextPins,
           },
           activeEpisodeId: res.episode.id,
           selectedShotId: null,
           activeEntity: null,
+          ...(locks ? { locks } : {}),
         });
+        const frameJob = pickRenderJob((res as typeof res & { frameJob?: unknown }).frameJob);
+        if (frameJob && frameJob.projectId === originProjectId) {
+          applyRenderJob(frameJob);
+        }
         sendPresenceUpdate();
         pushToast({
           tone: 'success',
@@ -2065,10 +2299,8 @@ export const useStudioStore = create<StudioState>((set, get) => {
     },
 
     resolveLockConflict: (force) => {
-      const resolve = resolveLockConflictResolver;
-      resolveLockConflictResolver = null;
+      clearPendingLockConflict(force);
       set({ lockConflict: null });
-      resolve?.(force);
     },
 
     /* ------------------------------ Providers ------------------------------ */
@@ -2217,7 +2449,7 @@ setPinRequiredHandler(() => {
 setLockConflictHandler(
   (info) =>
     new Promise<boolean>((resolve) => {
-      resolveLockConflictResolver?.(false);
+      clearPendingLockConflict(false);
       resolveLockConflictResolver = resolve;
       useStudioStore.setState({ lockConflict: info });
     }),
