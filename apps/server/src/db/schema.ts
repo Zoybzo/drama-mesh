@@ -1,6 +1,6 @@
 import type { SqliteDatabase } from './sqlite.js';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 /**
  * Full DramaMesh SQLite schema. Every table uses TEXT nanoid primary keys and
@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS projects (
   genre TEXT NOT NULL DEFAULT '短剧',
   visual_style TEXT NOT NULL DEFAULT 'cyberpunk-neon-noir',
   aspect_ratio TEXT NOT NULL DEFAULT '9:16',
+  outline TEXT,
   revision INTEGER NOT NULL DEFAULT 1,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
@@ -56,6 +57,7 @@ CREATE TABLE IF NOT EXISTS scenes (
   action TEXT NOT NULL DEFAULT '',
   dialogue_lines TEXT NOT NULL DEFAULT '[]',
   hook_tag TEXT,
+  staging TEXT,
   notes TEXT NOT NULL DEFAULT '',
   updated_by TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
@@ -72,6 +74,9 @@ CREATE TABLE IF NOT EXISTS assets (
   consistency_seed TEXT NOT NULL DEFAULT '',
   voice_profile TEXT NOT NULL DEFAULT '',
   reference_image_url TEXT NOT NULL DEFAULT '',
+  lock_phrase TEXT NOT NULL DEFAULT '',
+  reference_views TEXT NOT NULL DEFAULT '[]',
+  lighting_variants TEXT NOT NULL DEFAULT '[]',
   wardrobes TEXT NOT NULL DEFAULT '[]',
   tags TEXT NOT NULL DEFAULT '[]',
   updated_by TEXT NOT NULL DEFAULT '',
@@ -95,6 +100,12 @@ CREATE TABLE IF NOT EXISTS shots (
   speaker_asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
   emotion TEXT NOT NULL DEFAULT '',
   wardrobe_id TEXT,
+  motion_prompt TEXT NOT NULL DEFAULT '',
+  group_id TEXT,
+  trim_start_sec REAL,
+  trim_end_sec REAL,
+  canvas_x REAL,
+  canvas_y REAL,
   bound_asset_ids TEXT NOT NULL DEFAULT '[]',
   media_history TEXT NOT NULL DEFAULT '[]',
   start_frame_url TEXT,
@@ -166,6 +177,7 @@ CREATE TABLE IF NOT EXISTS render_jobs (
   completed_items INTEGER,
   output_url TEXT,
   error TEXT,
+  failed_item_ids TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -232,12 +244,24 @@ export function migrate(db: SqliteDatabase): void {
   db.exec(SCHEMA_SQL);
   addColumnIfMissing(db, 'episodes', 'bgm_url', 'TEXT');
   addColumnIfMissing(db, 'episodes', 'bgm_name', 'TEXT');
+  addColumnIfMissing(db, 'projects', 'outline', 'TEXT');
+  addColumnIfMissing(db, 'scenes', 'staging', 'TEXT');
+  addColumnIfMissing(db, 'assets', 'lock_phrase', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, 'assets', 'reference_views', "TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing(db, 'assets', 'lighting_variants', "TEXT NOT NULL DEFAULT '[]'");
   addColumnIfMissing(db, 'shots', 'wardrobe_id', 'TEXT');
   addColumnIfMissing(db, 'shots', 'media_history', "TEXT NOT NULL DEFAULT '[]'");
+  addColumnIfMissing(db, 'shots', 'motion_prompt', "TEXT NOT NULL DEFAULT ''");
+  addColumnIfMissing(db, 'shots', 'group_id', 'TEXT');
+  addColumnIfMissing(db, 'shots', 'trim_start_sec', 'REAL');
+  addColumnIfMissing(db, 'shots', 'trim_end_sec', 'REAL');
+  addColumnIfMissing(db, 'shots', 'canvas_x', 'REAL');
+  addColumnIfMissing(db, 'shots', 'canvas_y', 'REAL');
   migrateRenderJobsLegacyFk(db);
   addColumnIfMissing(db, 'render_jobs', 'shot_id', 'TEXT');
   addColumnIfMissing(db, 'render_jobs', 'total_items', 'INTEGER');
   addColumnIfMissing(db, 'render_jobs', 'completed_items', 'INTEGER');
+  addColumnIfMissing(db, 'render_jobs', 'failed_item_ids', 'TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS idx_render_jobs_episode ON render_jobs(episode_id, created_at)');
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
 }

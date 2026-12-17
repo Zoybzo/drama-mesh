@@ -1217,8 +1217,10 @@ export async function planBreakdown(
 
   if (settings.mode === 'hybrid' && llmReady(settings)) {
     try {
+      const systemPrompt =
+        settings.agentPrompts?.storyboard_director?.trim() || BREAKDOWN_SYSTEM_PROMPT;
       const reply = await tryLlmChat(settings, {
-        system: BREAKDOWN_SYSTEM_PROMPT,
+        system: systemPrompt,
         user: `请拆解以下剧本：\n\n${scriptText.slice(0, 14000)}`,
         temperature: 0.4,
         maxTokens: 6000,
@@ -1426,8 +1428,10 @@ export async function polishScript(
 ): Promise<PolishResult> {
   if (settings.mode === 'hybrid' && llmReady(settings)) {
     try {
+      const systemPrompt =
+        settings.agentPrompts?.script_writer?.trim() || POLISH_SYSTEM_PROMPT;
       const reply = await tryLlmChat(settings, {
-        system: POLISH_SYSTEM_PROMPT,
+        system: systemPrompt,
         user: `${instruction ? `润色要求：${instruction}\n\n` : ''}待润色剧本：\n${text.slice(0, 12000)}`,
         temperature: 0.55,
         maxTokens: 4000,

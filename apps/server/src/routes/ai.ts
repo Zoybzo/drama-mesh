@@ -1,10 +1,25 @@
+import { existsSync, readFileSync } from 'node:fs';
 import { Router } from 'express';
 import {
   aiBreakdownSchema,
   aiPolishScriptSchema,
   batchGenerateAssetsSchema,
+  generateAssetViewSchema,
+  generateEpisodeScriptSchema,
+  generateOutlineSchema,
+  qualityAutoFixSchema,
+  REFERENCE_VIEW_KINDS,
 } from '@drama-mesh/shared';
-import type { Asset, Episode, RenderJob, ScriptScene, Shot } from '@drama-mesh/shared';
+import type {
+  Asset,
+  AssetReferenceView,
+  Episode,
+  Project,
+  ReferenceViewKind,
+  RenderJob,
+  ScriptScene,
+  Shot,
+} from '@drama-mesh/shared';
 import { HttpError, getActor, parseBody, queryString, requireProject, type RouteContext } from './context.js';
 import { publishProjectEvent } from './events.js';
 import {
@@ -14,6 +29,17 @@ import {
   type BreakdownPlan,
   type PlannedShot,
 } from '../engines/script-engine.js';
+import {
+  generateEpisodeScriptFromOutline,
+  generateProjectOutline,
+} from '../engines/outline-engine.js';
+import {
+  autoFixEpisodeQualityIssues,
+  runEpisodeQualityCheck,
+} from '../engines/quality-gate.js';
+import { detectImageFormat, generateImageWithProvider } from '../engines/ai-provider.js';
+import { renderAssetCard } from '../engines/visual-renderer.js';
+import { newId, type Actor } from '../lib/common.js';
 import { produceShotFrame } from '../services/frame-service.js';
 
 function summarizeScript(scriptText: string): string {
@@ -61,6 +87,261 @@ function resolveEpisodeTitle(
 
 function assetKey(type: Asset['type'], name: string): string {
   return `${type}:${name.trim().toLowerCase()}`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Outline / script / quality / multi-view helpers                             */
+/* -------------------------------------------------------------------------- */
+
+const VIEW_DIRECTIVES: Record<ReferenceViewKind, string> = {
+  front_anchor: '正面全身锚点，正对镜头，完整展示五官、发型、服装与配饰',
+  closeup: '面部大头特写，五官与表情清晰，保持与正面锚点同一人物身份',
+  side_90: '90 度纯侧面全身，展示侧脸轮廓、发型侧面与服装侧影',
+  back: '背面全身，展示后脑发型、服装背面与背影轮廓',
+  detail: '服装与配饰细节特写，展示材质纹理、关键配饰与锁定特征',
+};
+
+function viewKindLabel(kind: ReferenceViewKind): string {
+  return REFERENCE_VIEW_KINDS.find((item) => item.value === kind)?.label ?? kind;
+}
+
+function buildAssetViewPrompt(
+  project: Project,
+  asset: Asset,
+  kind: ReferenceViewKind,
+  label: string,
+  extra?: string,
+): string {
+  return [
+    `Cinematic ${asset.type} reference sheet for an original short drama titled "${project.title}".`,
+    `Visual style: ${project.visualStyle}. View kind: ${kind} (${label}). Subject name: ${asset.name}.`,
+    `View requirement: ${VIEW_DIRECTIVES[kind]}.`,
+    asset.summary ? `Summary: ${asset.summary}.` : '',
+    asset.appearancePrompt ? `Appearance: ${asset.appearancePrompt}.` : '',
+    asset.lockPhrase ? `Continuity lock: ${asset.lockPhrase}.` : '',
+    asset.wardrobes.length > 0
+      ? `Wardrobe: ${asset.wardrobes.map((w) => `${w.name} ${w.description}`).join('; ')}.`
+      : '',
+    `Consistency seed: ${asset.consistencySeed}. High detail, dramatic lighting, no text watermark.`,
+    extra ? `Extra instruction: ${extra}.` : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
+interface LoadedReferenceImage {
+  buffer: Buffer;
+  mimeType: string;
+  filename: string;
+}
+
+function resolveFrontAnchorReference(
+  ctx: RouteContext,
+  asset: Asset,
+): LoadedReferenceImage | null {
+  const frontView = (asset.referenceViews ?? []).find(
+    (view) => view.kind === 'front_anchor' && view.imageUrl,
+  );
+  const sourceUrl = frontView?.imageUrl || asset.referenceImageUrl;
+  if (!sourceUrl) return null;
+  const localPath = ctx.media.localPathFromUrl(sourceUrl);
+  if (!localPath || !existsSync(localPath)) return null;
+  try {
+    const buffer = readFileSync(localPath);
+    if (buffer.length === 0) return null;
+    const format = detectImageFormat(buffer);
+    return {
+      buffer,
+      mimeType: format?.mimeType ?? 'image/png',
+      filename: `front-anchor${format?.extension ?? '.png'}`,
+    };
+  } catch {
+    return null;
+  }
+}
+
+interface OutlineBreakdownResult {
+  episode: Episode;
+  scenes: ScriptScene[];
+  createdAssets: Asset[];
+  createdShots: Shot[];
+  engine: 'llm' | 'local_studio';
+  revision: number;
+}
+
+async function applyOutlineBreakdown(
+  ctx: RouteContext,
+  project: Project,
+  input: { episodeNumber: number; title: string; scriptText: string },
+  actor: Actor,
+): Promise<OutlineBreakdownResult> {
+  const settings = ctx.store.getSettings();
+  const existingAssets = ctx.store.listAssets(project.id);
+  const plan = await planBreakdown(input.scriptText, { settings, existingAssets });
+  const existingEpisodes = ctx.store.listEpisodes(project.id);
+  const existingEpisode =
+    existingEpisodes.find((item) => item.episodeNumber === input.episodeNumber) ?? null;
+
+  let episode: Episode;
+  const scenes: ScriptScene[] = [];
+  const createdAssets: Asset[] = [];
+  const createdShots: Shot[] = [];
+
+  ctx.store.db.transaction(() => {
+    if (existingEpisode) {
+      episode = existingEpisode;
+    } else {
+      episode = ctx.store.createEpisode(project.id, {
+        title: input.title || `第${String(input.episodeNumber).padStart(2, '0')}集`,
+        synopsis: summarizeScript(input.scriptText),
+        episodeNumber: input.episodeNumber,
+        orderIndex: existingEpisodes.length,
+        bgmVolume: 0.8,
+      });
+    }
+
+    const assetIdByKey = new Map<string, string>();
+    const assetIdByName = new Map<string, string>();
+    for (const asset of existingAssets) {
+      assetIdByKey.set(assetKey(asset.type, asset.name), asset.id);
+      if (!assetIdByName.has(asset.name.trim())) assetIdByName.set(asset.name.trim(), asset.id);
+    }
+    for (const planned of plan.assets) {
+      const key = assetKey(planned.type, planned.name);
+      if (assetIdByKey.has(key)) continue;
+      const created = ctx.store.createAsset(
+        project.id,
+        {
+          type: planned.type,
+          name: planned.name,
+          summary: planned.summary,
+          appearancePrompt: planned.appearancePrompt,
+          consistencySeed: planned.consistencySeed,
+          voiceProfile: planned.voiceProfile,
+          referenceImageUrl: '',
+          lockPhrase: planned.appearancePrompt.split(/[。；;\n]/)[0]?.trim().slice(0, 120) ?? '',
+          wardrobes: planned.wardrobes.map((item) => ({
+            name: item.name,
+            description: item.description,
+          })),
+          tags: planned.tags,
+        },
+        actor.name,
+      );
+      assetIdByKey.set(key, created.id);
+      if (!assetIdByName.has(created.name.trim())) assetIdByName.set(created.name.trim(), created.id);
+      createdAssets.push(created);
+    }
+
+    const existingShots = ctx.store.listShotsByEpisode(episode.id);
+    const existingScenes = ctx.store.listScenesByEpisode(episode.id);
+    for (const existingShot of existingShots) ctx.store.deleteShot(existingShot.id);
+    for (const existingScene of existingScenes) ctx.store.deleteScene(existingScene.id);
+
+    for (let index = 0; index < plan.scenes.length; index += 1) {
+      const planned = plan.scenes[index]!;
+      const scene = ctx.store.createScene(
+        episode.id,
+        {
+          orderIndex: index,
+          heading: planned.heading,
+          location: planned.location,
+          timeOfDay: planned.timeOfDay,
+          action: planned.action,
+          dialogueLines: planned.dialogueLines.map((line) => ({
+            speaker: line.speaker,
+            emotion: line.emotion,
+            text: line.text,
+          })),
+          hookTag: planned.hookTag ?? null,
+          notes: planned.notes,
+        },
+        actor.name,
+      );
+      scenes.push(scene);
+    }
+
+    for (let index = 0; index < plan.shots.length; index += 1) {
+      const planned: PlannedShot = plan.shots[index]!;
+      const sceneId = scenes[planned.sceneIndex]?.id ?? scenes[0]?.id ?? null;
+      const boundAssetIds: string[] = [];
+      for (const name of planned.boundAssetNames) {
+        const id = assetIdByName.get(name.trim());
+        if (id && !boundAssetIds.includes(id)) boundAssetIds.push(id);
+      }
+      const speakerAssetId = planned.speakerName
+        ? (assetIdByName.get(planned.speakerName.trim()) ?? null)
+        : null;
+      if (speakerAssetId && !boundAssetIds.includes(speakerAssetId)) {
+        boundAssetIds.push(speakerAssetId);
+      }
+      const created = ctx.store.createShot(
+        episode.id,
+        {
+          sceneId,
+          title: planned.title,
+          shotSize: planned.shotSize,
+          cameraMove: planned.cameraMove,
+          durationSec: planned.durationSec,
+          transition: planned.transition,
+          visualPrompt: planned.visualPrompt,
+          negativePrompt: planned.negativePrompt,
+          dialogue: planned.dialogue,
+          speakerAssetId,
+          emotion: planned.emotion,
+          boundAssetIds,
+          orderIndex: index,
+          status: 'draft',
+        },
+        actor.name,
+      );
+      createdShots.push(created);
+    }
+  });
+
+  let finalShots = createdShots;
+  if (
+    createdShots.length > 0 &&
+    (plan.engine === 'local_studio' || createdShots.length <= 6)
+  ) {
+    finalShots = [];
+    for (let index = 0; index < createdShots.length; index += 1) {
+      const shot = createdShots[index]!;
+      let updated = shot;
+      try {
+        const produced = await produceShotFrame(ctx.store, project, shot, 'start', ctx.media);
+        const saved = ctx.media.saveBuffer(
+          produced.buffer,
+          produced.extension,
+          `frame-start-sh${String(index + 1).padStart(2, '0')}-`,
+        );
+        updated =
+          ctx.store.appendShotMediaTake(
+            shot.id,
+            {
+              kind: 'start_frame',
+              url: saved.url,
+              engine: produced.engine,
+              prompt: produced.compiledPrompt.generationPrompt,
+            },
+            actor.name,
+          ) ?? shot;
+      } catch (error) {
+        console.warn('[ai/generate-episode-script] failed to render start frame:', error);
+      }
+      finalShots.push(updated);
+    }
+  }
+
+  const targetEpisode = episode!;
+  const payload = {
+    episode: targetEpisode,
+    scenes,
+    createdAssets,
+    createdShots: finalShots,
+  };
+  const revision = publishProjectEvent(ctx, project.id, 'breakdown:applied', payload, actor);
+  return { ...payload, engine: plan.engine, revision };
 }
 
 export function createAiRouter(ctx: RouteContext): Router {
@@ -312,6 +593,269 @@ export function createAiRouter(ctx: RouteContext): Router {
       polishedText: result.polishedText,
       highlights: result.highlights,
       engine: result.engine,
+    });
+  });
+
+  /* --------------------- Outline & episode script ------------------------- */
+
+  router.post('/api/projects/:projectId/ai/generate-outline', async (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    requireProject(ctx, projectId);
+    const body = parseBody(generateOutlineSchema, req);
+    const settings = ctx.store.getSettings();
+    const result = await generateProjectOutline(
+      {
+        sourceText: body.sourceText,
+        targetEpisodes: body.targetEpisodes,
+        ...(body.genre ? { genre: body.genre } : {}),
+        ...(body.visualStyle ? { visualStyle: body.visualStyle } : {}),
+      },
+      settings,
+    );
+    const actor = getActor(req);
+    const project = ctx.store.updateProject(projectId, { outline: result.outline });
+    if (!project) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    const revision = publishProjectEvent(ctx, projectId, 'project:updated', { project }, actor);
+    res.json({
+      project,
+      outline: result.outline,
+      engine: result.engine,
+      ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+      revision,
+    });
+  });
+
+  router.post('/api/projects/:projectId/ai/generate-episode-script', async (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    const project = requireProject(ctx, projectId);
+    const body = parseBody(generateEpisodeScriptSchema, req);
+    if (!project.outline || project.outline.episodes.length === 0) {
+      throw new HttpError(400, '请先生成项目大纲', 'OUTLINE_REQUIRED');
+    }
+    if (
+      !project.outline.episodes.some((item) => item.episodeNumber === body.episodeNumber)
+    ) {
+      throw new HttpError(400, `大纲中缺少第 ${body.episodeNumber} 集梗概`, 'OUTLINE_EPISODE_NOT_FOUND');
+    }
+    const settings = ctx.store.getSettings();
+    const result = await generateEpisodeScriptFromOutline(
+      project,
+      project.outline,
+      {
+        episodeNumber: body.episodeNumber,
+        ...(body.customNotes ? { customNotes: body.customNotes } : {}),
+      },
+      settings,
+    );
+    const actor = getActor(req);
+    let breakdown: OutlineBreakdownResult | undefined;
+    if (body.autoBreakdown) {
+      breakdown = await applyOutlineBreakdown(
+        ctx,
+        project,
+        {
+          episodeNumber: body.episodeNumber,
+          title: result.title,
+          scriptText: result.scriptText,
+        },
+        actor,
+      );
+    }
+    res.json({
+      episodeNumber: result.episodeNumber,
+      title: result.title,
+      scriptText: result.scriptText,
+      engine: result.engine,
+      ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+      ...(breakdown ? { breakdown } : {}),
+    });
+  });
+
+  /* --------------------------- Quality gate ------------------------------- */
+
+  router.get('/api/episodes/:episodeId/quality-check', (req, res) => {
+    const episodeId = req.params.episodeId ?? '';
+    const episodeContext = ctx.store.getEpisodeContext(episodeId);
+    if (!episodeContext) throw new HttpError(404, '剧集不存在', 'EPISODE_NOT_FOUND');
+    const project = requireProject(ctx, episodeContext.projectId);
+    const report = runEpisodeQualityCheck(
+      {
+        project,
+        episode: episodeContext.episode,
+        scenes: ctx.store.listScenesByEpisode(episodeId),
+        shots: ctx.store.listShotsByEpisode(episodeId),
+        assets: ctx.store.listAssets(episodeContext.projectId),
+      },
+      episodeId,
+    );
+    res.json({ report });
+  });
+
+  router.post('/api/episodes/:episodeId/quality-check/auto-fix', (req, res) => {
+    const episodeId = req.params.episodeId ?? '';
+    const episodeContext = ctx.store.getEpisodeContext(episodeId);
+    if (!episodeContext) throw new HttpError(404, '剧集不存在', 'EPISODE_NOT_FOUND');
+    const project = requireProject(ctx, episodeContext.projectId);
+    const body = parseBody(qualityAutoFixSchema, req);
+    const actor = getActor(req);
+    const result = autoFixEpisodeQualityIssues(
+      ctx.store,
+      episodeContext.projectId,
+      episodeId,
+      actor.name,
+      body.ruleCodes,
+    );
+    let revision = ctx.store.getProject(episodeContext.projectId)?.revision ?? project.revision;
+    for (const assetId of result.updatedAssetIds) {
+      const asset = ctx.store.getAsset(assetId);
+      if (!asset) continue;
+      revision = publishProjectEvent(
+        ctx,
+        episodeContext.projectId,
+        'asset:updated',
+        { asset },
+        actor,
+      );
+    }
+    for (const shotId of result.updatedShotIds) {
+      const shot = ctx.store.getShot(shotId);
+      if (!shot) continue;
+      revision = publishProjectEvent(
+        ctx,
+        episodeContext.projectId,
+        'shot:updated',
+        { shot },
+        actor,
+      );
+    }
+    res.json({
+      fixedCount: result.fixedCount,
+      fixedNotes: result.fixedNotes,
+      report: result.report,
+      revision,
+    });
+  });
+
+  /* ------------------------ Multi-view asset anchors ---------------------- */
+
+  router.post('/api/assets/:assetId/generate-view', async (req, res) => {
+    const assetId = req.params.assetId ?? '';
+    const existing = ctx.store.getAsset(assetId);
+    if (!existing) throw new HttpError(404, '资产不存在', 'ASSET_NOT_FOUND');
+    const project = requireProject(ctx, existing.projectId);
+    const body = parseBody(generateAssetViewSchema, req);
+    const actor = getActor(req);
+    const settings = ctx.store.getSettings();
+    const kind: ReferenceViewKind = body.kind;
+    const existingView = (existing.referenceViews ?? []).find((view) => view.kind === kind);
+    const label = body.label?.trim() || existingView?.label || viewKindLabel(kind);
+    const directive = VIEW_DIRECTIVES[kind];
+    const prompt = buildAssetViewPrompt(
+      project,
+      existing,
+      kind,
+      label,
+      body.prompt?.trim() || undefined,
+    );
+
+    let image: {
+      buffer: Buffer;
+      extension: string;
+      engine: 'remote' | 'local_studio';
+      fallbackReason?: string;
+    } | null = null;
+    let fallbackReason: string | undefined;
+    if (settings.mode === 'hybrid' && settings.image.enabled) {
+      try {
+        const referenceImages: LoadedReferenceImage[] = [];
+        if (kind !== 'front_anchor') {
+          const reference = resolveFrontAnchorReference(ctx, existing);
+          if (reference) referenceImages.push(reference);
+        }
+        const remote = await generateImageWithProvider(settings, prompt, {
+          aspectRatio: existing.type === 'scene' ? '16:9' : '3:4',
+          ...(referenceImages.length > 0 ? { referenceImageBuffers: referenceImages } : {}),
+          timeoutMs: 90000,
+        });
+        if (remote) {
+          const format = detectImageFormat(remote);
+          image = {
+            buffer: remote,
+            extension: format?.extension ?? '.png',
+            engine: 'remote',
+          };
+        } else {
+          fallbackReason = '远程生图未返回图像';
+        }
+      } catch (error) {
+        fallbackReason = `远程生图失败：${error instanceof Error ? error.message : String(error)}`;
+      }
+    }
+    if (!image) {
+      const cardAsset: Asset = {
+        ...existing,
+        name: `${existing.name}（${label}）`,
+        summary: `视角：${label}｜${existing.summary || directive}`.slice(0, 140),
+        appearancePrompt: [directive, existing.appearancePrompt].filter(Boolean).join('；'),
+      };
+      const local = renderAssetCard({ project, asset: cardAsset });
+      image = {
+        buffer: local.buffer,
+        extension: '.png',
+        engine: 'local_studio',
+        ...(fallbackReason ? { fallbackReason } : {}),
+      };
+    }
+
+    const saved = ctx.media.saveBuffer(
+      image.buffer,
+      image.extension,
+      `asset-${existing.type}-${kind}-`,
+    );
+    const ts = new Date().toISOString();
+    const baseViews: AssetReferenceView[] = (existing.referenceViews ?? []).map((view) => {
+      if (kind === 'front_anchor' && view.kind !== 'front_anchor') {
+        return { ...view, stale: true };
+      }
+      return { ...view };
+    });
+    const newView: AssetReferenceView = {
+      id: existingView?.id ?? newId('view'),
+      kind,
+      label,
+      imageUrl: saved.url,
+      prompt,
+      stale: false,
+      updatedAt: ts,
+    };
+    const existingIndex = baseViews.findIndex((view) => view.kind === kind);
+    if (existingIndex >= 0) baseViews[existingIndex] = newView;
+    else baseViews.push(newView);
+    const asset = ctx.store.updateAsset(
+      assetId,
+      {
+        referenceViews: baseViews,
+        ...(kind === 'front_anchor' ? { referenceImageUrl: saved.url } : {}),
+      },
+      actor.name,
+    );
+    if (!asset) throw new HttpError(404, '资产不存在', 'ASSET_NOT_FOUND');
+    const storedView =
+      (asset.referenceViews ?? []).find((view) => view.kind === kind) ?? newView;
+    const revision = publishProjectEvent(
+      ctx,
+      existing.projectId,
+      'asset:updated',
+      { asset },
+      actor,
+    );
+    res.json({
+      asset,
+      view: storedView,
+      imageUrl: saved.url,
+      engine: image.engine,
+      ...(image.fallbackReason ? { fallbackReason: image.fallbackReason } : {}),
+      revision,
     });
   });
 

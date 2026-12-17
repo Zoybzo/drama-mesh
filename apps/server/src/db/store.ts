@@ -12,14 +12,19 @@ import type {
   PeerPresence,
   Project,
   ProjectBundle,
+  ProjectOutline,
   ProjectSummary,
   ProviderMode,
   ProviderSettings,
   ActorInfo,
+  AssetReferenceView,
+  ReferenceViewKind,
   RenderJob,
   RenderJobStatus,
   RenderJobType,
   ReviewPin,
+  SceneStaging,
+  StagingActorPlacement,
   ScriptScene,
   Shot,
   ShotMediaKind,
@@ -29,6 +34,7 @@ import type {
   StudioRole,
   WardrobeItem,
 } from '@drama-mesh/shared';
+import { buildStagingBlockingText } from '@drama-mesh/shared';
 import { newId, nowIso } from '../lib/common.js';
 import type { SqliteDatabase } from './sqlite.js';
 
@@ -66,6 +72,32 @@ function jsonArray<T>(value: unknown): T[] {
   }
 }
 
+function optNum(row: Row, key: string): number | undefined {
+  const value = row[key];
+  if (value === null || value === undefined) return undefined;
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function parseSnapshot<T>(value: unknown, guard: (candidate: T) => boolean): T | undefined {
+  if (typeof value !== 'string' || value.trim().length === 0) return undefined;
+  try {
+    const parsed = JSON.parse(value) as T;
+    return parsed && typeof parsed === 'object' && guard(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const REFERENCE_VIEW_DEFAULT_LABELS: Record<ReferenceViewKind, string> = {
+  front_anchor: '正面锚点',
+  closeup: '面部特写',
+  side_90: '90°侧面',
+  back: '背面',
+  detail: '细节特写',
+};
+
 export class StoreError extends Error {
   constructor(
     message: string,
@@ -81,7 +113,7 @@ export class StoreError extends Error {
 /* -------------------------------------------------------------------------- */
 
 function mapProject(row: Row): Project {
-  return {
+  const project: Project = {
     id: str(row, 'id'),
     title: str(row, 'title'),
     logline: str(row, 'logline'),
@@ -92,6 +124,11 @@ function mapProject(row: Row): Project {
     createdAt: str(row, 'created_at'),
     updatedAt: str(row, 'updated_at'),
   };
+  const outline = parseSnapshot<ProjectOutline>(row.outline, (candidate) =>
+    Array.isArray(candidate.episodes) && Array.isArray(candidate.characters),
+  );
+  if (outline) project.outline = outline;
+  return project;
 }
 
 function mapProjectSummary(row: Row): ProjectSummary {
@@ -153,6 +190,10 @@ function mapScene(row: Row): ScriptScene {
   };
   const hookTag = optStr(row, 'hook_tag');
   if (hookTag) scene.hookTag = hookTag;
+  const staging = parseSnapshot<SceneStaging>(row.staging, (candidate) =>
+    Array.isArray(candidate.placements),
+  );
+  if (staging) scene.staging = staging;
   return scene;
 }
 
@@ -168,6 +209,26 @@ function mapAsset(row: Row): Asset {
       if (typeof item.imageUrl === 'string' && item.imageUrl) wardrobe.imageUrl = item.imageUrl;
       return wardrobe;
     });
+  const referenceViews = jsonArray<Partial<AssetReferenceView>>(row.reference_views)
+    .filter(
+      (item) =>
+        !!item &&
+        typeof item.kind === 'string' &&
+        item.kind in REFERENCE_VIEW_DEFAULT_LABELS &&
+        typeof item.imageUrl === 'string',
+    )
+    .map((item) => {
+      const view: AssetReferenceView = {
+        id: typeof item.id === 'string' && item.id ? item.id : newId('view'),
+        kind: item.kind as ReferenceViewKind,
+        label: typeof item.label === 'string' ? item.label : '',
+        imageUrl: item.imageUrl as string,
+        updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : '',
+      };
+      if (typeof item.prompt === 'string' && item.prompt) view.prompt = item.prompt;
+      if (typeof item.stale === 'boolean') view.stale = item.stale;
+      return view;
+    });
   return {
     id: str(row, 'id'),
     projectId: str(row, 'project_id'),
@@ -178,6 +239,11 @@ function mapAsset(row: Row): Asset {
     consistencySeed: str(row, 'consistency_seed'),
     voiceProfile: str(row, 'voice_profile'),
     referenceImageUrl: str(row, 'reference_image_url'),
+    lockPhrase: str(row, 'lock_phrase'),
+    referenceViews,
+    lightingVariants: jsonArray<string>(row.lighting_variants).filter(
+      (variant) => typeof variant === 'string',
+    ),
     wardrobes,
     tags: jsonArray<string>(row.tags).filter((tag) => typeof tag === 'string'),
     updatedBy: str(row, 'updated_by'),
@@ -223,6 +289,7 @@ function mapShot(row: Row): Shot {
     transition: str(row, 'transition'),
     visualPrompt: str(row, 'visual_prompt'),
     negativePrompt: str(row, 'negative_prompt'),
+    motionPrompt: str(row, 'motion_prompt'),
     dialogue: str(row, 'dialogue'),
     emotion: str(row, 'emotion'),
     boundAssetIds: jsonArray<string>(row.bound_asset_ids).filter((id) => typeof id === 'string'),
@@ -245,6 +312,19 @@ function mapShot(row: Row): Shot {
   ];
   for (const [prop, column] of optional) {
     const value = optStr(row, column);
+    if (value !== undefined) {
+      (shot as unknown as Record<string, unknown>)[prop] = value;
+    }
+  }
+  const groupId = optStr(row, 'group_id');
+  if (groupId) shot.groupId = groupId;
+  for (const [prop, column] of [
+    ['trimStartSec', 'trim_start_sec'],
+    ['trimEndSec', 'trim_end_sec'],
+    ['canvasX', 'canvas_x'],
+    ['canvasY', 'canvas_y'],
+  ] as const) {
+    const value = optNum(row, column);
     if (value !== undefined) {
       (shot as unknown as Record<string, unknown>)[prop] = value;
     }
@@ -326,6 +406,11 @@ function mapJob(row: Row): RenderJob {
   if (row.completed_items !== null && row.completed_items !== undefined) {
     job.completedItems = num(row, 'completed_items');
   }
+  if (row.failed_item_ids !== null && row.failed_item_ids !== undefined) {
+    job.failedItemIds = jsonArray<string>(row.failed_item_ids).filter(
+      (itemId) => typeof itemId === 'string',
+    );
+  }
   return job;
 }
 
@@ -382,6 +467,7 @@ export interface UpdateProjectData {
   genre?: string;
   visualStyle?: string;
   aspectRatio?: AspectRatio;
+  outline?: ProjectOutline | null;
 }
 
 export interface CreateEpisodeData {
@@ -403,6 +489,17 @@ export interface DialogueLineData {
   text: string;
 }
 
+export type StagingActorPlacementInput = Omit<StagingActorPlacement, 'id'> & { id?: string };
+
+export interface SceneStagingInput {
+  roomLabel?: string;
+  widthRatio?: number;
+  heightRatio?: number;
+  placements: StagingActorPlacementInput[];
+  blockingText?: string;
+  updatedAt?: string;
+}
+
 export interface CreateSceneData {
   orderIndex?: number;
   heading: string;
@@ -412,6 +509,7 @@ export interface CreateSceneData {
   dialogueLines: DialogueLineData[];
   hookTag?: string | null;
   notes: string;
+  staging?: SceneStagingInput | null;
 }
 
 export interface UpdateSceneData {
@@ -422,7 +520,18 @@ export interface UpdateSceneData {
   dialogueLines?: DialogueLineData[];
   hookTag?: string | null;
   notes?: string;
+  staging?: SceneStagingInput | null;
 }
+
+export type AssetReferenceViewInput = Omit<
+  AssetReferenceView,
+  'id' | 'label' | 'imageUrl' | 'updatedAt'
+> & {
+  id?: string;
+  label?: string;
+  imageUrl?: string;
+  updatedAt?: string;
+};
 
 export interface CreateAssetData {
   type: Asset['type'];
@@ -434,6 +543,9 @@ export interface CreateAssetData {
   referenceImageUrl: string;
   wardrobes: Array<{ id?: string; name: string; description: string; imageUrl?: string }>;
   tags: string[];
+  lockPhrase?: string;
+  referenceViews?: AssetReferenceViewInput[];
+  lightingVariants?: string[];
 }
 
 export type UpdateAssetData = Partial<CreateAssetData>;
@@ -454,6 +566,12 @@ export interface CreateShotData {
   wardrobeId?: string | null;
   orderIndex?: number;
   status: ShotStatus;
+  motionPrompt?: string;
+  groupId?: string | null;
+  trimStartSec?: number | null;
+  trimEndSec?: number | null;
+  canvasX?: number | null;
+  canvasY?: number | null;
 }
 
 export interface UpdateShotData {
@@ -478,6 +596,12 @@ export interface UpdateShotData {
   endFrameUrl?: string | null;
   videoUrl?: string | null;
   audioUrl?: string | null;
+  motionPrompt?: string;
+  groupId?: string | null;
+  trimStartSec?: number | null;
+  trimEndSec?: number | null;
+  canvasX?: number | null;
+  canvasY?: number | null;
 }
 
 export interface ShotMediaTakeInput {
@@ -618,13 +742,22 @@ export class StudioStore {
     const existing = this.getProject(id);
     if (!existing) return undefined;
     const ts = nowIso();
+    const outlineJson =
+      data.outline === undefined
+        ? existing.outline
+          ? JSON.stringify(existing.outline)
+          : null
+        : data.outline === null
+          ? null
+          : JSON.stringify(data.outline);
     this.db.run(
-      `UPDATE projects SET title = ?, logline = ?, genre = ?, visual_style = ?, aspect_ratio = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE projects SET title = ?, logline = ?, genre = ?, visual_style = ?, aspect_ratio = ?, outline = ?, updated_at = ? WHERE id = ?`,
       data.title ?? existing.title,
       data.logline ?? existing.logline,
       data.genre ?? existing.genre,
       data.visualStyle ?? existing.visualStyle,
       data.aspectRatio ?? existing.aspectRatio,
+      outlineJson,
       ts,
       id,
     );
@@ -782,6 +915,28 @@ export class StudioStore {
     }));
   }
 
+  private normalizeStaging(staging: SceneStagingInput, ts: string): SceneStaging {
+    const placements = (staging.placements ?? []).map((placement) => ({
+      ...placement,
+      id: placement.id && placement.id.length > 0 ? placement.id : newId('pos'),
+    }));
+    const normalized: SceneStaging = {
+      placements,
+      blockingText: '',
+    };
+    if (typeof staging.roomLabel === 'string' && staging.roomLabel.length > 0) {
+      normalized.roomLabel = staging.roomLabel;
+    }
+    if (typeof staging.widthRatio === 'number') normalized.widthRatio = staging.widthRatio;
+    if (typeof staging.heightRatio === 'number') normalized.heightRatio = staging.heightRatio;
+    const explicitText = typeof staging.blockingText === 'string' ? staging.blockingText.trim() : '';
+    normalized.blockingText = explicitText
+      ? (staging.blockingText ?? '')
+      : buildStagingBlockingText({ ...staging, placements, blockingText: staging.blockingText ?? '' });
+    normalized.updatedAt = staging.updatedAt || ts;
+    return normalized;
+  }
+
   createScene(episodeId: string, data: CreateSceneData, actorName: string): ScriptScene {
     const ts = nowIso();
     const id = newId('scn');
@@ -789,9 +944,10 @@ export class StudioStore {
     const orderIndex =
       data.orderIndex ?? (siblings.reduce((max, scene) => Math.max(max, scene.orderIndex), -1) + 1);
     const lines = this.normalizeDialogueLines(data.dialogueLines);
+    const staging = data.staging ? this.normalizeStaging(data.staging, ts) : null;
     this.db.run(
-      `INSERT INTO scenes (id, episode_id, order_index, heading, location, time_of_day, action, dialogue_lines, hook_tag, notes, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO scenes (id, episode_id, order_index, heading, location, time_of_day, action, dialogue_lines, hook_tag, staging, notes, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       episodeId,
       orderIndex,
@@ -801,6 +957,7 @@ export class StudioStore {
       data.action,
       JSON.stringify(lines),
       data.hookTag ?? null,
+      staging ? JSON.stringify(staging) : null,
       data.notes,
       actorName,
       ts,
@@ -817,14 +974,21 @@ export class StudioStore {
         ? this.normalizeDialogueLines(data.dialogueLines)
         : existing.dialogueLines;
     const hookTag = data.hookTag === undefined ? (existing.hookTag ?? null) : data.hookTag;
+    const staging =
+      data.staging === undefined
+        ? (existing.staging ?? null)
+        : data.staging === null
+          ? null
+          : this.normalizeStaging(data.staging, ts);
     this.db.run(
-      `UPDATE scenes SET heading = ?, location = ?, time_of_day = ?, action = ?, dialogue_lines = ?, hook_tag = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE scenes SET heading = ?, location = ?, time_of_day = ?, action = ?, dialogue_lines = ?, hook_tag = ?, staging = ?, notes = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
       data.heading ?? existing.heading,
       data.location ?? existing.location,
       data.timeOfDay ?? existing.timeOfDay,
       data.action ?? existing.action,
       JSON.stringify(lines),
       hookTag,
+      staging ? JSON.stringify(staging) : null,
       data.notes ?? existing.notes,
       actorName,
       ts,
@@ -891,6 +1055,31 @@ export class StudioStore {
     });
   }
 
+  private normalizeReferenceViews(
+    views: AssetReferenceViewInput[],
+    ts: string,
+  ): AssetReferenceView[] {
+    return views
+      .filter((view) => view && typeof view.kind === 'string' && view.kind in REFERENCE_VIEW_DEFAULT_LABELS)
+      .map((view) => {
+        const normalized: AssetReferenceView = {
+          id: view.id && view.id.length > 0 ? view.id : newId('view'),
+          kind: view.kind,
+          label:
+            typeof view.label === 'string' && view.label.trim().length > 0
+              ? view.label
+              : REFERENCE_VIEW_DEFAULT_LABELS[view.kind],
+          imageUrl: typeof view.imageUrl === 'string' ? view.imageUrl : '',
+          updatedAt: view.updatedAt || ts,
+        };
+        if (typeof view.prompt === 'string' && view.prompt.length > 0) {
+          normalized.prompt = view.prompt;
+        }
+        if (typeof view.stale === 'boolean') normalized.stale = view.stale;
+        return normalized;
+      });
+  }
+
   createAsset(projectId: string, data: CreateAssetData, actorName: string): Asset {
     const ts = nowIso();
     const id = newId('ast');
@@ -899,9 +1088,19 @@ export class StudioStore {
       data.consistencySeed && data.consistencySeed.length > 0
         ? data.consistencySeed
         : newId('seed').toUpperCase();
+    const referenceViews = this.normalizeReferenceViews(data.referenceViews ?? [], ts);
+    let referenceImageUrl = data.referenceImageUrl ?? '';
+    const front = referenceViews.find((view) => view.kind === 'front_anchor');
+    if (front) {
+      if (!referenceImageUrl && front.imageUrl) {
+        referenceImageUrl = front.imageUrl;
+      } else if (referenceImageUrl && !front.imageUrl) {
+        front.imageUrl = referenceImageUrl;
+      }
+    }
     this.db.run(
-      `INSERT INTO assets (id, project_id, type, name, summary, appearance_prompt, consistency_seed, voice_profile, reference_image_url, wardrobes, tags, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO assets (id, project_id, type, name, summary, appearance_prompt, consistency_seed, voice_profile, reference_image_url, lock_phrase, reference_views, lighting_variants, wardrobes, tags, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       projectId,
       data.type,
@@ -910,7 +1109,10 @@ export class StudioStore {
       data.appearancePrompt,
       consistencySeed,
       data.voiceProfile,
-      data.referenceImageUrl,
+      referenceImageUrl,
+      data.lockPhrase ?? '',
+      JSON.stringify(referenceViews),
+      JSON.stringify(data.lightingVariants ?? []),
       JSON.stringify(wardrobes),
       JSON.stringify(data.tags),
       actorName,
@@ -934,10 +1136,29 @@ export class StudioStore {
         ? data.consistencySeed || existing.consistencySeed
         : existing.consistencySeed;
     const voiceProfile = data.voiceProfile ?? existing.voiceProfile;
-    const referenceImageUrl = data.referenceImageUrl ?? existing.referenceImageUrl;
     const tags = data.tags ?? existing.tags;
+    const lockPhrase = data.lockPhrase !== undefined ? data.lockPhrase : (existing.lockPhrase ?? '');
+    const lightingVariants =
+      data.lightingVariants !== undefined
+        ? data.lightingVariants
+        : (existing.lightingVariants ?? []);
+    const referenceViews = this.normalizeReferenceViews(
+      data.referenceViews !== undefined
+        ? data.referenceViews
+        : (existing.referenceViews ?? []),
+      ts,
+    );
+    let referenceImageUrl = data.referenceImageUrl ?? existing.referenceImageUrl;
+    const front = referenceViews.find((view) => view.kind === 'front_anchor');
+    if (front) {
+      if (data.referenceImageUrl !== undefined) {
+        front.imageUrl = referenceImageUrl;
+      } else if (front.imageUrl) {
+        referenceImageUrl = front.imageUrl;
+      }
+    }
     this.db.run(
-      `UPDATE assets SET type = ?, name = ?, summary = ?, appearance_prompt = ?, consistency_seed = ?, voice_profile = ?, reference_image_url = ?, wardrobes = ?, tags = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE assets SET type = ?, name = ?, summary = ?, appearance_prompt = ?, consistency_seed = ?, voice_profile = ?, reference_image_url = ?, lock_phrase = ?, reference_views = ?, lighting_variants = ?, wardrobes = ?, tags = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
       type,
       name,
       summary,
@@ -945,6 +1166,9 @@ export class StudioStore {
       consistencySeed,
       voiceProfile,
       referenceImageUrl,
+      lockPhrase,
+      JSON.stringify(referenceViews),
+      JSON.stringify(lightingVariants),
       JSON.stringify(wardrobes),
       JSON.stringify(tags),
       actorName,
@@ -1053,8 +1277,8 @@ export class StudioStore {
     const orderIndex =
       data.orderIndex ?? (siblings.reduce((max, shot) => Math.max(max, shot.orderIndex), -1) + 1);
     this.db.run(
-      `INSERT INTO shots (id, episode_id, scene_id, order_index, title, shot_size, camera_move, duration_sec, transition, visual_prompt, negative_prompt, dialogue, speaker_asset_id, emotion, wardrobe_id, bound_asset_ids, media_history, start_frame_url, end_frame_url, video_url, audio_url, status, assignee_name, assignee_role, version, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, NULL, NULL, NULL, ?, NULL, NULL, 1, ?, ?)`,
+      `INSERT INTO shots (id, episode_id, scene_id, order_index, title, shot_size, camera_move, duration_sec, transition, visual_prompt, negative_prompt, motion_prompt, dialogue, speaker_asset_id, emotion, wardrobe_id, bound_asset_ids, media_history, start_frame_url, end_frame_url, video_url, audio_url, status, assignee_name, assignee_role, version, updated_by, updated_at, group_id, trim_start_sec, trim_end_sec, canvas_x, canvas_y)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, NULL, NULL, NULL, ?, NULL, NULL, 1, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       episodeId,
       data.sceneId ?? null,
@@ -1066,6 +1290,7 @@ export class StudioStore {
       data.transition,
       data.visualPrompt,
       data.negativePrompt,
+      data.motionPrompt ?? '',
       data.dialogue,
       data.speakerAssetId ?? null,
       data.emotion,
@@ -1074,6 +1299,11 @@ export class StudioStore {
       data.status,
       actorName,
       ts,
+      data.groupId ?? null,
+      data.trimStartSec ?? null,
+      data.trimEndSec ?? null,
+      data.canvasX ?? null,
+      data.canvasY ?? null,
     );
     return this.getShot(id)!;
   }
@@ -1103,6 +1333,12 @@ export class StudioStore {
       data.endFrameUrl !== undefined ? data.endFrameUrl : (existing.endFrameUrl ?? null);
     const videoUrl = data.videoUrl !== undefined ? data.videoUrl : (existing.videoUrl ?? null);
     const audioUrl = data.audioUrl !== undefined ? data.audioUrl : (existing.audioUrl ?? null);
+    const groupId = data.groupId !== undefined ? data.groupId : (existing.groupId ?? null);
+    const trimStartSec =
+      data.trimStartSec !== undefined ? data.trimStartSec : (existing.trimStartSec ?? null);
+    const trimEndSec = data.trimEndSec !== undefined ? data.trimEndSec : (existing.trimEndSec ?? null);
+    const canvasX = data.canvasX !== undefined ? data.canvasX : (existing.canvasX ?? null);
+    const canvasY = data.canvasY !== undefined ? data.canvasY : (existing.canvasY ?? null);
     const history = [...(existing.mediaHistory ?? [])];
     const uploadCandidates: Array<[ShotMediaKind, string | null | undefined, string | undefined, string | null | undefined]> = [
       ['start_frame', startFrameUrl, existing.startFrameUrl, data.startFrameUrl],
@@ -1124,7 +1360,7 @@ export class StudioStore {
     }
     const mediaHistory = trimMediaHistory(history);
     this.db.run(
-      `UPDATE shots SET scene_id = ?, order_index = ?, title = ?, shot_size = ?, camera_move = ?, duration_sec = ?, transition = ?, visual_prompt = ?, negative_prompt = ?, dialogue = ?, speaker_asset_id = ?, emotion = ?, wardrobe_id = ?, bound_asset_ids = ?, media_history = ?, start_frame_url = ?, end_frame_url = ?, video_url = ?, audio_url = ?, status = ?, assignee_name = ?, assignee_role = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE shots SET scene_id = ?, order_index = ?, title = ?, shot_size = ?, camera_move = ?, duration_sec = ?, transition = ?, visual_prompt = ?, negative_prompt = ?, motion_prompt = ?, dialogue = ?, speaker_asset_id = ?, emotion = ?, wardrobe_id = ?, bound_asset_ids = ?, media_history = ?, start_frame_url = ?, end_frame_url = ?, video_url = ?, audio_url = ?, status = ?, assignee_name = ?, assignee_role = ?, version = ?, updated_by = ?, updated_at = ?, group_id = ?, trim_start_sec = ?, trim_end_sec = ?, canvas_x = ?, canvas_y = ? WHERE id = ?`,
       sceneId ?? null,
       data.orderIndex ?? existing.orderIndex,
       pickText('title', existing.title),
@@ -1134,6 +1370,7 @@ export class StudioStore {
       pickText('transition', existing.transition),
       pickText('visualPrompt', existing.visualPrompt),
       pickText('negativePrompt', existing.negativePrompt),
+      pickText('motionPrompt', existing.motionPrompt ?? ''),
       pickText('dialogue', existing.dialogue),
       speakerAssetId ?? null,
       pickText('emotion', existing.emotion),
@@ -1150,6 +1387,11 @@ export class StudioStore {
       existing.version + 1,
       actorName,
       ts,
+      groupId || null,
+      trimStartSec,
+      trimEndSec,
+      canvasX,
+      canvasY,
       id,
     );
     return this.getShot(id);
@@ -1463,6 +1705,7 @@ export class StudioStore {
         | 'shotId'
         | 'totalItems'
         | 'completedItems'
+        | 'failedItemIds'
       >
     >,
   ): RenderJob | undefined {
@@ -1479,8 +1722,14 @@ export class StudioStore {
       patch.totalItems !== undefined ? patch.totalItems : (existing.totalItems ?? null);
     const completedItems =
       patch.completedItems !== undefined ? patch.completedItems : (existing.completedItems ?? null);
+    const failedItemIds =
+      patch.failedItemIds !== undefined
+        ? JSON.stringify(patch.failedItemIds)
+        : existing.failedItemIds !== undefined
+          ? JSON.stringify(existing.failedItemIds)
+          : null;
     this.db.run(
-      `UPDATE render_jobs SET status = ?, progress = ?, stage = ?, shot_id = ?, total_items = ?, completed_items = ?, output_url = ?, error = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE render_jobs SET status = ?, progress = ?, stage = ?, shot_id = ?, total_items = ?, completed_items = ?, output_url = ?, error = ?, failed_item_ids = ?, updated_at = ? WHERE id = ?`,
       status,
       progress,
       stage,
@@ -1489,6 +1738,7 @@ export class StudioStore {
       completedItems,
       outputUrl || null,
       error || null,
+      failedItemIds,
       ts,
       id,
     );
@@ -1532,13 +1782,23 @@ export class StudioStore {
 
   mergeSettings(partial: Partial<ProviderSettings>): ProviderSettings {
     const base = DEFAULT_PROVIDER_SETTINGS;
-    return {
+    const merged: ProviderSettings = {
       mode: (partial.mode ?? base.mode) as ProviderMode,
       llm: { ...base.llm, ...(partial.llm ?? {}) },
       image: { ...base.image, ...(partial.image ?? {}) },
       video: { ...base.video, ...(partial.video ?? {}) },
       tts: { ...base.tts, ...(partial.tts ?? {}) },
     };
+    if (partial.agentPrompts !== undefined) {
+      const agentPrompts: NonNullable<ProviderSettings['agentPrompts']> = {};
+      for (const [role, prompt] of Object.entries(partial.agentPrompts)) {
+        if (typeof prompt === 'string') {
+          agentPrompts[role as keyof typeof agentPrompts] = prompt;
+        }
+      }
+      merged.agentPrompts = agentPrompts;
+    }
+    return merged;
   }
 
   saveSettings(settings: ProviderSettings): ProviderSettings {
