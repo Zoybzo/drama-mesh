@@ -21,6 +21,7 @@ import {
   LockOpen,
   MessageSquare,
   Mic,
+  Network,
   Plus,
   Sparkles,
   Table2,
@@ -67,13 +68,15 @@ import {
   shotStatusLabel,
 } from '../lib/ui';
 import BatchDryRunModal from './BatchDryRunModal';
+import InfiniteCanvasView from './InfiniteCanvasView';
 import ShotInspector from './ShotInspector';
 
-type ViewMode = 'grid' | 'table' | 'kanban';
+type ViewMode = 'grid' | 'canvas' | 'table' | 'kanban';
 type StatusFilter = 'all' | ShotStatus;
 
 const VIEWS: Array<{ value: ViewMode; label: string; icon: typeof LayoutGrid }> = [
   { value: 'grid', label: '九宫格', icon: LayoutGrid },
+  { value: 'canvas', label: '无限画布', icon: Network },
   { value: 'table', label: '导演表', icon: Table2 },
   { value: 'kanban', label: '分工看板', icon: Columns3 },
 ];
@@ -123,6 +126,8 @@ export default function StoryboardDesk() {
   const setActiveTab = useStudioStore((state) => state.setActiveTab);
   const createShot = useStudioStore((state) => state.createShot);
   const updateShot = useStudioStore((state) => state.updateShot);
+  const generateShotFrame = useStudioStore((state) => state.generateShotFrame);
+  const generateShotVideo = useStudioStore((state) => state.generateShotVideo);
   const reorderShots = useStudioStore((state) => state.reorderShots);
   const claimShot = useStudioStore((state) => state.claimShot);
   const acquireLock = useStudioStore((state) => state.acquireLock);
@@ -173,6 +178,13 @@ export default function StoryboardDesk() {
     if (!bundle || !episode) return [];
     return bundle.shots
       .filter((shot) => shot.episodeId === episode.id)
+      .sort((a, b) => a.orderIndex - b.orderIndex || a.id.localeCompare(b.id));
+  }, [bundle, episode]);
+
+  const episodeScenes = useMemo(() => {
+    if (!bundle || !episode) return [];
+    return bundle.scenes
+      .filter((scene) => scene.episodeId === episode.id)
       .sort((a, b) => a.orderIndex - b.orderIndex || a.id.localeCompare(b.id));
   }, [bundle, episode]);
 
@@ -316,6 +328,11 @@ export default function StoryboardDesk() {
     setStatusFilter('all');
     setAssigneeFilter('all');
   };
+  const showCanvas =
+    view === 'canvas' &&
+    Boolean(episode) &&
+    episodeShots.length > 0 &&
+    filteredShots.length > 0;
 
   if (!bundle) return null;
 
@@ -1477,7 +1494,14 @@ export default function StoryboardDesk() {
       </div>
 
       {/* Content */}
-      <div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 lg:px-6">
+      <div
+        className={cn(
+          'min-h-0 flex-1',
+          showCanvas
+            ? 'overflow-hidden'
+            : 'overflow-y-auto px-4 py-4 lg:px-6',
+        )}
+      >
         {!episode ? (
           <div className="flex h-full min-h-[360px] items-center justify-center">
             <div className="panel max-w-md p-8 text-center">
@@ -1548,6 +1572,35 @@ export default function StoryboardDesk() {
               </button>
             </div>
           </div>
+        ) : view === 'canvas' ? (
+          <InfiniteCanvasView
+            key={episode.id}
+            episodeTitle={episode.title}
+            scenes={episodeScenes}
+            shots={filteredShots}
+            assets={bundle.assets}
+            locks={locks}
+            selfClientId={identity.clientId}
+            selectedShotId={selectedShotId}
+            shotNumberMap={shotNumberMap}
+            unresolvedPinsByShot={unresolvedPinsByShot}
+            onSelectShot={(shotId) => selectShot(shotId)}
+            onUpdateShotPosition={(shotId, x, y) =>
+              updateShot(shotId, { canvasX: x, canvasY: y }, { silent: true })
+            }
+            onGenerateFrame={(shotId) => generateShotFrame(shotId, 'start')}
+            onGenerateVideo={(shotId) => generateShotVideo(shotId)}
+            onCreateShot={() => setCreateOpen(true)}
+            onArrangeComplete={(count) =>
+              pushToast({
+                tone: 'success',
+                message:
+                  count > 0
+                    ? `已自动整理 ${count} 个分镜节点并同步全剧组`
+                    : '拓扑已是最新，无需调整',
+              })
+            }
+          />
         ) : view === 'grid' ? (
           renderGrid()
         ) : view === 'table' ? (
