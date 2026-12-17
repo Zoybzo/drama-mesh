@@ -1,9 +1,9 @@
 import { createApp } from './app.js';
 
 async function main(): Promise<void> {
-  const port = Number(process.env.PORT ?? 3456);
   const host = process.env.HOST ?? '0.0.0.0';
-  const instance = await createApp({ port, host });
+  // Let createApp parse PORT (including empty/invalid values) via parsePort().
+  const instance = await createApp({ host });
   const started = await instance.start();
 
   const addresses = started.network.addresses;

@@ -45,11 +45,65 @@ export class RoomPinState implements RoomPinProvider {
   }
 }
 
+export const PIN_RATE_WINDOW_MS = 60_000;
+export const PIN_RATE_MAX_FAILURES = 12;
+
+export interface PinRateLimiterOptions {
+  windowMs?: number;
+  maxFailures?: number;
+}
+
+/** Per-IP sliding failure window shared by HTTP PIN gate, verify-pin and WS upgrades. */
+export class PinRateLimiter {
+  readonly windowMs: number;
+  readonly maxFailures: number;
+  private readonly failures = new Map<string, number[]>();
+
+  constructor(options: PinRateLimiterOptions = {}) {
+    this.windowMs = options.windowMs ?? PIN_RATE_WINDOW_MS;
+    this.maxFailures = options.maxFailures ?? PIN_RATE_MAX_FAILURES;
+  }
+
+  private prune(now: number): void {
+    for (const [ip, timestamps] of this.failures) {
+      const alive = timestamps.filter((timestamp) => now - timestamp < this.windowMs);
+      if (alive.length === 0) this.failures.delete(ip);
+      else if (alive.length !== timestamps.length) this.failures.set(ip, alive);
+    }
+  }
+
+  /** Remove expired per-IP buckets so long-lived processes cannot grow unbounded. */
+  pruneExpired(now = Date.now()): void {
+    this.prune(now);
+  }
+
+  /** True when the IP is still below the failure threshold for the current window. */
+  check(ip: string, now = Date.now()): boolean {
+    this.prune(now);
+    const recent = this.failures.get(ip);
+    return !recent || recent.length < this.maxFailures;
+  }
+
+  recordFailure(ip: string, now = Date.now()): number {
+    this.prune(now);
+    const recent = (this.failures.get(ip) ?? []).filter((timestamp) => now - timestamp < this.windowMs);
+    recent.push(now);
+    if (recent.length > this.maxFailures) recent.splice(0, recent.length - this.maxFailures);
+    this.failures.set(ip, recent);
+    return recent.length;
+  }
+
+  reset(ip: string): void {
+    this.failures.delete(ip);
+  }
+}
+
 export interface RouteContext {
   store: StudioStore;
   media: MediaStore;
   hub: CollabHub;
   roomPin: RoomPinProvider;
+  pinRateLimiter: PinRateLimiter;
   exportManager: ExportManager;
   getPort(): number;
   getHost(): string;
@@ -214,13 +268,53 @@ const PIN_EXEMPT: Array<{ method: string; path: string }> = [
   { method: 'POST', path: '/api/network/verify-pin' },
 ];
 
+function stripTrailingSlashes(pathname: string): string {
+  if (!pathname) return '/';
+  let end = pathname.length;
+  while (end > 1 && pathname.charCodeAt(end - 1) === 47) end -= 1;
+  return pathname.slice(0, end) || '/';
+}
+
+/** Normalizes a request path for security checks: lowercase + no trailing slashes. */
+export function normalizePathname(pathname: string): string {
+  return stripTrailingSlashes(pathname || '/').toLowerCase();
+}
+
+interface SourceAddressRequest {
+  headers: Record<string, string | string[] | undefined>;
+  socket: { remoteAddress?: string | null };
+  ip?: string;
+}
+
+export function normalizeSourceIp(value: string | null | undefined): string {
+  return (value ?? '').trim().replace(/^::ffff:/, '');
+}
+
+export function requestSourceIp(req: SourceAddressRequest): string {
+  let raw: string | undefined;
+  if (process.env.DRAMA_MESH_TRUST_PROXY === '1') {
+    const forwarded = req.headers['x-forwarded-for'];
+    const header = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+    raw = header?.split(',')[0];
+  }
+  return normalizeSourceIp(raw ?? req.socket.remoteAddress) || '127.0.0.1';
+}
+
+export function isLoopbackRequest(req: SourceAddressRequest): boolean {
+  const candidates = [req.socket.remoteAddress, req.ip].map(normalizeSourceIp);
+  return candidates.some((value) => value === '127.0.0.1' || value === '::1');
+}
+
 function isPinExempt(method: string, path: string): boolean {
   const m = method.toUpperCase();
-  const p = path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path;
+  const p = normalizePathname(path);
   return PIN_EXEMPT.some((item) => item.method === m && item.path === p);
 }
 
-export function createPinMiddleware(roomPin: RoomPinProvider): RequestHandler {
+export function createPinMiddleware(
+  roomPin: RoomPinProvider,
+  pinRateLimiter: PinRateLimiter = new PinRateLimiter(),
+): RequestHandler {
   return (req: Request, res: Response, next: NextFunction) => {
     if (req.method === 'OPTIONS') {
       next();
@@ -236,7 +330,7 @@ export function createPinMiddleware(roomPin: RoomPinProvider): RequestHandler {
     }
     // Static frontend assets (and the SPA shell) stay reachable so users can
     // enter the room PIN in the UI; API + media namespaces require the PIN.
-    const pathname = req.path;
+    const pathname = normalizePathname(req.path);
     const gated =
       pathname === '/api' ||
       pathname.startsWith('/api/') ||
@@ -246,47 +340,71 @@ export function createPinMiddleware(roomPin: RoomPinProvider): RequestHandler {
       next();
       return;
     }
+    const sourceIp = requestSourceIp(req);
+    if (!pinRateLimiter.check(sourceIp)) {
+      res.status(429).json({ error: 'PIN 尝试次数过多，请稍后再试', code: 'TOO_MANY_ATTEMPTS' });
+      return;
+    }
     const headerPin = req.header('x-room-pin');
     const queryPin = queryString(req.query.pin);
     const candidate = headerPin && headerPin.trim() ? headerPin.trim() : (queryPin ?? '').trim();
     if (roomPin.verify(candidate)) {
+      pinRateLimiter.reset(sourceIp);
       next();
       return;
     }
+    pinRateLimiter.recordFailure(sourceIp);
     res.status(401).json({ error: 'Room PIN required', code: 'PIN_REQUIRED' });
   };
 }
 
 /** Applies PIN gate only to API + media namespaces; static SPA assets stay public. */
-export const pinGateMiddleware = (roomPin: RoomPinProvider): RequestHandler =>
-  createPinMiddleware(roomPin);
+export const pinGateMiddleware = (
+  roomPin: RoomPinProvider,
+  pinRateLimiter: PinRateLimiter = new PinRateLimiter(),
+): RequestHandler => createPinMiddleware(roomPin, pinRateLimiter);
 
-const LOCKABLE_ROUTE = /^\/api\/(scenes|assets|shots)\/([^/]+)$/;
+const LOCKABLE_ROUTE = /^\/api\/(scenes|assets|shots)\/([^/]+)$/i;
+const LOCKABLE_SHOT_POST_ROUTE = /^\/api\/shots\/([^/]+)\/(claim|generate-frame|generate-video|generate-audio|takes\/select|extract-last-frame)$/i;
+const LOCKABLE_ASSET_POST_ROUTE = /^\/api\/assets\/([^/]+)\/(generate-image|generate-view)$/i;
 const LOCK_ROUTE_ENTITY: Record<string, 'scene' | 'asset' | 'shot'> = {
   scenes: 'scene',
   assets: 'asset',
   shots: 'shot',
 };
 
+function matchSoftLockTarget(
+  method: string,
+  requestPath: string,
+): { entityType: 'scene' | 'asset' | 'shot'; entityId: string } | null {
+  const path = stripTrailingSlashes(requestPath);
+  if (method === 'POST') {
+    const shotMatch = LOCKABLE_SHOT_POST_ROUTE.exec(path);
+    if (shotMatch?.[1]) return { entityType: 'shot', entityId: shotMatch[1] };
+    const assetMatch = LOCKABLE_ASSET_POST_ROUTE.exec(path);
+    if (assetMatch?.[1]) return { entityType: 'asset', entityId: assetMatch[1] };
+    return null;
+  }
+  if (method !== 'PUT' && method !== 'PATCH' && method !== 'DELETE') return null;
+  const match = LOCKABLE_ROUTE.exec(path);
+  if (!match) return null;
+  const entityType = LOCK_ROUTE_ENTITY[(match[1] ?? '').toLowerCase()];
+  const entityId = match[2] ?? '';
+  if (!entityType || !entityId) return null;
+  return { entityType, entityId };
+}
+
 /** Enforces hub soft locks on mutating REST routes across clients/tabs. */
 export function createSoftLockMiddleware(hub: CollabHub): RequestHandler {
   return (req: Request, _res: Response, next: NextFunction) => {
     const method = req.method.toUpperCase();
-    if (method !== 'PATCH' && method !== 'DELETE') {
+    const target = matchSoftLockTarget(method, req.path);
+    if (!target) {
       next();
       return;
     }
-    const match = LOCKABLE_ROUTE.exec(req.path);
-    if (!match) {
-      next();
-      return;
-    }
-    const entityType = LOCK_ROUTE_ENTITY[match[1] ?? ''];
-    let entityId = match[2] ?? '';
-    if (!entityType || !entityId) {
-      next();
-      return;
-    }
+    const { entityType } = target;
+    let entityId = target.entityId;
     try {
       entityId = decodeURIComponent(entityId);
     } catch {
@@ -317,7 +435,8 @@ export function createSoftLockMiddleware(hub: CollabHub): RequestHandler {
 /* -------------------------------------------------------------------------- */
 
 export const notFoundHandler: RequestHandler = (req, res) => {
-  if (req.path.startsWith('/api/')) {
+  const pathname = normalizePathname(req.path);
+  if (pathname === '/api' || pathname.startsWith('/api/')) {
     res.status(404).json({ error: `未找到接口: ${req.method} ${req.path}`, code: 'NOT_FOUND' });
     return;
   }

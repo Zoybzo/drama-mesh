@@ -1,4 +1,4 @@
-import { Router, type Request } from 'express';
+import { Router } from 'express';
 import {
   roomPinSchema,
   verifyRoomPinSchema,
@@ -8,29 +8,7 @@ import {
 } from '@drama-mesh/shared';
 import { buildNetworkInfo } from '../collab/network.js';
 import { nowIso } from '../lib/common.js';
-import { getActor, parseBody, type RouteContext } from './context.js';
-
-const VERIFY_WINDOW_MS = 60_000;
-const MAX_VERIFY_FAILURES = 12;
-
-function normalizeIp(value: string | undefined): string {
-  return (value ?? '').trim().replace(/^::ffff:/, '');
-}
-
-function requestSourceIp(req: Request): string {
-  let raw: string | undefined;
-  if (process.env.DRAMA_MESH_TRUST_PROXY === '1') {
-    const forwarded = req.headers['x-forwarded-for'];
-    const header = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    raw = header?.split(',')[0];
-  }
-  return normalizeIp(raw ?? req.socket.remoteAddress) || '127.0.0.1';
-}
-
-function isLoopbackRequest(req: Request): boolean {
-  const candidates = [req.socket.remoteAddress, req.ip].map(normalizeIp);
-  return candidates.some((value) => value === '127.0.0.1' || value === '::1');
-}
+import { isLoopbackRequest, parseBody, requestSourceIp, type RouteContext } from './context.js';
 
 function collectReferencedMediaUrls(ctx: RouteContext): Set<string> {
   const urls = new Set<string>();
@@ -105,7 +83,6 @@ function collectReferencedMediaUrls(ctx: RouteContext): Set<string> {
 
 export function createSystemRouter(ctx: RouteContext): Router {
   const router = Router();
-  const verifyFailures = new Map<string, number[]>();
 
   router.get('/api/health', (_req, res) => {
     const body: HealthInfo = {
@@ -125,18 +102,16 @@ export function createSystemRouter(ctx: RouteContext): Router {
   });
 
   router.post('/api/network/pin', (req, res) => {
-    const body = parseBody(roomPinSchema, req);
-    if (!ctx.roomPin.isEnabled() && body.pin) {
-      const actor = getActor(req);
-      if (!isLoopbackRequest(req) && actor.role !== 'director') {
-        res.status(403).json({
-          ok: false,
-          error: '仅本机或导演可以设置房间 PIN',
-          code: 'PIN_SET_FORBIDDEN',
-        });
-        return;
-      }
+    if (!isLoopbackRequest(req)) {
+      res.status(403).json({
+        ok: false,
+        error: '仅本机可以设置或修改房间 PIN',
+        code: 'PIN_LOOPBACK_ONLY',
+      });
+      return;
     }
+    const body = parseBody(roomPinSchema, req);
+    const previousPin = ctx.roomPin.getPin();
     ctx.roomPin.setPin(body.pin ?? null);
     try {
       if (body.pin) {
@@ -152,15 +127,16 @@ export function createSystemRouter(ctx: RouteContext): Router {
     } catch {
       // Persistence is best-effort; the in-memory gate is already updated.
     }
+    const activePin = ctx.roomPin.getPin();
+    if (activePin !== null && activePin !== previousPin) {
+      ctx.hub.disconnectAllForPinChange();
+    }
     res.json({ ok: true, roomPinEnabled: ctx.roomPin.isEnabled() });
   });
 
   router.post('/api/network/verify-pin', (req, res) => {
-    const now = Date.now();
     const sourceIp = requestSourceIp(req);
-    const recent = (verifyFailures.get(sourceIp) ?? []).filter((timestamp) => now - timestamp < VERIFY_WINDOW_MS);
-    if (recent.length >= MAX_VERIFY_FAILURES) {
-      verifyFailures.set(sourceIp, recent);
+    if (!ctx.pinRateLimiter.check(sourceIp)) {
       res.status(429).json({
         ok: false,
         error: 'PIN 尝试次数过多，请稍后再试',
@@ -170,18 +146,11 @@ export function createSystemRouter(ctx: RouteContext): Router {
     }
     const body = parseBody(verifyRoomPinSchema, req);
     if (!ctx.roomPin.isEnabled() || ctx.roomPin.verify(body.pin)) {
+      ctx.pinRateLimiter.reset(sourceIp);
       res.json({ ok: true });
       return;
     }
-    recent.push(now);
-    verifyFailures.set(sourceIp, recent);
-    if (verifyFailures.size > 1000) {
-      for (const [ip, timestamps] of verifyFailures) {
-        const alive = timestamps.filter((timestamp) => now - timestamp < VERIFY_WINDOW_MS);
-        if (alive.length === 0) verifyFailures.delete(ip);
-        else verifyFailures.set(ip, alive);
-      }
-    }
+    ctx.pinRateLimiter.recordFailure(sourceIp);
     res.status(401).json({ ok: false, error: 'PIN 码错误' });
   });
 

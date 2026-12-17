@@ -16,12 +16,14 @@ import { MediaStore } from './lib/media.js';
 import { createAiRouter } from './routes/ai.js';
 import { createAssetsRouter } from './routes/assets.js';
 import {
+  PinRateLimiter,
   RoomPinState,
   actorMiddleware,
   createPinMiddleware,
   createSoftLockMiddleware,
   errorHandler,
   isAllowedLanOrigin,
+  normalizePathname,
   notFoundHandler,
   type RouteContext,
 } from './routes/context.js';
@@ -70,6 +72,7 @@ export interface DramaMeshApp {
   media: MediaStore;
   hub: CollabHub;
   roomPin: RoomPinState;
+  pinRateLimiter: PinRateLimiter;
   exportManager: ExportManager;
   ffmpegAvailable: boolean;
   webDistDir: string;
@@ -102,12 +105,14 @@ function parsePort(raw: string | undefined): number {
 }
 
 function isReservedPath(pathname: string): boolean {
+  const normalized = normalizePathname(pathname);
   return (
-    pathname === '/api' ||
-    pathname.startsWith('/api/') ||
-    pathname === '/media' ||
-    pathname.startsWith('/media/') ||
-    pathname === '/ws'
+    normalized === '/api' ||
+    normalized.startsWith('/api/') ||
+    normalized === '/media' ||
+    normalized.startsWith('/media/') ||
+    normalized === '/ws' ||
+    normalized.startsWith('/ws/')
   );
 }
 
@@ -124,9 +129,11 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
   const store = new StudioStore(db);
   store.markPendingJobsAfterRestart();
   const media = new MediaStore(mediaDir);
+  const pinRateLimiter = new PinRateLimiter();
   const hub = new CollabHub(store, {
     lockTtlMs: options.lockTtlMs,
     heartbeatMs: options.heartbeatMs,
+    pinRateLimiter,
   });
   const persistedPin = loadPersistedPin(db);
   const roomPin = new RoomPinState(persistedPin);
@@ -154,6 +161,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
     media,
     hub,
     roomPin,
+    pinRateLimiter,
     exportManager,
     version: SERVER_VERSION,
     getPort: () => boundPort,
@@ -182,7 +190,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
   );
   app.use(express.json({ limit: '8mb' }));
   app.use(actorMiddleware);
-  app.use(createPinMiddleware(roomPin));
+  app.use(createPinMiddleware(roomPin, pinRateLimiter));
   app.use(createSoftLockMiddleware(hub));
 
   // API routers (all reuse shared Zod schemas via parseBody).
@@ -292,6 +300,7 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
     media,
     hub,
     roomPin,
+    pinRateLimiter,
     exportManager,
     ffmpegAvailable,
     webDistDir,
