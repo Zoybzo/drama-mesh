@@ -44,9 +44,31 @@ export const STUDIO_TAB_VALUES = [
 ] as const;
 export const ENTITY_TYPE_VALUES = ['scene', 'shot', 'asset'] as const;
 export const FRAME_TARGET_VALUES = ['start', 'end'] as const;
-export const RENDER_JOB_TYPE_VALUES = ['episode_mp4', 'shot_video'] as const;
+export const RENDER_JOB_TYPE_VALUES = [
+  'episode_mp4',
+  'shot_video',
+  'batch_frames',
+  'batch_videos',
+  'batch_audio',
+  'batch_assets',
+] as const;
 export const RENDER_JOB_STATUS_VALUES = ['queued', 'running', 'completed', 'failed'] as const;
 export const PROVIDER_MODE_VALUES = ['local_studio', 'hybrid'] as const;
+export const SHOT_MEDIA_KIND_VALUES = ['start_frame', 'end_frame', 'video', 'audio'] as const;
+export const EXPORT_RESOLUTION_VALUES = ['720p', '1080p'] as const;
+export const EXPORT_FPS_VALUES = [25, 30] as const;
+export const AUDIO_OVERFLOW_POLICY_VALUES = ['extend', 'trim'] as const;
+export const TRANSITION_VALUES = [
+  'cut',
+  'fade',
+  'dissolve',
+  'wipe',
+  'whip_pan',
+  'match_cut',
+  'zoom',
+] as const;
+export const VIDEO_ASYNC_MODE_VALUES = ['auto', 'sync', 'async'] as const;
+export const BATCH_SHOT_TARGET_VALUES = ['start_frame', 'end_frame', 'video', 'audio'] as const;
 
 export type StudioRole = (typeof STUDIO_ROLE_VALUES)[number];
 export type AspectRatio = (typeof ASPECT_RATIO_VALUES)[number];
@@ -60,6 +82,13 @@ export type FrameTarget = (typeof FRAME_TARGET_VALUES)[number];
 export type RenderJobType = (typeof RENDER_JOB_TYPE_VALUES)[number];
 export type RenderJobStatus = (typeof RENDER_JOB_STATUS_VALUES)[number];
 export type ProviderMode = (typeof PROVIDER_MODE_VALUES)[number];
+export type ShotMediaKind = (typeof SHOT_MEDIA_KIND_VALUES)[number];
+export type ExportResolution = (typeof EXPORT_RESOLUTION_VALUES)[number];
+export type ExportFps = (typeof EXPORT_FPS_VALUES)[number];
+export type AudioOverflowPolicy = (typeof AUDIO_OVERFLOW_POLICY_VALUES)[number];
+export type TransitionType = (typeof TRANSITION_VALUES)[number];
+export type VideoAsyncMode = (typeof VIDEO_ASYNC_MODE_VALUES)[number];
+export type BatchShotTarget = (typeof BATCH_SHOT_TARGET_VALUES)[number];
 
 /* -------------------------------------------------------------------------- */
 /* Display metadata constants                                                  */
@@ -131,6 +160,16 @@ export const ASSET_TYPES: readonly EnumOption<AssetType>[] = [
   { value: 'character', label: '角色', labelEn: 'Character' },
   { value: 'scene', label: '场景', labelEn: 'Scene' },
   { value: 'prop', label: '道具', labelEn: 'Prop' },
+];
+
+export const TRANSITIONS: readonly EnumOption<TransitionType>[] = [
+  { value: 'cut', label: '硬切', labelEn: 'Cut' },
+  { value: 'fade', label: '淡入淡出', labelEn: 'Fade' },
+  { value: 'dissolve', label: '叠化', labelEn: 'Dissolve' },
+  { value: 'wipe', label: '划像', labelEn: 'Wipe' },
+  { value: 'whip_pan', label: '甩镜转场', labelEn: 'Whip Pan' },
+  { value: 'match_cut', label: '匹配剪辑', labelEn: 'Match Cut' },
+  { value: 'zoom', label: '变焦转场', labelEn: 'Zoom' },
 ];
 
 export const ASPECT_RATIOS: readonly EnumOption<AspectRatio>[] = [
@@ -231,6 +270,8 @@ export interface Episode {
   synopsis: string;
   orderIndex: number;
   bgmVolume: number;
+  bgmUrl?: string;
+  bgmName?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -296,6 +337,8 @@ export interface Shot {
   speakerAssetId?: string;
   emotion: string;
   boundAssetIds: string[];
+  wardrobeId?: string;
+  mediaHistory?: ShotMediaTake[];
   startFrameUrl?: string;
   endFrameUrl?: string;
   videoUrl?: string;
@@ -344,6 +387,7 @@ export interface ChatMessage {
   actorColor: string;
   content: string;
   shotRefId?: string;
+  clientId?: string;
   createdAt: string;
 }
 
@@ -383,8 +427,30 @@ export interface RenderJob {
   stage: string;
   outputUrl?: string;
   error?: string;
+  shotId?: string;
+  totalItems?: number;
+  completedItems?: number;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface ShotMediaTake {
+  id: string;
+  kind: ShotMediaKind;
+  url: string;
+  engine?: string;
+  prompt?: string;
+  createdAt: string;
+  createdBy?: string;
+}
+
+export interface ExportMp4Options {
+  resolution?: ExportResolution;
+  fps?: ExportFps;
+  burnSubtitles?: boolean;
+  includeBgm?: boolean;
+  bgmDucking?: boolean;
+  audioOverflow?: AudioOverflowPolicy;
 }
 
 export interface ProviderEndpointConfig {
@@ -392,6 +458,11 @@ export interface ProviderEndpointConfig {
   baseUrl: string;
   apiKey: string;
   model: string;
+}
+
+export interface VideoProviderConfig extends ProviderEndpointConfig {
+  asyncMode?: VideoAsyncMode;
+  pollPath?: string;
 }
 
 export interface TtsProviderConfig extends ProviderEndpointConfig {
@@ -402,7 +473,7 @@ export interface ProviderSettings {
   mode: ProviderMode;
   llm: ProviderEndpointConfig;
   image: ProviderEndpointConfig;
-  video: ProviderEndpointConfig;
+  video: VideoProviderConfig;
   tts: TtsProviderConfig;
 }
 
@@ -468,6 +539,11 @@ export interface PublicProviderEndpointConfig {
   hasApiKey: boolean;
 }
 
+export interface PublicVideoProviderConfig extends PublicProviderEndpointConfig {
+  asyncMode?: VideoAsyncMode;
+  pollPath?: string;
+}
+
 export interface PublicTtsProviderConfig extends PublicProviderEndpointConfig {
   defaultVoice: string;
 }
@@ -476,7 +552,7 @@ export interface ProviderSettingsPublic {
   mode: ProviderMode;
   llm: PublicProviderEndpointConfig;
   image: PublicProviderEndpointConfig;
-  video: PublicProviderEndpointConfig;
+  video: PublicVideoProviderConfig;
   tts: PublicTtsProviderConfig;
 }
 

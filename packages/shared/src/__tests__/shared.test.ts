@@ -1,9 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AUDIO_OVERFLOW_POLICY_VALUES,
+  BATCH_SHOT_TARGET_VALUES,
   COLLAB_COLORS,
+  EXPORT_FPS_VALUES,
+  EXPORT_RESOLUTION_VALUES,
+  RENDER_JOB_TYPE_VALUES,
+  SHOT_MEDIA_KIND_VALUES,
   STUDIO_ROLES,
+  TRANSITIONS,
+  TRANSITION_VALUES,
+  VIDEO_ASYNC_MODE_VALUES,
   aiBreakdownSchema,
   aiPolishScriptSchema,
+  audioOverflowPolicySchema,
+  batchGenerateAssetsSchema,
+  batchGenerateShotsSchema,
+  batchShotTargetSchema,
   claimShotSchema,
   compileShotPrompt,
   createAssetSchema,
@@ -13,15 +26,21 @@ import {
   createSceneSchema,
   createShotSchema,
   dialogueLineSchema,
+  exportFpsSchema,
+  exportMp4Schema,
+  exportResolutionSchema,
   formatSrtTimestamp,
   formatTimecode,
   generateFrameSchema,
   getStudioRoleMeta,
   parseClientWsMessage,
   parseServerWsMessage,
+  presenceJoinMessageSchema,
   providerSettingsInputSchema,
   reorderIdsSchema,
   roomPinSchema,
+  selectShotTakeSchema,
+  shotMediaKindSchema,
   updateAssetSchema,
   updateEpisodeSchema,
   updatePinSchema,
@@ -29,6 +48,8 @@ import {
   updateSceneSchema,
   updateShotSchema,
   verifyRoomPinSchema,
+  videoAsyncModeSchema,
+  videoProviderInputSchema,
   wardrobeItemSchema,
   type Asset,
   type Project,
@@ -628,5 +649,496 @@ describe('WebSocket protocol parsers', () => {
         payload: { ...baseJoin.payload, activeTab: 'settings' },
       }),
     ).toBeNull();
+  });
+});
+
+
+describe('Wave 1 domain contracts & schemas', () => {
+  it('exports expanded render job types and new enum constants with metadata', () => {
+    expect(RENDER_JOB_TYPE_VALUES).toEqual([
+      'episode_mp4',
+      'shot_video',
+      'batch_frames',
+      'batch_videos',
+      'batch_audio',
+      'batch_assets',
+    ]);
+    expect(SHOT_MEDIA_KIND_VALUES).toEqual(['start_frame', 'end_frame', 'video', 'audio']);
+    expect(EXPORT_RESOLUTION_VALUES).toEqual(['720p', '1080p']);
+    expect(EXPORT_FPS_VALUES).toEqual([25, 30]);
+    expect(AUDIO_OVERFLOW_POLICY_VALUES).toEqual(['extend', 'trim']);
+    expect(TRANSITION_VALUES).toEqual([
+      'cut',
+      'fade',
+      'dissolve',
+      'wipe',
+      'whip_pan',
+      'match_cut',
+      'zoom',
+    ]);
+    expect(VIDEO_ASYNC_MODE_VALUES).toEqual(['auto', 'sync', 'async']);
+    expect(BATCH_SHOT_TARGET_VALUES).toEqual(['start_frame', 'end_frame', 'video', 'audio']);
+
+    expect(TRANSITIONS).toHaveLength(TRANSITION_VALUES.length);
+    for (const transition of TRANSITION_VALUES) {
+      const meta = TRANSITIONS.find((item) => item.value === transition);
+      expect(meta).toBeDefined();
+      expect(meta?.label.length).toBeGreaterThan(0);
+      expect(meta?.labelEn.length).toBeGreaterThan(0);
+    }
+    for (const kind of SHOT_MEDIA_KIND_VALUES) {
+      expect(shotMediaKindSchema.safeParse(kind).success).toBe(true);
+    }
+    expect(shotMediaKindSchema.safeParse('frame').success).toBe(false);
+  });
+
+  it('validates export, batch generation and take selection schemas', () => {
+    const defaults = exportMp4Schema.parse({});
+    expect(defaults).toEqual({
+      resolution: '1080p',
+      fps: 30,
+      burnSubtitles: true,
+      includeBgm: true,
+      bgmDucking: true,
+      audioOverflow: 'extend',
+    });
+    expect(
+      exportMp4Schema.parse({
+        resolution: '720p',
+        fps: 25,
+        burnSubtitles: false,
+        includeBgm: false,
+        bgmDucking: false,
+        audioOverflow: 'trim',
+      }),
+    ).toEqual({
+      resolution: '720p',
+      fps: 25,
+      burnSubtitles: false,
+      includeBgm: false,
+      bgmDucking: false,
+      audioOverflow: 'trim',
+    });
+    expect(exportResolutionSchema.safeParse('4k').success).toBe(false);
+    expect(exportFpsSchema.safeParse(24).success).toBe(false);
+    expect(exportFpsSchema.safeParse(60).success).toBe(false);
+    expect(exportFpsSchema.safeParse('30').success).toBe(false);
+    expect(audioOverflowPolicySchema.safeParse('loop').success).toBe(false);
+    expect(videoAsyncModeSchema.safeParse('websocket').success).toBe(false);
+    expect(batchShotTargetSchema.safeParse('wardrobe').success).toBe(false);
+
+    const shotsDefaults = batchGenerateShotsSchema.parse({ target: 'video' });
+    expect(shotsDefaults).toEqual({ target: 'video', onlyMissing: true });
+    expect(
+      batchGenerateShotsSchema.safeParse({ target: 'start_frame', shotIds: ['shot_1'], onlyMissing: false })
+        .success,
+    ).toBe(true);
+    expect(batchGenerateShotsSchema.safeParse({ target: 'video', shotIds: [''] }).success).toBe(false);
+    expect(
+      batchGenerateShotsSchema.safeParse({
+        target: 'video',
+        shotIds: Array.from({ length: 201 }, (_, index) => `shot_${index}`),
+      }).success,
+    ).toBe(false);
+    expect(batchGenerateShotsSchema.safeParse({}).success).toBe(false);
+
+    expect(batchGenerateAssetsSchema.parse({ assetIds: ['asset_1'] })).toEqual({
+      assetIds: ['asset_1'],
+      onlyMissing: true,
+    });
+    expect(
+      batchGenerateAssetsSchema.safeParse({
+        assetIds: Array.from({ length: 201 }, (_, index) => `asset_${index}`),
+      }).success,
+    ).toBe(false);
+
+    expect(selectShotTakeSchema.parse({ kind: 'video', takeId: 'take_1' })).toEqual({
+      kind: 'video',
+      takeId: 'take_1',
+    });
+    expect(selectShotTakeSchema.safeParse({ kind: 'audio', takeId: 'take_2' }).success).toBe(true);
+    expect(selectShotTakeSchema.safeParse({ kind: 'start_frame', takeId: '   ' }).success).toBe(false);
+    expect(selectShotTakeSchema.safeParse({ kind: 'frame', takeId: 'take_1' }).success).toBe(false);
+  });
+
+  it('supports BGM, wardrobe and provider async fields in schemas', () => {
+    const episode = createEpisodeSchema.parse({
+      title: '第1集',
+      bgmUrl: '/media/bgm.mp3',
+      bgmName: '雨夜主题',
+    });
+    expect(episode.bgmUrl).toBe('/media/bgm.mp3');
+    expect(episode.bgmName).toBe('雨夜主题');
+    expect(updateEpisodeSchema.safeParse({ bgmUrl: null }).success).toBe(true);
+    expect(updateEpisodeSchema.safeParse({ bgmName: '新主题' }).success).toBe(true);
+    const bareEpisode = createEpisodeSchema.parse({ title: '第2集' });
+    expect(bareEpisode.bgmUrl).toBeUndefined();
+    expect(bareEpisode.bgmName).toBeUndefined();
+    expect(createEpisodeSchema.safeParse({ title: 'x', bgmName: 123 }).success).toBe(false);
+
+    const parsedShot = createShotSchema.parse({ title: '特写', wardrobeId: 'w1' });
+    expect(parsedShot.wardrobeId).toBe('w1');
+    expect(updateShotSchema.safeParse({ wardrobeId: null }).success).toBe(true);
+
+    const endpoint = videoProviderInputSchema.parse({
+      baseUrl: ' https://video.example/v1 ',
+      pollPath: ' /tasks/{id} ',
+      asyncMode: 'async',
+      clearApiKey: true,
+    });
+    expect(endpoint.baseUrl).toBe('https://video.example/v1');
+    expect(endpoint.pollPath).toBe('/tasks/{id}');
+    expect(endpoint.asyncMode).toBe('async');
+    expect(endpoint.clearApiKey).toBe(true);
+    expect(videoProviderInputSchema.safeParse({ asyncMode: 'poll' }).success).toBe(false);
+
+    const settings = providerSettingsInputSchema.parse({
+      llm: {},
+      image: {},
+      video: {
+        enabled: true,
+        baseUrl: 'https://video.example/v1',
+        apiKey: 'sk-video',
+        model: 'vid-1',
+        asyncMode: 'auto',
+        pollPath: '/status/{id}',
+        clearApiKey: false,
+      },
+      tts: {},
+    });
+    expect(settings.video.asyncMode).toBe('auto');
+    expect(settings.video.pollPath).toBe('/status/{id}');
+    expect(settings.video.clearApiKey).toBe(false);
+    expect(settings.llm.clearApiKey).toBeUndefined();
+    expect(providerSettingsInputSchema.safeParse({ llm: {}, image: {}, video: { asyncMode: 'nope' }, tts: {} }).success).toBe(false);
+  });
+});
+
+describe('Wave 1 WebSocket protocol additions', () => {
+  it('supports project:deleted, error messages and render job batch fields', () => {
+    const deleted = parseServerWsMessage({
+      type: 'project:event',
+      payload: {
+        revision: 9,
+        eventType: 'project:deleted',
+        actor: { name: '导演·老王', role: 'director', color: '#F97316' },
+        payload: { projectId: 'proj_1' },
+        timestamp: '2026-01-01T00:00:10.000Z',
+      },
+    });
+    expect(deleted?.type).toBe('project:event');
+
+    const errorMessage = parseServerWsMessage({
+      type: 'error',
+      payload: { code: 'ROOM_PIN_REQUIRED', message: '需要房间 PIN' },
+    });
+    expect(errorMessage).toEqual({
+      type: 'error',
+      payload: { code: 'ROOM_PIN_REQUIRED', message: '需要房间 PIN' },
+    });
+    expect(parseServerWsMessage({ type: 'error', payload: { code: '', message: 'x' } })).toBeNull();
+    expect(parseServerWsMessage({ type: 'error', payload: { code: 'X' } })).toBeNull();
+
+    const job = parseServerWsMessage({
+      type: 'render:progress',
+      payload: {
+        job: {
+          id: 'job_batch',
+          projectId: 'proj_1',
+          episodeId: 'ep_1',
+          type: 'batch_videos',
+          status: 'running',
+          progress: 50,
+          stage: 'batch',
+          shotId: 'shot_1',
+          totalItems: 4,
+          completedItems: 2,
+          createdAt: '2026-01-01T00:00:08.000Z',
+          updatedAt: '2026-01-01T00:00:09.000Z',
+        },
+      },
+    });
+    expect(job).not.toBeNull();
+    if (job?.type === 'render:progress') {
+      expect(job.payload.job).toMatchObject({
+        type: 'batch_videos',
+        shotId: 'shot_1',
+        totalItems: 4,
+        completedItems: 2,
+      });
+    }
+    expect(
+      parseServerWsMessage({
+        type: 'render:progress',
+        payload: {
+          job: {
+            id: 'job_bad',
+            projectId: 'proj_1',
+            episodeId: 'ep_1',
+            type: 'batch_frames',
+            status: 'running',
+            progress: 0,
+            stage: 'batch',
+            totalItems: -1,
+            createdAt: '2026-01-01T00:00:08.000Z',
+            updatedAt: '2026-01-01T00:00:09.000Z',
+          },
+        },
+      }),
+    ).toBeNull();
+  });
+
+  it('hardens presence:join validation for ids, names and colors', () => {
+    const valid = {
+      type: 'presence:join' as const,
+      payload: {
+        clientId: 'client_1',
+        projectId: 'proj_1',
+        name: '导演·老王',
+        role: 'director' as const,
+        color: '#F97316',
+        activeTab: 'storyboard' as const,
+        activeEpisodeId: 'ep_1',
+      },
+    };
+    expect(presenceJoinMessageSchema.safeParse(valid).success).toBe(true);
+    for (const color of ['#fff', '#A1b2C3', 'teal', 'Crimson']) {
+      expect(
+        presenceJoinMessageSchema.safeParse({
+          ...valid,
+          payload: { ...valid.payload, color },
+        }).success,
+      ).toBe(true);
+    }
+    for (const color of ['#12', '#12345', '#1234567', '#GGGGGG', 'rgb(0,0,0)', 'a', 'x'.repeat(21)]) {
+      expect(
+        presenceJoinMessageSchema.safeParse({
+          ...valid,
+          payload: { ...valid.payload, color },
+        }).success,
+      ).toBe(false);
+    }
+    expect(
+      presenceJoinMessageSchema.safeParse({
+        ...valid,
+        payload: { ...valid.payload, name: '   ' },
+      }).success,
+    ).toBe(false);
+    expect(
+      presenceJoinMessageSchema.safeParse({
+        ...valid,
+        payload: { ...valid.payload, name: 'a'.repeat(61) },
+      }).success,
+    ).toBe(false);
+    expect(
+      presenceJoinMessageSchema.safeParse({
+        ...valid,
+        payload: { ...valid.payload, clientId: 'c'.repeat(121) },
+      }).success,
+    ).toBe(false);
+    expect(
+      parseClientWsMessage({ ...valid, payload: { ...valid.payload, color: 'not a color!' } }),
+    ).toBeNull();
+  });
+
+  it('decodes ArrayBuffer, DataView and chunked Uint8Array / Buffer payloads', () => {
+    const pingJson = JSON.stringify({ type: 'sync:ping', payload: { ts: 42 } });
+    const pingBytes = new TextEncoder().encode(pingJson);
+    const pingBuffer = pingBytes.buffer.slice(
+      pingBytes.byteOffset,
+      pingBytes.byteOffset + pingBytes.byteLength,
+    ) as ArrayBuffer;
+
+    expect(parseClientWsMessage(pingBuffer)).toEqual({ type: 'sync:ping', payload: { ts: 42 } });
+    expect(parseClientWsMessage(new DataView(pingBuffer))).toEqual({
+      type: 'sync:ping',
+      payload: { ts: 42 },
+    });
+
+    const chunks = [
+      pingBytes.slice(0, 9),
+      pingBytes.slice(9, 17),
+      pingBytes.slice(17),
+    ];
+    expect(parseClientWsMessage(chunks)).toEqual({ type: 'sync:ping', payload: { ts: 42 } });
+    expect(
+      parseClientWsMessage([Buffer.from(chunks[0]!), Buffer.from(chunks[1]!), Buffer.from(chunks[2]!)]),
+    ).toEqual({ type: 'sync:ping', payload: { ts: 42 } });
+
+    const serverJson = JSON.stringify({
+      type: 'error',
+      payload: { code: 'RATE_LIMITED', message: '慢一点' },
+    });
+    const serverBytes = new TextEncoder().encode(serverJson);
+    expect(parseServerWsMessage([serverBytes.slice(0, 7), serverBytes.slice(7)])).toEqual({
+      type: 'error',
+      payload: { code: 'RATE_LIMITED', message: '慢一点' },
+    });
+    expect(parseClientWsMessage(new TextEncoder().encode('{bad'))).toBeNull();
+    expect(parseClientWsMessage(new Uint8Array(0))).toBeNull();
+  });
+});
+
+describe('Wave 1 prompt compiler upgrades', () => {
+  it('respects strictBoundIds when no assets are explicitly bound', () => {
+    const result = compileShotPrompt({
+      project,
+      shot: { ...shot, boundAssetIds: [], speakerAssetId: undefined },
+      boundAssets: assets,
+      strictBoundIds: true,
+    });
+    expect(result.anchorAssets).toEqual([]);
+    expect(result.referenceImageUrls).toEqual([]);
+    expect(result.fullPrompt).toContain('ANCHORS: none bound');
+    expect(result.fullPrompt).not.toContain('@林晚');
+    expect(result.fullPrompt).not.toContain('sharp bob hair');
+    expect(result.fullPrompt).not.toContain('@无关道具');
+    expect(result.generationPrompt).not.toContain('林晚');
+    expect(result.generationPrompt).not.toContain('无关道具');
+    expect(result.continuityNotes.some((note) => note.includes('No bound assets'))).toBe(true);
+  });
+
+  it('splits negativePrompt on ASCII, full-width Chinese commas and enumeration commas', () => {
+    const result = compileShotPrompt({
+      project,
+      shot: {
+        ...shot,
+        negativePrompt: '多余的手，模糊画质、text errors，模糊画质, extra limbs、多余的手',
+      },
+      boundAssets: assets,
+    });
+    const items = result.negativePrompt.split(', ').map((item) => item.toLowerCase());
+    expect(items.filter((item) => item === '模糊画质')).toHaveLength(1);
+    expect(items.filter((item) => item === '多余的手')).toHaveLength(1);
+    expect(items.filter((item) => item === 'text errors')).toHaveLength(1);
+    expect(items.filter((item) => item === 'extra limbs')).toHaveLength(1);
+  });
+
+  it('distinguishes start and end frame targets', () => {
+    const start = compileShotPrompt({ project, shot, boundAssets: assets });
+    const end = compileShotPrompt({ project, shot, boundAssets: assets, frameTarget: 'end' });
+    expect(start.fullPrompt).toContain('FRAME TARGET: start');
+    expect(start.fullPrompt).toContain('首帧');
+    expect(start.generationPrompt).toContain('Start frame');
+    expect(start.generationPrompt).toContain('首帧');
+    expect(end.fullPrompt).toContain('FRAME TARGET: end');
+    expect(end.fullPrompt).toContain('尾帧');
+    expect(end.fullPrompt).toContain('closing beat');
+    expect(end.generationPrompt).toContain('End frame');
+    expect(end.generationPrompt).toContain('尾帧');
+    expect(end.generationPrompt).toContain('final pose');
+    expect(end.generationPrompt).not.toContain('Start frame');
+  });
+
+  it('injects the selected wardrobe into prompts and notes', () => {
+    const result = compileShotPrompt({
+      project,
+      shot: { ...shot, wardrobeId: 'w1' },
+      boundAssets: assets,
+    });
+    expect(result.fullPrompt).toContain('selectedWardrobe: 雨夜风衣 — 黑色长款风衣');
+    expect(
+      result.continuityNotes.some(
+        (note) => note.includes('selected wardrobe "雨夜风衣"') && note.includes('黑色长款风衣'),
+      ),
+    ).toBe(true);
+    expect(result.generationPrompt).toContain('雨夜风衣');
+    expect(result.generationPrompt).toContain('黑色长款风衣');
+    expect(result.generationPrompt).not.toContain('律所套装');
+    expect(result.fullPrompt).toContain('律所套装');
+  });
+
+  it('builds a clean generationPrompt without internal debug metadata', () => {
+    const result = compileShotPrompt({ project, shot, boundAssets: assets });
+    expect(result.generationPrompt).toContain('cyberpunk-neon-noir');
+    expect(result.generationPrompt).toContain('9:16');
+    expect(result.generationPrompt).toContain('WS');
+    expect(result.generationPrompt).toContain('pan_left');
+    expect(result.generationPrompt).toContain(shot.visualPrompt);
+    expect(result.generationPrompt).toContain('冷峻压迫');
+    expect(result.generationPrompt).toContain('林晚');
+    expect(result.generationPrompt).toContain('sharp bob hair');
+    expect(result.generationPrompt).toContain('雨夜霓虹天台');
+    expect(result.generationPrompt).toContain('cyan and orange neon signage');
+    expect(result.generationPrompt).toContain('契约芯片');
+    expect(result.generationPrompt).toContain('translucent crystalline data chip');
+    expect(result.generationPrompt).not.toContain('# DramaMesh Shot Generation Prompt');
+    expect(result.generationPrompt).not.toContain('CONTINUITY NOTES');
+    expect(result.generationPrompt).not.toContain('consistencySeed');
+    expect(result.generationPrompt).not.toContain('UNSET');
+    expect(result.generationPrompt).not.toContain('referenceImage=locked');
+  });
+
+  it('collects deduplicated reference images with character and wardrobe priority', () => {
+    const richAssets: Asset[] = assets.map((asset) => {
+      if (asset.id === 'asset_lin') {
+        return {
+          ...asset,
+          wardrobes: [
+            {
+              id: 'w1',
+              name: '雨夜风衣',
+              description: '黑色长款风衣',
+              imageUrl: '/media/wardrobe-w1.png',
+            },
+            {
+              id: 'w2',
+              name: '律所套装',
+              description: '深灰西装',
+              imageUrl: '/media/wardrobe-w2.png',
+            },
+          ],
+        };
+      }
+      if (asset.id === 'asset_chip') {
+        return { ...asset, referenceImageUrl: '/media/lin.png' };
+      }
+      if (asset.id === 'asset_roof') {
+        return { ...asset, referenceImageUrl: '/media/roof.png' };
+      }
+      return asset;
+    });
+    const result = compileShotPrompt({
+      project,
+      shot: {
+        ...shot,
+        boundAssetIds: ['asset_chip', 'asset_lin', 'asset_roof'],
+        wardrobeId: 'w1',
+      },
+      boundAssets: richAssets,
+    });
+    expect(result.referenceImageUrls).toEqual([
+      '/media/wardrobe-w1.png',
+      '/media/lin.png',
+      '/media/roof.png',
+    ]);
+    expect(result.referenceImageUrls).not.toContain('/media/wardrobe-w2.png');
+    expect(result.referenceImageUrls).not.toContain('/media/chip.png');
+  });
+
+  it('computes stable positive numeric seeds from consistency seeds or fallback ids', () => {
+    const first = compileShotPrompt({ project, shot, boundAssets: assets });
+    const second = compileShotPrompt({ project, shot, boundAssets: assets });
+    expect(Number.isInteger(first.numericSeed)).toBe(true);
+    expect(first.numericSeed).toBeGreaterThanOrEqual(1);
+    expect(first.numericSeed).toBeLessThanOrEqual(2147483647);
+    expect(second.numericSeed).toBe(first.numericSeed);
+
+    const fallbackShot: Shot = { ...shot, boundAssetIds: [], speakerAssetId: undefined };
+    const fallbackA = compileShotPrompt({
+      project,
+      shot: fallbackShot,
+      boundAssets: [],
+      strictBoundIds: true,
+    });
+    const fallbackB = compileShotPrompt({
+      project: { ...project, id: 'proj_2' },
+      shot: fallbackShot,
+      boundAssets: [],
+      strictBoundIds: true,
+    });
+    expect(fallbackA.numericSeed).toBeGreaterThanOrEqual(1);
+    expect(fallbackA.numericSeed).toBeLessThanOrEqual(2147483647);
+    expect(fallbackA.numericSeed).not.toBe(fallbackB.numericSeed);
   });
 });

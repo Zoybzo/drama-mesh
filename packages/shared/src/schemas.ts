@@ -2,15 +2,22 @@ import { z } from 'zod';
 import {
   ASSET_TYPE_VALUES,
   ASPECT_RATIO_VALUES,
+  AUDIO_OVERFLOW_POLICY_VALUES,
+  BATCH_SHOT_TARGET_VALUES,
   CAMERA_MOVE_VALUES,
   DEFAULT_VISUAL_STYLE,
   ENTITY_TYPE_VALUES,
+  EXPORT_FPS_VALUES,
+  EXPORT_RESOLUTION_VALUES,
   FRAME_TARGET_VALUES,
   PROVIDER_MODE_VALUES,
+  SHOT_MEDIA_KIND_VALUES,
   SHOT_SIZE_VALUES,
   SHOT_STATUS_VALUES,
   STUDIO_ROLE_VALUES,
   STUDIO_TAB_VALUES,
+  TRANSITION_VALUES,
+  VIDEO_ASYNC_MODE_VALUES,
 } from './types.js';
 
 /* -------------------------------------------------------------------------- */
@@ -27,6 +34,13 @@ export const frameTargetSchema = z.enum(FRAME_TARGET_VALUES);
 export const providerModeSchema = z.enum(PROVIDER_MODE_VALUES);
 export const studioTabSchema = z.enum(STUDIO_TAB_VALUES);
 export const entityTypeSchema = z.enum(ENTITY_TYPE_VALUES);
+export const shotMediaKindSchema = z.enum(SHOT_MEDIA_KIND_VALUES);
+export const exportResolutionSchema = z.enum(EXPORT_RESOLUTION_VALUES);
+export const exportFpsSchema = z.union([z.literal(25), z.literal(30)]);
+export const audioOverflowPolicySchema = z.enum(AUDIO_OVERFLOW_POLICY_VALUES);
+export const transitionSchema = z.enum(TRANSITION_VALUES);
+export const videoAsyncModeSchema = z.enum(VIDEO_ASYNC_MODE_VALUES);
+export const batchShotTargetSchema = z.enum(BATCH_SHOT_TARGET_VALUES);
 
 const nonEmptyText = z.string().trim().min(1);
 const optionalText = z.string().trim();
@@ -70,6 +84,8 @@ export const createEpisodeSchema = z.object({
   episodeNumber: z.number().int().min(1).optional(),
   orderIndex: z.number().int().min(0).optional(),
   bgmVolume: z.number().min(0).max(1).default(0.8),
+  bgmUrl: optionalText.nullable().optional(),
+  bgmName: optionalText.nullable().optional(),
 });
 
 export const updateEpisodeSchema = requireAtLeastOneField(
@@ -79,6 +95,8 @@ export const updateEpisodeSchema = requireAtLeastOneField(
     episodeNumber: z.number().int().min(1).optional(),
     orderIndex: z.number().int().min(0).optional(),
     bgmVolume: z.number().min(0).max(1).optional(),
+    bgmUrl: optionalText.nullable().optional(),
+    bgmName: optionalText.nullable().optional(),
   }),
 );
 
@@ -181,6 +199,7 @@ export const createShotSchema = z.object({
   speakerAssetId: nullableId,
   emotion: optionalText.default(''),
   boundAssetIds: z.array(z.string().min(1)).default([]),
+  wardrobeId: nullableId,
   orderIndex: z.number().int().min(0).optional(),
   status: shotStatusSchema.default('draft'),
 });
@@ -199,6 +218,7 @@ export const updateShotSchema = requireAtLeastOneField(
     speakerAssetId: nullableId,
     emotion: optionalText.optional(),
     boundAssetIds: z.array(z.string().min(1)).optional(),
+    wardrobeId: nullableId,
     orderIndex: z.number().int().min(0).optional(),
     status: shotStatusSchema.optional(),
     assigneeName: optionalText.nullable().optional(),
@@ -217,6 +237,31 @@ export const claimShotSchema = z.object({
 
 export const generateFrameSchema = z.object({
   frame: frameTargetSchema.default('start'),
+});
+
+export const selectShotTakeSchema = z.object({
+  kind: shotMediaKindSchema,
+  takeId: nonEmptyText,
+});
+
+export const exportMp4Schema = z.object({
+  resolution: exportResolutionSchema.default('1080p'),
+  fps: exportFpsSchema.default(30),
+  burnSubtitles: z.boolean().default(true),
+  includeBgm: z.boolean().default(true),
+  bgmDucking: z.boolean().default(true),
+  audioOverflow: audioOverflowPolicySchema.default('extend'),
+});
+
+export const batchGenerateShotsSchema = z.object({
+  target: batchShotTargetSchema,
+  shotIds: z.array(z.string().min(1)).max(200).optional(),
+  onlyMissing: z.boolean().default(true),
+});
+
+export const batchGenerateAssetsSchema = z.object({
+  assetIds: z.array(z.string().min(1)).max(200).optional(),
+  onlyMissing: z.boolean().default(true),
 });
 
 /* -------------------------------------------------------------------------- */
@@ -279,6 +324,12 @@ export const providerEndpointInputSchema = z.object({
   baseUrl: z.string().trim().default(''),
   apiKey: z.string().default(''),
   model: z.string().trim().default(''),
+  clearApiKey: z.boolean().optional(),
+});
+
+export const videoProviderInputSchema = providerEndpointInputSchema.extend({
+  asyncMode: videoAsyncModeSchema.optional(),
+  pollPath: z.string().trim().optional(),
 });
 
 export const ttsProviderInputSchema = providerEndpointInputSchema.extend({
@@ -289,7 +340,7 @@ export const providerSettingsInputSchema = z.object({
   mode: providerModeSchema.default('local_studio'),
   llm: providerEndpointInputSchema,
   image: providerEndpointInputSchema,
-  video: providerEndpointInputSchema,
+  video: videoProviderInputSchema,
   tts: ttsProviderInputSchema,
 });
 
@@ -318,6 +369,11 @@ export type AiBreakdownInput = z.infer<typeof aiBreakdownSchema>;
 export type AiPolishScriptInput = z.infer<typeof aiPolishScriptSchema>;
 export type RoomPinInput = z.infer<typeof roomPinSchema>;
 export type VerifyRoomPinInput = z.infer<typeof verifyRoomPinSchema>;
+export type SelectShotTakeInput = z.infer<typeof selectShotTakeSchema>;
+export type ExportMp4Input = z.infer<typeof exportMp4Schema>;
+export type BatchGenerateShotsInput = z.infer<typeof batchGenerateShotsSchema>;
+export type BatchGenerateAssetsInput = z.infer<typeof batchGenerateAssetsSchema>;
 export type ProviderEndpointInput = z.infer<typeof providerEndpointInputSchema>;
+export type VideoProviderInput = z.infer<typeof videoProviderInputSchema>;
 export type TtsProviderInput = z.infer<typeof ttsProviderInputSchema>;
 export type ProviderSettingsInput = z.infer<typeof providerSettingsInputSchema>;

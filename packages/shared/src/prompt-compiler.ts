@@ -2,10 +2,13 @@ import {
   ASPECT_RATIOS,
   CAMERA_MOVES,
   SHOT_SIZES,
+  VISUAL_STYLES,
   type Asset,
   type AssetType,
+  type FrameTarget,
   type Project,
   type Shot,
+  type WardrobeItem,
 } from './types.js';
 
 export interface CompileShotPromptInput {
@@ -13,6 +16,13 @@ export interface CompileShotPromptInput {
   shot: Shot;
   /** Resolved assets (typically all project assets or the shot's bound assets). */
   boundAssets: Asset[];
+  /** Which frame of the shot is being generated. Defaults to `'start'`. */
+  frameTarget?: FrameTarget;
+  /**
+   * When `true`, an empty `shot.boundAssetIds` no longer falls back to every
+   * asset in `boundAssets`. Defaults to `false` to preserve legacy behavior.
+   */
+  strictBoundIds?: boolean;
 }
 
 export interface PromptAnchor {
@@ -30,6 +40,12 @@ export interface CompiledShotPrompt {
   negativePrompt: string;
   anchorAssets: PromptAnchor[];
   continuityNotes: string[];
+  /** Clean natural-language prompt for external image/video generation APIs. */
+  generationPrompt: string;
+  /** Deduplicated non-empty reference image URLs in bound-asset order. */
+  referenceImageUrls: string[];
+  /** Stable positive integer seed in the range `1` to `2147483647`. */
+  numericSeed: number;
 }
 
 const DEFAULT_NEGATIVE_PROMPT = [
@@ -48,6 +64,8 @@ const DEFAULT_NEGATIVE_PROMPT = [
   'over-saturated',
   'jpeg artifacts',
 ] as const;
+
+const MAX_INT32 = 2147483647;
 
 function enumLabel<T extends string>(
   options: readonly { value: T; label: string; labelEn: string }[],
@@ -75,13 +93,52 @@ function describeAsset(asset: Asset): string {
   return appearance || summary || `${asset.name} (no appearance description provided)`;
 }
 
+function frameTargetMeta(frameTarget: FrameTarget): {
+  label: string;
+  focus: string;
+  generation: string;
+} {
+  if (frameTarget === 'end') {
+    return {
+      label: '尾帧 / End Frame',
+      focus: 'closing beat — final pose, resolved motion and landing composition',
+      generation:
+        'End frame (尾帧) composition: closing beat with final pose, resolved motion and landing composition.',
+    };
+  }
+  return {
+    label: '首帧 / Start Frame',
+    focus: 'opening beat — establishing pose, composition and motion direction',
+    generation:
+      'Start frame (首帧) composition: opening beat with establishing pose, composition and motion direction.',
+  };
+}
+
+function findSelectedWardrobe(asset: Asset, wardrobeId: string | undefined): WardrobeItem | undefined {
+  const id = clean(wardrobeId);
+  if (!id || asset.type !== 'character') return undefined;
+  return asset.wardrobes.find((item) => item.id === id);
+}
+
+function stableNumericSeed(value: string): number {
+  let hash = 2166136261;
+  for (let index = 0; index < value.length; index += 1) {
+    hash ^= value.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
+  }
+  const unsigned = hash >>> 0;
+  return (unsigned % MAX_INT32) + 1;
+}
+
 /**
  * Compiles a deterministic, production-grade image/video generation prompt for
  * a single shot, weaving in visual style, framing, camera language and every
  * bound `@character` / `@scene` / `@prop` anchor with its consistency seed.
  */
 export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPrompt {
-  const { project, shot, boundAssets } = input;
+  const { project, shot, boundAssets, strictBoundIds = false } = input;
+  const frameTarget: FrameTarget = input.frameTarget ?? 'start';
+  const frameMeta = frameTargetMeta(frameTarget);
 
   const assetsById = new Map(boundAssets.map((asset) => [asset.id, asset] as const));
   const seenIds = new Set<string>();
@@ -99,7 +156,7 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
         missingIds.push(id);
       }
     }
-  } else {
+  } else if (!strictBoundIds) {
     for (const asset of boundAssets) {
       if (seenIds.has(asset.id)) continue;
       seenIds.add(asset.id);
@@ -119,6 +176,35 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
     consistencySeed: clean(asset.consistencySeed),
     hasReferenceImage: Boolean(clean(asset.referenceImageUrl)),
   }));
+
+  const consistencySeeds = selectedAssets
+    .map((asset) => clean(asset.consistencySeed))
+    .filter((seed) => seed.length > 0);
+  const numericSeed = stableNumericSeed(
+    consistencySeeds.length > 0
+      ? consistencySeeds.join('|')
+      : `${project.id}:${shot.id}`,
+  );
+
+  const referenceImageUrls: string[] = [];
+  const seenReferenceUrls = new Set<string>();
+  const pushReferenceUrl = (raw: string | undefined) => {
+    const url = clean(raw);
+    if (!url || seenReferenceUrls.has(url)) return;
+    seenReferenceUrls.add(url);
+    referenceImageUrls.push(url);
+  };
+  const referenceOrder: Asset[] = [
+    ...characters,
+    ...selectedAssets.filter((asset) => asset.type !== 'character'),
+  ];
+  for (const asset of referenceOrder) {
+    if (asset.type === 'character') {
+      const selectedWardrobe = findSelectedWardrobe(asset, shot.wardrobeId);
+      if (selectedWardrobe) pushReferenceUrl(selectedWardrobe.imageUrl);
+    }
+    pushReferenceUrl(asset.referenceImageUrl);
+  }
 
   const aspectLabel = enumLabel(ASPECT_RATIOS, project.aspectRatio);
   const shotSizeLabel = enumLabel(SHOT_SIZES, shot.shotSize);
@@ -143,6 +229,9 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
   lines.push(
     `SHOT: "${shot.title}" | SHOT SIZE: ${shot.shotSize} (${shotSizeLabel}) | CAMERA MOVE: ${shot.cameraMove} (${cameraMoveLabel}) | DURATION: ${shot.durationSec}s | TRANSITION: ${shot.transition}`,
   );
+  lines.push(
+    `FRAME TARGET: ${frameTarget} (${frameMeta.label}) | COMPOSITION FOCUS: ${frameMeta.focus}`,
+  );
   lines.push(`VISUAL BRIEF: ${visualPrompt}`);
 
   if (clean(shot.emotion)) {
@@ -157,6 +246,7 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
     lines.push(`DIALOGUE BEAT: "${clean(shot.dialogue)}"`);
   }
 
+  let selectedWardrobeMatched = false;
   if (characters.length > 0) {
     lines.push('');
     lines.push(`CHARACTER ANCHORS (${characters.length}) - preserve exact identity:`);
@@ -168,8 +258,15 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
         .filter(Boolean)
         .join(', ');
       const wardrobeNote = wardrobeNames ? ` | wardrobeOptions: ${wardrobeNames}` : '';
+      const selectedWardrobe = findSelectedWardrobe(asset, shot.wardrobeId);
+      if (selectedWardrobe) selectedWardrobeMatched = true;
+      const selectedWardrobeName = selectedWardrobe ? clean(selectedWardrobe.name) || 'unnamed look' : '';
+      const selectedWardrobeDesc = selectedWardrobe ? clean(selectedWardrobe.description) : '';
+      const selectedWardrobeNote = selectedWardrobe
+        ? ` | selectedWardrobe: ${selectedWardrobeName}${selectedWardrobeDesc ? ` — ${selectedWardrobeDesc}` : ''}`
+        : '';
       lines.push(
-        `- @${asset.name} [character | consistencySeed=${seed || 'UNSET'}${refFlag}${wardrobeNote}]: ${describeAsset(asset)}`,
+        `- @${asset.name} [character | consistencySeed=${seed || 'UNSET'}${refFlag}${wardrobeNote}${selectedWardrobeNote}]: ${describeAsset(asset)}`,
       );
       if (seed) {
         continuityNotes.push(
@@ -183,6 +280,11 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
       if (clean(asset.referenceImageUrl)) {
         continuityNotes.push(
           `Character @${asset.name}: reference image present — treat it as the identity anchor.`,
+        );
+      }
+      if (selectedWardrobe) {
+        continuityNotes.push(
+          `Character @${asset.name}: selected wardrobe "${selectedWardrobeName}"${selectedWardrobeDesc ? ` — ${selectedWardrobeDesc}` : ''} for this shot.`,
         );
       }
       if (asset.wardrobes.length > 0) {
@@ -231,6 +333,10 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
     lines.push('');
     lines.push('ANCHORS: none bound — render as an environment / insert shot for this project style.');
     continuityNotes.push('No bound assets for this shot; rendering as a style-driven environment/insert frame.');
+  } else if (clean(shot.wardrobeId) && !selectedWardrobeMatched) {
+    continuityNotes.push(
+      `Wardrobe id "${clean(shot.wardrobeId)}" does not match any wardrobe on the selected character assets.`,
+    );
   }
 
   if (missingIds.length > 0) {
@@ -268,7 +374,7 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
   const negativeParts: string[] = [];
   const seenNegative = new Set<string>();
   const pushNegative = (raw: string) => {
-    for (const part of raw.split(',')) {
+    for (const part of raw.split(/[,，、]/)) {
       const value = part.trim();
       if (!value) continue;
       const key = value.toLowerCase();
@@ -288,11 +394,51 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
     pushNegative('vertical framing, portrait crop');
   }
 
+  const generationParts: string[] = [];
+  const stylePreset = VISUAL_STYLES.find((item) => item.value === visualStyleText);
+  const styleDetail = stylePreset
+    ? `${visualStyleText} (${stylePreset.label} / ${stylePreset.labelEn}${stylePreset.description ? ` — ${stylePreset.description}` : ''})`
+    : visualStyleText;
+  generationParts.push(
+    `Cinematic ${genreText} short drama keyframe. Visual style: ${styleDetail}. Aspect ratio: ${project.aspectRatio} (${aspectLabel}).`,
+  );
+  generationParts.push(
+    `Shot "${shot.title}". Shot size: ${shot.shotSize} (${shotSizeLabel}). Camera move: ${shot.cameraMove} (${cameraMoveLabel}). Duration: ${shot.durationSec}s. Transition: ${shot.transition}.`,
+  );
+  generationParts.push(frameMeta.generation);
+  generationParts.push(`Visual description: ${visualPrompt}.`);
+  if (clean(shot.emotion)) {
+    generationParts.push(`Emotional tone: ${clean(shot.emotion)}.`);
+  }
+  for (const asset of characters) {
+    const selectedWardrobe = findSelectedWardrobe(asset, shot.wardrobeId);
+    const selectedWardrobeName = selectedWardrobe ? clean(selectedWardrobe.name) || 'selected look' : '';
+    const selectedWardrobeDesc = selectedWardrobe ? clean(selectedWardrobe.description) : '';
+    const wardrobeText = selectedWardrobe
+      ? ` Currently wearing ${selectedWardrobeName}${selectedWardrobeDesc ? ` — ${selectedWardrobeDesc}` : ''}.`
+      : '';
+    generationParts.push(`Character ${asset.name}: ${describeAsset(asset)}.${wardrobeText}`);
+  }
+  for (const asset of scenes) {
+    generationParts.push(`Scene / environment ${asset.name}: ${describeAsset(asset)}.`);
+  }
+  for (const asset of props) {
+    generationParts.push(`Prop ${asset.name}: ${describeAsset(asset)}.`);
+  }
+  if (selectedAssets.length === 0) {
+    generationParts.push(
+      'No bound character, scene or prop anchors; render as a style-driven environment or insert shot.',
+    );
+  }
+
   return {
     fullPrompt: lines.join('\n'),
     negativePrompt: negativeParts.join(', '),
     anchorAssets,
     continuityNotes,
+    generationPrompt: generationParts.join(' '),
+    referenceImageUrls,
+    numericSeed,
   };
 }
 
