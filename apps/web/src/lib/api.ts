@@ -2,7 +2,10 @@ import type {
   AiBreakdownInput,
   AiPolishScriptInput,
   Asset,
+  BatchGenerateAssetsInput,
+  BatchGenerateShotsInput,
   ClaimShotInput,
+  CompiledShotPrompt,
   CreateAssetInput,
   CreateEpisodeInput,
   CreatePinInput,
@@ -10,6 +13,7 @@ import type {
   CreateSceneInput,
   CreateShotInput,
   Episode,
+  ExportMp4Options,
   FrameTarget,
   HealthInfo,
   NetworkInfo,
@@ -21,6 +25,7 @@ import type {
   RenderJob,
   ReviewPin,
   ScriptScene,
+  SelectShotTakeInput,
   Shot,
   UpdateAssetInput,
   UpdateEpisodeInput,
@@ -55,11 +60,33 @@ export function setPinRequiredHandler(handler: PinRequiredHandler | null): void 
   pinRequiredHandler = handler;
 }
 
+export interface LockConflictInfo {
+  entityType?: string;
+  entityId?: string;
+  holderName?: string;
+  holderRole?: string;
+  holderColor?: string;
+  message: string;
+}
+
+/** Resolves `true` when the request should be replayed with `x-lock-force: 1`. */
+type LockConflictHandler = (info: LockConflictInfo) => Promise<boolean>;
+let lockConflictHandler: LockConflictHandler | null = null;
+
+export function setLockConflictHandler(handler: LockConflictHandler | null): void {
+  lockConflictHandler = handler;
+}
+
+export interface RequestExtraOptions {
+  headers?: Record<string, string>;
+}
+
 interface RequestOptions {
   method?: string;
   body?: unknown;
   headers?: Record<string, string>;
   skipPinHandler?: boolean;
+  skipLockHandler?: boolean;
 }
 
 function extractErrorPayload(payload: unknown): { code?: string; message?: string } {
@@ -84,6 +111,79 @@ function extractErrorPayload(payload: unknown): { code?: string; message?: strin
   }
 
   return { code, message };
+}
+
+function extractLockConflict(payload: unknown, fallbackMessage: string): LockConflictInfo {
+  if (!payload || typeof payload !== 'object') return { message: fallbackMessage };
+  const record = payload as Record<string, unknown>;
+  const details =
+    record.details && typeof record.details === 'object'
+      ? (record.details as Record<string, unknown>)
+      : record;
+  const holderRecord =
+    (details.holder && typeof details.holder === 'object'
+      ? (details.holder as Record<string, unknown>)
+      : undefined) ??
+    (record.lock && typeof record.lock === 'object'
+      ? (record.lock as Record<string, unknown>)
+      : undefined) ??
+    (details.lock && typeof details.lock === 'object'
+      ? (details.lock as Record<string, unknown>)
+      : undefined);
+  const code = (record.error as Record<string, unknown> | undefined)?.code;
+  const lock = record.lock && typeof record.lock === 'object' ? (record.lock as Record<string, unknown>) : undefined;
+  const entityType =
+    typeof details.entityType === 'string'
+      ? details.entityType
+      : typeof record.entityType === 'string'
+        ? record.entityType
+        : undefined;
+  const entityId =
+    typeof details.entityId === 'string'
+      ? details.entityId
+      : typeof record.entityId === 'string'
+        ? record.entityId
+        : undefined;
+  const holderName =
+    typeof holderRecord?.holderName === 'string'
+      ? holderRecord.holderName
+      : typeof holderRecord?.name === 'string'
+        ? holderRecord.name
+        : typeof details.holderName === 'string'
+          ? details.holderName
+          : typeof lock?.holderName === 'string'
+            ? lock.holderName
+            : undefined;
+  const holderRole =
+    typeof holderRecord?.holderRole === 'string'
+      ? holderRecord.holderRole
+      : typeof holderRecord?.role === 'string'
+        ? holderRecord.role
+        : typeof details.holderRole === 'string'
+          ? details.holderRole
+          : typeof lock?.holderRole === 'string'
+            ? lock.holderRole
+            : undefined;
+  const holderColor =
+    typeof holderRecord?.holderColor === 'string'
+      ? holderRecord.holderColor
+      : typeof holderRecord?.color === 'string'
+        ? holderRecord.color
+        : undefined;
+  const message =
+    typeof record.message === 'string' && record.message.trim()
+      ? record.message
+      : typeof code === 'string' && !fallbackMessage
+        ? code
+        : fallbackMessage;
+  return {
+    entityType,
+    entityId,
+    holderName,
+    holderRole,
+    holderColor,
+    message,
+  };
 }
 
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
@@ -144,6 +244,36 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   if (!response.ok) {
     const { code, message } = extractErrorPayload(payload);
     const record = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null;
+    const effectiveCode =
+      code ??
+      (typeof (record?.error as Record<string, unknown> | undefined)?.code === 'string'
+        ? ((record?.error as Record<string, unknown>).code as string)
+        : undefined);
+
+    if (response.status === 423 || effectiveCode === 'ENTITY_LOCKED') {
+      const info = extractLockConflict(payload, message || '该内容正在被其他协作者编辑');
+      const alreadyForced = headers.get('x-lock-force') === '1';
+      if (lockConflictHandler && !options.skipLockHandler && !alreadyForced) {
+        const force = await lockConflictHandler(info);
+        if (force && identity.role === 'director') {
+          return request<T>(path, {
+            ...options,
+            headers: { ...options.headers, 'x-lock-force': '1' },
+            skipLockHandler: true,
+          });
+        }
+      }
+      throw new ApiError(
+        message ||
+          (info.holderName
+            ? `该内容正在被 ${info.holderName} 编辑，请稍后重试或由导演强制接管。`
+            : '该内容正在被其他协作者编辑，请稍后重试。'),
+        response.status,
+        effectiveCode || 'ENTITY_LOCKED',
+        payload,
+      );
+    }
+
     const pinRequired =
       response.status === 401 ||
       code === 'PIN_REQUIRED' ||
@@ -213,141 +343,213 @@ export const api = {
 
   /* ------------------------------- Projects ------------------------------- */
   listProjects: () => request<{ projects: ProjectSummary[] }>('/api/projects'),
-  createProject: (input: CreateProjectInput) =>
+  createProject: (input: CreateProjectInput, extra?: RequestExtraOptions) =>
     request<{ project: Project; bundle: ProjectBundle }>('/api/projects', {
       method: 'POST',
       body: input,
+      headers: extra?.headers,
     }),
   getProject: (projectId: string) => request<ProjectBundle>(`/api/projects/${enc(projectId)}`),
-  updateProject: (projectId: string, input: UpdateProjectInput) =>
+  updateProject: (projectId: string, input: UpdateProjectInput, extra?: RequestExtraOptions) =>
     request<{ project: Project }>(`/api/projects/${enc(projectId)}`, {
       method: 'PATCH',
       body: input,
+      headers: extra?.headers,
     }),
-  deleteProject: (projectId: string) =>
+  deleteProject: (projectId: string, extra?: RequestExtraOptions) =>
     request<{ ok: true; deletedId: string }>(`/api/projects/${enc(projectId)}`, {
       method: 'DELETE',
+      headers: extra?.headers,
     }),
 
   /* ------------------------------- Episodes ------------------------------- */
-  createEpisode: (projectId: string, input: CreateEpisodeInput) =>
+  createEpisode: (projectId: string, input: CreateEpisodeInput, extra?: RequestExtraOptions) =>
     request<{ episode: Episode; revision: number }>(`/api/projects/${enc(projectId)}/episodes`, {
       method: 'POST',
       body: input,
+      headers: extra?.headers,
     }),
-  updateEpisode: (episodeId: string, input: UpdateEpisodeInput) =>
+  updateEpisode: (episodeId: string, input: UpdateEpisodeInput, extra?: RequestExtraOptions) =>
     request<{ episode: Episode; revision: number }>(`/api/episodes/${enc(episodeId)}`, {
       method: 'PATCH',
       body: input,
+      headers: extra?.headers,
     }),
-  deleteEpisode: (episodeId: string) =>
+  deleteEpisode: (episodeId: string, extra?: RequestExtraOptions) =>
     request<{ ok: true; deletedId: string; revision: number }>(`/api/episodes/${enc(episodeId)}`, {
       method: 'DELETE',
+      headers: extra?.headers,
+    }),
+  getEpisodeJobs: (episodeId: string, extra?: RequestExtraOptions) =>
+    request<{ jobs: RenderJob[] }>(`/api/episodes/${enc(episodeId)}/jobs`, {
+      headers: extra?.headers,
     }),
 
   /* ---------------------------- Script scenes ----------------------------- */
-  createScene: (episodeId: string, input: CreateSceneInput) =>
+  createScene: (episodeId: string, input: CreateSceneInput, extra?: RequestExtraOptions) =>
     request<{ scene: ScriptScene; revision: number }>(`/api/episodes/${enc(episodeId)}/scenes`, {
       method: 'POST',
       body: input,
+      headers: extra?.headers,
     }),
-  updateScene: (sceneId: string, input: UpdateSceneInput) =>
+  updateScene: (sceneId: string, input: UpdateSceneInput, extra?: RequestExtraOptions) =>
     request<{ scene: ScriptScene; revision: number }>(`/api/scenes/${enc(sceneId)}`, {
       method: 'PATCH',
       body: input,
+      headers: extra?.headers,
     }),
-  deleteScene: (sceneId: string) =>
+  deleteScene: (sceneId: string, extra?: RequestExtraOptions) =>
     request<{ ok: true; deletedId: string; revision: number }>(`/api/scenes/${enc(sceneId)}`, {
       method: 'DELETE',
+      headers: extra?.headers,
     }),
-  reorderScenes: (episodeId: string, ids: string[]) =>
+  reorderScenes: (episodeId: string, ids: string[], extra?: RequestExtraOptions) =>
     request<{ scenes: ScriptScene[]; revision: number }>(
       `/api/episodes/${enc(episodeId)}/scenes/reorder`,
-      { method: 'POST', body: { ids } },
+      { method: 'POST', body: { ids }, headers: extra?.headers },
     ),
 
   /* -------------------------------- Assets -------------------------------- */
-  createAsset: (projectId: string, input: CreateAssetInput) =>
+  createAsset: (projectId: string, input: CreateAssetInput, extra?: RequestExtraOptions) =>
     request<{ asset: Asset; revision: number }>(`/api/projects/${enc(projectId)}/assets`, {
       method: 'POST',
       body: input,
+      headers: extra?.headers,
     }),
-  updateAsset: (assetId: string, input: UpdateAssetInput) =>
+  updateAsset: (assetId: string, input: UpdateAssetInput, extra?: RequestExtraOptions) =>
     request<{ asset: Asset; revision: number }>(`/api/assets/${enc(assetId)}`, {
       method: 'PATCH',
       body: input,
+      headers: extra?.headers,
     }),
-  deleteAsset: (assetId: string) =>
+  deleteAsset: (assetId: string, extra?: RequestExtraOptions) =>
     request<{ ok: true; deletedId: string; revision: number }>(`/api/assets/${enc(assetId)}`, {
       method: 'DELETE',
+      headers: extra?.headers,
     }),
   generateAssetImage: (assetId: string) =>
-    request<{ asset: Asset; imageUrl: string; revision: number }>(
-      `/api/assets/${enc(assetId)}/generate-image`,
-      { method: 'POST' },
-    ),
+    request<{
+      asset: Asset;
+      imageUrl: string;
+      revision: number;
+      engine?: string;
+      fallbackReason?: string;
+    }>(`/api/assets/${enc(assetId)}/generate-image`, { method: 'POST' }),
+  batchGenerateAssets: (
+    projectId: string,
+    input: BatchGenerateAssetsInput,
+    extra?: RequestExtraOptions,
+  ) =>
+    request<{ job: RenderJob }>(`/api/projects/${enc(projectId)}/assets/batch-generate`, {
+      method: 'POST',
+      body: input,
+      headers: extra?.headers,
+    }),
 
   /* --------------------------------- Shots -------------------------------- */
-  createShot: (episodeId: string, input: CreateShotInput) =>
+  createShot: (episodeId: string, input: CreateShotInput, extra?: RequestExtraOptions) =>
     request<{ shot: Shot; revision: number }>(`/api/episodes/${enc(episodeId)}/shots`, {
       method: 'POST',
       body: input,
+      headers: extra?.headers,
     }),
-  updateShot: (shotId: string, input: UpdateShotInput) =>
+  updateShot: (shotId: string, input: UpdateShotInput, extra?: RequestExtraOptions) =>
     request<{ shot: Shot; revision: number }>(`/api/shots/${enc(shotId)}`, {
       method: 'PATCH',
       body: input,
+      headers: extra?.headers,
     }),
-  deleteShot: (shotId: string) =>
+  deleteShot: (shotId: string, extra?: RequestExtraOptions) =>
     request<{ ok: true; deletedId: string; revision: number }>(`/api/shots/${enc(shotId)}`, {
       method: 'DELETE',
+      headers: extra?.headers,
     }),
-  reorderShots: (episodeId: string, ids: string[]) =>
+  reorderShots: (episodeId: string, ids: string[], extra?: RequestExtraOptions) =>
     request<{ shots: Shot[]; revision: number }>(`/api/episodes/${enc(episodeId)}/shots/reorder`, {
       method: 'POST',
       body: { ids },
+      headers: extra?.headers,
     }),
   claimShot: (shotId: string, input: ClaimShotInput) =>
     request<{ shot: Shot; revision: number }>(`/api/shots/${enc(shotId)}/claim`, {
       method: 'POST',
       body: input,
     }),
-  generateShotFrame: (shotId: string, frame: FrameTarget) =>
+  generateShotFrame: (
+    shotId: string,
+    frame: FrameTarget,
+    extra?: RequestExtraOptions,
+  ) =>
     request<{
       shot: Shot;
       imageUrl: string;
       frame: FrameTarget;
-      compiledPrompt: string;
+      compiledPrompt: string | CompiledShotPrompt;
       revision: number;
+      engine?: string;
+      fallbackReason?: string;
     }>(`/api/shots/${enc(shotId)}/generate-frame`, {
       method: 'POST',
       body: { frame },
+      headers: extra?.headers,
     }),
-  generateShotVideo: (shotId: string) =>
-    request<{ shot: Shot; videoUrl: string; job: RenderJob; revision: number }>(
-      `/api/shots/${enc(shotId)}/generate-video`,
-      { method: 'POST' },
-    ),
-  generateShotAudio: (shotId: string) =>
-    request<{ shot: Shot; audioUrl: string; revision: number }>(
-      `/api/shots/${enc(shotId)}/generate-audio`,
-      { method: 'POST' },
-    ),
+  generateShotVideo: (shotId: string, extra?: RequestExtraOptions) =>
+    request<{
+      shot: Shot;
+      videoUrl: string;
+      job: RenderJob;
+      revision: number;
+      engine?: string;
+      fallbackReason?: string;
+    }>(`/api/shots/${enc(shotId)}/generate-video`, {
+      method: 'POST',
+      headers: extra?.headers,
+    }),
+  generateShotAudio: (shotId: string, extra?: RequestExtraOptions) =>
+    request<{
+      shot: Shot;
+      audioUrl: string;
+      revision: number;
+      engine?: string;
+      fallbackReason?: string;
+    }>(`/api/shots/${enc(shotId)}/generate-audio`, {
+      method: 'POST',
+      headers: extra?.headers,
+    }),
+  selectShotTake: (shotId: string, input: SelectShotTakeInput, extra?: RequestExtraOptions) =>
+    request<{ shot: Shot; revision: number }>(`/api/shots/${enc(shotId)}/takes/select`, {
+      method: 'POST',
+      body: input,
+      headers: extra?.headers,
+    }),
+  batchGenerateShots: (
+    episodeId: string,
+    input: BatchGenerateShotsInput,
+    extra?: RequestExtraOptions,
+  ) =>
+    request<{ job: RenderJob }>(`/api/episodes/${enc(episodeId)}/batch-generate`, {
+      method: 'POST',
+      body: input,
+      headers: extra?.headers,
+    }),
 
   /* ---------------------------- Review pins ------------------------------- */
-  createPin: (shotId: string, input: CreatePinInput) =>
+  createPin: (shotId: string, input: CreatePinInput, extra?: RequestExtraOptions) =>
     request<{ pin: ReviewPin; revision: number }>(`/api/shots/${enc(shotId)}/pins`, {
       method: 'POST',
       body: input,
+      headers: extra?.headers,
     }),
-  updatePin: (pinId: string, input: UpdatePinInput) =>
+  updatePin: (pinId: string, input: UpdatePinInput, extra?: RequestExtraOptions) =>
     request<{ pin: ReviewPin; revision: number }>(`/api/pins/${enc(pinId)}`, {
       method: 'PATCH',
       body: input,
+      headers: extra?.headers,
     }),
-  deletePin: (pinId: string) =>
+  deletePin: (pinId: string, extra?: RequestExtraOptions) =>
     request<{ ok: true; deletedId: string; revision: number }>(`/api/pins/${enc(pinId)}`, {
       method: 'DELETE',
+      headers: extra?.headers,
     }),
 
   /* ---------------------------------- AI ---------------------------------- */
@@ -382,9 +584,15 @@ export const api = {
   },
 
   /* --------------------------------- Export ------------------------------- */
-  startEpisodeMp4Export: (episodeId: string) =>
+  startEpisodeMp4Export: (
+    episodeId: string,
+    options?: ExportMp4Options,
+    extra?: RequestExtraOptions,
+  ) =>
     request<{ job: RenderJob }>(`/api/episodes/${enc(episodeId)}/export/mp4`, {
       method: 'POST',
+      body: options ?? {},
+      headers: extra?.headers,
     }),
   getJob: (jobId: string) => request<{ job: RenderJob }>(`/api/jobs/${enc(jobId)}`),
   exportUrl: (episodeId: string, kind: 'srt' | 'shotlist' | 'storyboard-html') => {

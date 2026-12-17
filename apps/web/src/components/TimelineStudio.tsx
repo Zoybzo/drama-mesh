@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -16,21 +17,36 @@ import {
   Download,
   FileText,
   Film,
+  ListChecks,
   Loader2,
   Lock,
   LockOpen,
   Mic,
+  Music,
   Pause,
   Play,
   Printer,
   RefreshCw,
+  Settings2,
   Table2,
+  Upload,
   Video,
   Volume2,
+  VolumeX,
+  X,
 } from 'lucide-react';
-import { formatTimecode, type Shot } from '@drama-mesh/shared';
+import {
+  formatTimecode,
+  type ExportMp4Options,
+  type Shot,
+} from '@drama-mesh/shared';
 import { api, mediaUrl } from '../lib/api';
-import { useStudioStore } from '../store/useStudioStore';
+import {
+  getPlayhead,
+  setPlayhead as setPlayheadValue,
+  usePlayhead,
+} from '../lib/playheadStore';
+import { findEpisodeRenderJob, useStudioStore } from '../store/useStudioStore';
 import {
   STATUS_UI,
   aspectShortLabel,
@@ -74,13 +90,15 @@ export default function TimelineStudio() {
   const activeEpisodeId = useStudioStore((state) => state.activeEpisodeId);
   const identity = useStudioStore((state) => state.identity);
   const locks = useStudioStore((state) => state.locks);
-  const renderJob = useStudioStore((state) => state.renderJob);
+  const renderJobs = useStudioStore((state) => state.renderJobs);
+  const wsStatus = useStudioStore((state) => state.wsStatus);
 
   const setActiveEpisodeId = useStudioStore((state) => state.setActiveEpisodeId);
   const selectShot = useStudioStore((state) => state.selectShot);
   const setActiveTab = useStudioStore((state) => state.setActiveTab);
   const updateShot = useStudioStore((state) => state.updateShot);
   const updateEpisode = useStudioStore((state) => state.updateEpisode);
+  const uploadFile = useStudioStore((state) => state.uploadFile);
   const startEpisodeMp4Export = useStudioStore(
     (state) => state.startEpisodeMp4Export,
   );
@@ -91,17 +109,29 @@ export default function TimelineStudio() {
   const clearActiveEntity = useStudioStore((state) => state.clearActiveEntity);
   const pushToast = useStudioStore((state) => state.pushToast);
 
-  const [playhead, setPlayhead] = useState(0);
+  const [activeIndex, setActiveIndex] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
   const [seekNonce, setSeekNonce] = useState(0);
   const [bgmVolume, setBgmVolume] = useState(0.8);
+  const [videoMuted, setVideoMuted] = useState(false);
+  const [uploadingBgm, setUploadingBgm] = useState(false);
   const [durationDraft, setDurationDraft] = useState('');
   const [savingDuration, setSavingDuration] = useState(false);
   const [startingExport, setStartingExport] = useState(false);
   const [exportError, setExportError] = useState('');
+  const [exportOptions, setExportOptions] = useState<Required<ExportMp4Options>>({
+    resolution: '1080p',
+    fps: 30,
+    burnSubtitles: true,
+    includeBgm: true,
+    bgmDucking: true,
+    audioOverflow: 'extend',
+  });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const bgmAudioRef = useRef<HTMLAudioElement | null>(null);
+  const bgmInputRef = useRef<HTMLInputElement | null>(null);
   const timelineContentRef = useRef<HTMLDivElement | null>(null);
   const scrubActiveRef = useRef(false);
   const heldShotLockRef = useRef<string | null>(null);
@@ -114,6 +144,13 @@ export default function TimelineStudio() {
       null
     );
   }, [bundle, activeEpisodeId]);
+
+  const episodes = useMemo(() => {
+    if (!bundle) return [];
+    return [...bundle.episodes].sort(
+      (a, b) => a.episodeNumber - b.episodeNumber || a.id.localeCompare(b.id),
+    );
+  }, [bundle]);
 
   const project = bundle?.project ?? null;
 
@@ -146,8 +183,6 @@ export default function TimelineStudio() {
     return map;
   }, [shots]);
 
-  const bgmBars = useMemo(() => waveformBars('dramamesh-bgm', 72), []);
-
   const locksByShotId = useMemo(() => {
     const map = new Map<string, string>();
     for (const lock of locks) {
@@ -158,15 +193,22 @@ export default function TimelineStudio() {
     return map;
   }, [locks, identity.clientId]);
 
-  const currentIndex = useMemo(() => {
-    if (shots.length === 0) return -1;
-    let found = 0;
-    for (let index = 0; index < shots.length; index += 1) {
-      if (playhead + 0.0001 >= (starts[index] ?? 0)) found = index;
-    }
-    return found;
-  }, [shots, starts, playhead]);
+  const indexAtTime = useCallback(
+    (seconds: number) => {
+      if (shots.length === 0) return -1;
+      let found = 0;
+      for (let index = 0; index < shots.length; index += 1) {
+        if (seconds + 0.0001 >= (starts[index] ?? 0)) found = index;
+      }
+      return found;
+    },
+    [shots, starts],
+  );
 
+  const currentIndex =
+    shots.length === 0
+      ? -1
+      : Math.min(Math.max(activeIndex, 0), shots.length - 1);
   const currentShot: Shot | null =
     currentIndex >= 0 ? shots[currentIndex] ?? null : null;
   const currentStart = currentIndex >= 0 ? starts[currentIndex] ?? 0 : 0;
@@ -174,12 +216,7 @@ export default function TimelineStudio() {
     ? assetMap.get(currentShot.speakerAssetId) ?? null
     : null;
 
-  const mp4Job =
-    renderJob &&
-    renderJob.type === 'episode_mp4' &&
-    renderJob.episodeId === episode?.id
-      ? renderJob
-      : null;
+  const mp4Job = findEpisodeRenderJob(renderJobs, episode?.id, 'episode_mp4');
   const exportRunning = Boolean(
     mp4Job && (mp4Job.status === 'queued' || mp4Job.status === 'running'),
   );
@@ -238,10 +275,28 @@ export default function TimelineStudio() {
     }
   }, [episode, activeEpisodeId, setActiveEpisodeId]);
 
+  /* Reset transport when switching episodes */
+  useEffect(() => {
+    setPlayheadValue(0);
+    setActiveIndex(0);
+    setIsPlaying(false);
+    setSeekNonce((value) => value + 1);
+  }, [episode?.id]);
+
   /* Sync BGM volume from episode */
   useEffect(() => {
     if (episode) setBgmVolume(episode.bgmVolume);
   }, [episode?.id, episode?.bgmVolume]);
+
+  /* Keep active shot index in sync with shots / duration changes */
+  useEffect(() => {
+    if (shots.length === 0) {
+      setActiveIndex(-1);
+      return;
+    }
+    const next = indexAtTime(getPlayhead());
+    setActiveIndex((previous) => (previous === next ? previous : next));
+  }, [shots, indexAtTime]);
 
   /* Sync duration draft with current shot */
   useEffect(() => {
@@ -255,14 +310,23 @@ export default function TimelineStudio() {
   /* Clamp playhead / stop when timeline empties */
   useEffect(() => {
     if (totalDuration <= 0) {
-      setPlayhead(0);
+      setPlayheadValue(0);
       setIsPlaying(false);
+      setActiveIndex(-1);
       return;
     }
-    setPlayhead((previous) => Math.min(previous, totalDuration));
-  }, [totalDuration]);
+    const current = getPlayhead();
+    if (current > totalDuration + 0.001) {
+      setPlayheadValue(totalDuration);
+      setActiveIndex(indexAtTime(totalDuration));
+    }
+  }, [totalDuration, indexAtTime]);
 
-  /* requestAnimationFrame previsualization playback */
+  /*
+   * requestAnimationFrame previsualization playback. The playhead itself lives
+   * in the lightweight playhead store; only the active shot index is lifted
+   * into component state and it changes at most once per shot cut.
+   */
   useEffect(() => {
     if (!isPlaying || totalDuration <= 0) return undefined;
     let raf = 0;
@@ -270,23 +334,25 @@ export default function TimelineStudio() {
     const tick = (now: number) => {
       const delta = Math.min(0.25, Math.max(0, (now - last) / 1000));
       last = now;
-      setPlayhead((previous) => Math.min(totalDuration, previous + delta));
+      const next = Math.min(totalDuration, getPlayhead() + delta);
+      setPlayheadValue(next);
+      const nextIndex = indexAtTime(next);
+      setActiveIndex((previous) =>
+        previous === nextIndex ? previous : nextIndex,
+      );
+      if (next >= totalDuration - 0.001) {
+        setIsPlaying(false);
+        return;
+      }
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [isPlaying, totalDuration]);
-
-  /* Stop at end of episode */
-  useEffect(() => {
-    if (isPlaying && totalDuration > 0 && playhead >= totalDuration - 0.005) {
-      setIsPlaying(false);
-    }
-  }, [isPlaying, playhead, totalDuration]);
+  }, [isPlaying, totalDuration, indexAtTime]);
 
   /* Sync HTMLMediaElement playback to playhead / current shot */
   useEffect(() => {
-    const offset = Math.max(0, playhead - currentStart);
+    const offset = Math.max(0, getPlayhead() - currentStart);
     const applyMedia = (element: HTMLMediaElement | null) => {
       if (!element) return;
       try {
@@ -311,26 +377,64 @@ export default function TimelineStudio() {
     };
     applyMedia(videoRef.current);
     applyMedia(audioRef.current);
-    // playhead/currentStart are read intentionally at the moment playback or seek state changes
+    // The playhead is read imperatively so playback ticks do not re-run this effect.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     isPlaying,
     currentShot?.id,
     currentShot?.videoUrl,
     currentShot?.audioUrl,
+    currentStart,
     seekNonce,
   ]);
 
-  /* Poll active MP4 render job as fallback to WS progress */
+  /* Keep BGM preview audio volume in sync with the slider */
   useEffect(() => {
-    if (!mp4Job || (mp4Job.status !== 'queued' && mp4Job.status !== 'running')) {
+    const element = bgmAudioRef.current;
+    if (!element) return;
+    element.volume = Math.min(1, Math.max(0, bgmVolume));
+  }, [bgmVolume, episode?.bgmUrl, episode?.id]);
+
+  /* Play / seek the real BGM <audio> element alongside preview playback */
+  useEffect(() => {
+    const element = bgmAudioRef.current;
+    if (!element) return;
+    try {
+      const mediaDuration =
+        Number.isFinite(element.duration) && element.duration > 0
+          ? element.duration
+          : null;
+      const cur = getPlayhead();
+      const target = mediaDuration ? cur % mediaDuration : 0;
+      if (Math.abs(element.currentTime - target) > 0.35) {
+        element.currentTime = target;
+      }
+      element.volume = Math.min(1, Math.max(0, bgmVolume));
+      if (isPlaying) {
+        void element.play().catch(() => {
+          /* browser autoplay policy may block audio until user gesture */
+        });
+      } else {
+        element.pause();
+      }
+    } catch {
+      /* metadata may not be ready yet */
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, episode?.bgmUrl, episode?.id, seekNonce]);
+
+  /* Poll active MP4 render job only when WS is disconnected */
+  useEffect(() => {
+    if (wsStatus === 'connected') return undefined;
+    const job = mp4Job;
+    if (!job || (job.status !== 'queued' && job.status !== 'running')) {
       return undefined;
     }
-    const timer = window.setTimeout(() => {
-      void refreshRenderJob(mp4Job.id);
+    const timer = window.setInterval(() => {
+      void refreshRenderJob(job.id);
     }, 1500);
-    return () => window.clearTimeout(timer);
-  }, [mp4Job, refreshRenderJob]);
+    return () => window.clearInterval(timer);
+  }, [wsStatus, mp4Job?.id, mp4Job?.status, refreshRenderJob]);
 
   /* Release any director-takeover lock on unmount / shot change */
   useEffect(
@@ -366,16 +470,22 @@ export default function TimelineStudio() {
 
   const seekTo = (seconds: number) => {
     if (totalDuration <= 0) {
-      setPlayhead(0);
+      setPlayheadValue(0);
+      setActiveIndex(-1);
       return;
     }
-    setPlayhead(Math.max(0, Math.min(totalDuration, seconds)));
+    const target = Math.max(0, Math.min(totalDuration, seconds));
+    setPlayheadValue(target);
+    setActiveIndex((previous) => {
+      const next = indexAtTime(target);
+      return previous === next ? previous : next;
+    });
     setSeekNonce((value) => value + 1);
   };
 
   const togglePlay = () => {
     if (totalDuration <= 0 || !currentShot) return;
-    if (!isPlaying && playhead >= totalDuration - 0.01) {
+    if (!isPlaying && getPlayhead() >= totalDuration - 0.01) {
       seekTo(0);
     }
     setIsPlaying((value) => !value);
@@ -383,7 +493,7 @@ export default function TimelineStudio() {
 
   const goPrev = () => {
     if (!currentShot) return;
-    const offset = playhead - currentStart;
+    const offset = getPlayhead() - currentStart;
     if (offset > 0.4 || currentIndex === 0) {
       seekTo(currentStart);
     } else {
@@ -413,7 +523,10 @@ export default function TimelineStudio() {
     const rect = element.getBoundingClientRect();
     if (rect.width <= 0) return;
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    setPlayhead(ratio * totalDuration);
+    const target = ratio * totalDuration;
+    setPlayheadValue(target);
+    const next = indexAtTime(target);
+    setActiveIndex((previous) => (previous === next ? previous : next));
     setSeekNonce((value) => value + 1);
   };
 
@@ -465,6 +578,66 @@ export default function TimelineStudio() {
       tone: 'success',
       message: `本集氛围音乐音量已调整为 ${Math.round(rounded * 100)}%`,
     });
+  };
+
+  const handleEpisodeChange = (nextEpisodeId: string) => {
+    if (!episode || nextEpisodeId === episode.id) return;
+    setIsPlaying(false);
+    setPlayheadValue(0);
+    setActiveIndex(0);
+    setSeekNonce((value) => value + 1);
+    setActiveEpisodeId(nextEpisodeId);
+    selectShot(null);
+  };
+
+  const handleBgmFile = async (file: File | null | undefined) => {
+    if (!episode || !file || uploadingBgm) return;
+    if (
+      !file.type.startsWith('audio/') &&
+      !/\.(mp3|wav|m4a|ogg|aac|flac)$/i.test(file.name)
+    ) {
+      pushToast({
+        tone: 'warning',
+        message: '请选择音频文件（支持 MP3 / WAV / M4A / OGG）。',
+      });
+      return;
+    }
+    setUploadingBgm(true);
+    try {
+      const uploaded = await uploadFile(file);
+      if (!uploaded) return;
+      const updated = await updateEpisode(
+        episode.id,
+        { bgmUrl: uploaded.url, bgmName: file.name },
+        { silent: true },
+      );
+      if (updated) {
+        pushToast({
+          tone: 'success',
+          message: `已挂载本集 BGM 音频：${file.name}`,
+        });
+      }
+    } finally {
+      setUploadingBgm(false);
+      if (bgmInputRef.current) bgmInputRef.current.value = '';
+    }
+  };
+
+  const handleBgmClear = async () => {
+    if (!episode || uploadingBgm || !episode.bgmUrl) return;
+    setUploadingBgm(true);
+    try {
+      const updated = await updateEpisode(
+        episode.id,
+        { bgmUrl: null, bgmName: null },
+        { silent: true },
+      );
+      if (updated) {
+        pushToast({ tone: 'info', message: '已清除本集 BGM 音频。' });
+      }
+    } finally {
+      setUploadingBgm(false);
+    }
   };
 
   const adjustDuration = (delta: number) => {
@@ -544,7 +717,7 @@ export default function TimelineStudio() {
     setExportError('');
     setStartingExport(true);
     try {
-      const job = await startEpisodeMp4Export(episode.id);
+      const job = await startEpisodeMp4Export(episode.id, exportOptions);
       if (!job) {
         setExportError(
           '无法启动 FFmpeg 导出任务，请确认服务端已安装 ffmpeg 且实时连接正常。',
@@ -591,18 +764,69 @@ export default function TimelineStudio() {
           maxWidth: '100%',
         };
 
-  const playProgress =
-    totalDuration > 0
-      ? Math.min(100, Math.max(0, (playhead / totalDuration) * 100))
-      : 0;
-  const playheadPercent =
-    totalDuration > 0
-      ? Math.min(100, Math.max(0, (playhead / totalDuration) * 100))
-      : 0;
+  const readinessItems = [
+    {
+      label: '镜头与总时长',
+      ok: shots.length > 0,
+      blocking: true,
+      detail:
+        shots.length > 0
+          ? `${shots.length} 个镜头 · 总时长 ${formatTimecode(totalDuration)}`
+          : '尚未添加镜头，无法合成成片',
+    },
+    {
+      label: '镜头视频素材',
+      ok: shots.every((shot) => Boolean(shot.videoUrl)),
+      blocking: false,
+      detail: shots.every((shot) => Boolean(shot.videoUrl))
+        ? '全部镜头已有生成或上传的视频'
+        : `${shots.filter((shot) => !shot.videoUrl).length} 个镜头缺失视频，导出时将用首帧运镜或占位画面补齐`,
+    },
+    {
+      label: '角色配音',
+      ok: shots.every((shot) => !shot.dialogue.trim() || Boolean(shot.audioUrl)),
+      blocking: false,
+      detail: shots.every((shot) => !shot.dialogue.trim() || Boolean(shot.audioUrl))
+        ? '全部有台词镜头均已配置配音'
+        : `${shots.filter((shot) => shot.dialogue.trim() && !shot.audioUrl).length} 个有台词镜头缺配音`,
+    },
+    {
+      label: 'BGM 氛围音乐',
+      ok: !exportOptions.includeBgm || Boolean(episode.bgmUrl),
+      blocking: false,
+      detail: episode.bgmUrl
+        ? `已挂载：${episode.bgmName || '本集 BGM 音频'}`
+        : exportOptions.includeBgm
+          ? '未挂载 BGM 音频（可在 A2 轨上传）'
+          : '已在导出参数中关闭 BGM 混音',
+    },
+    {
+      label: '中文字幕轨',
+      ok: dialogueCount > 0 || !exportOptions.burnSubtitles,
+      blocking: false,
+      detail:
+        dialogueCount > 0
+          ? `${dialogueCount} 条对白字幕`
+          : exportOptions.burnSubtitles
+            ? '本集暂无对白字幕'
+            : '已关闭字幕烧录',
+    },
+  ];
+  const readinessWarnings = readinessItems.filter(
+    (item) => !item.ok && !item.blocking,
+  ).length;
+  const canExport = shots.length > 0;
 
   return (
     <div className="h-full overflow-y-auto">
       <div className="mx-auto max-w-[1520px] space-y-4 px-4 py-4 lg:px-6">
+        <input
+          ref={bgmInputRef}
+          type="file"
+          accept="audio/*,.mp3,.wav,.m4a,.ogg,.aac,.flac"
+          className="hidden"
+          onChange={(event) => void handleBgmFile(event.target.files?.[0])}
+        />
         {/* Preview monitor */}
         <section className="panel overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border/70 bg-black/25 px-4 py-2.5">
@@ -619,6 +843,19 @@ export default function TimelineStudio() {
               <span className="rounded-md border border-studio-border bg-black/30 px-2 py-1">
                 {aspectShortLabel(project.aspectRatio)}
               </span>
+              <select
+                value={episode.id}
+                onChange={(event) => handleEpisodeChange(event.target.value)}
+                className="studio-input max-w-[190px] !py-1 text-[10px]"
+                aria-label="切换分集"
+                title="切换当前剪辑分集"
+              >
+                {episodes.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    第 {item.episodeNumber} 集 · {item.title}
+                  </option>
+                ))}
+              </select>
               <span className="rounded-md border border-studio-border bg-black/30 px-2 py-1">
                 第 {episode.episodeNumber} 集 · {shots.length} 镜 ·{' '}
                 <span className="timecode text-amber-200/90">
@@ -641,7 +878,7 @@ export default function TimelineStudio() {
                     src={mediaUrl(currentShot.videoUrl)}
                     poster={mediaUrl(currentShot.startFrameUrl) || undefined}
                     playsInline
-                    muted
+                    muted={videoMuted}
                     preload="metadata"
                     className="h-full w-full object-cover"
                   />
@@ -724,7 +961,7 @@ export default function TimelineStudio() {
                         {currentShot.title}
                       </span>
                       <span className="timecode shrink-0 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap tabular-nums text-slate-200">
-                        {formatTimecode(playhead)} / {formatTimecode(totalDuration)}
+                        <PlayheadTimecode /> / {formatTimecode(totalDuration)}
                       </span>
                     </div>
                   </div>
@@ -736,6 +973,17 @@ export default function TimelineStudio() {
                   ref={audioRef}
                   key={`${currentShot.id}:${currentShot.audioUrl}`}
                   src={mediaUrl(currentShot.audioUrl)}
+                  preload="auto"
+                  className="hidden"
+                />
+              ) : null}
+
+              {episode.bgmUrl ? (
+                <audio
+                  ref={bgmAudioRef}
+                  key={episode.bgmUrl}
+                  src={mediaUrl(episode.bgmUrl)}
+                  loop
                   preload="auto"
                   className="hidden"
                 />
@@ -779,49 +1027,42 @@ export default function TimelineStudio() {
               >
                 <ChevronRight className="h-4 w-4" />
               </button>
+              <button
+                type="button"
+                onClick={() => setVideoMuted((value) => !value)}
+                className="btn btn-secondary btn-sm !px-2.5"
+                aria-pressed={!videoMuted}
+                title={videoMuted ? '开启视频原声' : '静音视频原声'}
+              >
+                {videoMuted ? (
+                  <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+                ) : (
+                  <Volume2 className="h-3.5 w-3.5 text-emerald-300" />
+                )}
+                <span className="hidden sm:inline">
+                  原声{videoMuted ? '关' : '开'}
+                </span>
+              </button>
+              {currentShot?.audioUrl && !videoMuted ? (
+                <button
+                  type="button"
+                  onClick={() => setVideoMuted(true)}
+                  className="hidden rounded-md border border-amber-400/35 bg-amber-400/10 px-2 py-1 text-[10px] text-amber-200 hover:border-amber-300/60 md:inline-flex"
+                  title="当前镜头已有独立配音，静音视频原声可避免串音"
+                >
+                  已有独立配音 · 建议静音原声
+                </button>
+              ) : null}
             </div>
 
             <div className="flex min-w-[220px] flex-1 items-center justify-center gap-3">
-              <span className="timecode text-sm font-bold text-amber-200">
-                {formatTimecode(playhead)}
-              </span>
-              <div
-                className="relative h-2 max-w-[420px] flex-1 cursor-pointer overflow-hidden rounded-full bg-black/60 ring-1 ring-studio-border/80"
-                onClick={(event) => {
-                  const rect = event.currentTarget.getBoundingClientRect();
-                  if (rect.width <= 0 || totalDuration <= 0) return;
-                  const ratio = Math.min(
-                    1,
-                    Math.max(0, (event.clientX - rect.left) / rect.width),
-                  );
-                  if (isPlaying) setIsPlaying(false);
-                  seekTo(ratio * totalDuration);
-                }}
-                role="slider"
-                aria-label="预演进度"
-                aria-valuemin={0}
-                aria-valuemax={Math.round(totalDuration * 10) / 10}
-                aria-valuenow={Math.round(playhead * 10) / 10}
-                tabIndex={0}
-                onKeyDown={(event) => {
-                  if (event.key === 'ArrowLeft') {
-                    event.preventDefault();
-                    seekTo(playhead - 0.5);
-                  } else if (event.key === 'ArrowRight') {
-                    event.preventDefault();
-                    seekTo(playhead + 0.5);
-                  }
-                }}
-              >
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-amber-500 to-amber-300 transition-[width] duration-75"
-                  style={{ width: `${playProgress}%` }}
-                />
-                <span
-                  className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-amber-200 bg-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.7)]"
-                  style={{ left: `${playProgress}%` }}
-                />
-              </div>
+              <PlayheadTimecode className="timecode text-sm font-bold text-amber-200" />
+              <TimelineProgressSlider
+                totalDuration={totalDuration}
+                isPlaying={isPlaying}
+                onSeek={seekTo}
+                onPause={() => setIsPlaying(false)}
+              />
               <span className="timecode text-xs text-slate-500">
                 {formatTimecode(totalDuration)}
               </span>
@@ -1125,7 +1366,7 @@ export default function TimelineStudio() {
                     ) : null}
                   </div>
 
-                  {/* A2 BGM track */}
+                  {/* A2 BGM track (real uploaded audio) */}
                   <div
                     className="relative z-10 flex h-[56px] items-center border-b border-studio-border-soft/60 bg-black/20"
                     onPointerDown={handleTrackDown}
@@ -1133,58 +1374,99 @@ export default function TimelineStudio() {
                     onPointerUp={handleScrubUp}
                     onPointerCancel={handleScrubUp}
                   >
-                    <div className="absolute inset-x-0 top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-violet-400/25 bg-[linear-gradient(90deg,rgba(139,92,246,0.16),rgba(99,102,241,0.09))]">
-                      <div className="absolute inset-0 flex items-center gap-[2px] px-2 opacity-45">
-                        {bgmBars.map((height, index) => (
-                          <span
-                            key={index}
-                            className="min-w-[1px] flex-1 rounded-full bg-violet-400"
-                            style={{ height: `${height}%` }}
-                          />
-                        ))}
-                      </div>
-                      <div className="relative flex h-full items-center justify-between gap-2 px-2.5">
-                        <span className="inline-flex items-center gap-1.5 text-[10px] font-semibold text-violet-200">
-                          <Volume2 className="h-3 w-3 shrink-0" />
-                          <span className="truncate">氛围音乐 BGM</span>
-                        </span>
-                        <div
-                          className="flex shrink-0 items-center gap-2"
-                          onPointerDown={(event) => event.stopPropagation()}
-                          onClick={(event) => event.stopPropagation()}
-                        >
-                          <input
-                            type="range"
-                            min={0}
-                            max={1}
-                            step={0.05}
-                            value={bgmVolume}
-                            onChange={(event) =>
-                              setBgmVolume(Number(event.target.value))
-                            }
-                            onPointerUp={(event) =>
-                              void commitBgmVolume(
-                                Number((event.target as HTMLInputElement).value),
-                              )
-                            }
-                            onKeyUp={(event) =>
-                              void commitBgmVolume(
-                                Number((event.target as HTMLInputElement).value),
-                              )
-                            }
-                            onBlur={(event) =>
-                              void commitBgmVolume(
-                                Number((event.target as HTMLInputElement).value),
-                              )
-                            }
-                            className="studio-range w-24"
-                            aria-label="A2 氛围音乐音量"
-                          />
-                          <span className="timecode w-8 text-right text-[9px] text-violet-200">
-                            {Math.round(bgmVolume * 100)}%
+                    <div className="absolute inset-x-0 top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-violet-400/30 bg-[linear-gradient(90deg,rgba(139,92,246,0.16),rgba(99,102,241,0.09))]">
+                      {episode.bgmUrl ? (
+                        <div className="relative flex h-full items-center justify-between gap-2 px-2.5">
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-[10px] font-semibold text-violet-200">
+                            <Music className="h-3 w-3 shrink-0" />
+                            <span className="truncate">
+                              {episode.bgmName || '本集 BGM 音频'}
+                            </span>
                           </span>
+                          <div
+                            className="flex shrink-0 items-center gap-1.5"
+                            onPointerDown={(event) => event.stopPropagation()}
+                            onClick={(event) => event.stopPropagation()}
+                          >
+                            <input
+                              type="range"
+                              min={0}
+                              max={1}
+                              step={0.05}
+                              value={bgmVolume}
+                              onChange={(event) =>
+                                setBgmVolume(Number(event.target.value))
+                              }
+                              onPointerUp={(event) =>
+                                void commitBgmVolume(
+                                  Number((event.target as HTMLInputElement).value),
+                                )
+                              }
+                              onKeyUp={(event) =>
+                                void commitBgmVolume(
+                                  Number((event.target as HTMLInputElement).value),
+                                )
+                              }
+                              onBlur={(event) =>
+                                void commitBgmVolume(
+                                  Number((event.target as HTMLInputElement).value),
+                                )
+                              }
+                              className="studio-range w-20"
+                              aria-label="A2 氛围音乐音量"
+                            />
+                            <span className="timecode w-8 text-right text-[9px] text-violet-200">
+                              {Math.round(bgmVolume * 100)}%
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => bgmInputRef.current?.click()}
+                              disabled={uploadingBgm}
+                              className="rounded-md border border-violet-400/35 bg-black/30 p-1 text-violet-200 transition hover:border-violet-300/70"
+                              title="更换 BGM 音频"
+                              aria-label="更换 BGM 音频"
+                            >
+                              {uploadingBgm ? (
+                                <Loader2 className="h-3 w-3 animate-spin" />
+                              ) : (
+                                <Upload className="h-3 w-3" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleBgmClear()}
+                              disabled={uploadingBgm}
+                              className="rounded-md border border-rose-400/30 bg-black/30 p-1 text-rose-200 transition hover:border-rose-300/70"
+                              title="清除 BGM 音频"
+                              aria-label="清除 BGM 音频"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
+                      ) : (
+                        <div className="flex h-full items-center justify-between gap-2 px-2.5">
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-[10px] text-slate-400">
+                            <Music className="h-3 w-3 shrink-0 text-violet-300" />
+                            <span className="truncate">
+                              尚未上传本集 BGM 音频（MP3 / WAV / M4A）
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => bgmInputRef.current?.click()}
+                            disabled={uploadingBgm}
+                            className="btn btn-secondary btn-xs shrink-0"
+                          >
+                            {uploadingBgm ? (
+                              <Loader2 className="h-3 w-3 animate-spin" />
+                            ) : (
+                              <Upload className="h-3 w-3 text-violet-300" />
+                            )}
+                            上传 BGM
+                          </button>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1238,25 +1520,13 @@ export default function TimelineStudio() {
                     ) : null}
                   </div>
 
-                  {/* Playhead */}
-                  <div
-                    className="pointer-events-none absolute top-0 bottom-0 z-30"
-                    style={{ left: `${playheadPercent}%` }}
-                  >
-                    <div className="absolute top-0 bottom-0 -left-px w-0.5 bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.85)]" />
-                    <button
-                      type="button"
-                      className="pointer-events-auto absolute -top-0.5 -left-[7px] flex h-4 w-3.5 cursor-ew-resize items-center justify-center rounded-b-md bg-rose-400 text-black shadow-[0_2px_10px_rgba(251,113,133,0.75)]"
-                      onPointerDown={handleScrubDown}
-                      onPointerMove={handleScrubMove}
-                      onPointerUp={handleScrubUp}
-                      onPointerCancel={handleScrubUp}
-                      aria-label="拖拽时间轴播放头"
-                      title="拖拽播放头定位"
-                    >
-                      <span className="h-1.5 w-0.5 rounded bg-black/50" />
-                    </button>
-                  </div>
+                  {/* Playhead (isolated subscriber so 60fps playback never re-renders the timeline) */}
+                  <TimelinePlayheadMarker
+                    totalDuration={totalDuration}
+                    onPointerDown={handleScrubDown}
+                    onPointerMove={handleScrubMove}
+                    onPointerUp={handleScrubUp}
+                  />
                 </div>
               </div>
             </div>
@@ -1479,6 +1749,47 @@ export default function TimelineStudio() {
                     className="studio-range mt-2 w-full"
                     aria-label="本集氛围音乐音量"
                   />
+                  {episode.bgmUrl ? (
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <span className="truncate text-[10px] text-slate-400">
+                        {episode.bgmName || '已挂载 BGM 音频'}
+                      </span>
+                      <div className="flex shrink-0 items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => bgmInputRef.current?.click()}
+                          disabled={uploadingBgm}
+                          className="btn btn-secondary btn-xs"
+                        >
+                          <Upload className="h-3 w-3" />
+                          更换
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleBgmClear()}
+                          disabled={uploadingBgm}
+                          className="btn btn-secondary btn-xs"
+                        >
+                          <X className="h-3 w-3" />
+                          清除
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => bgmInputRef.current?.click()}
+                      disabled={uploadingBgm}
+                      className="btn btn-secondary btn-xs mt-2 w-full justify-center"
+                    >
+                      {uploadingBgm ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Upload className="h-3 w-3 text-violet-300" />
+                      )}
+                      上传本集 BGM 音频
+                    </button>
+                  )}
                 </div>
               </>
             ) : (
@@ -1562,6 +1873,239 @@ export default function TimelineStudio() {
           </div>
 
           <div className="space-y-3 p-4">
+            <div className="grid gap-3 lg:grid-cols-2">
+              {/* Pre-export readiness checklist */}
+              <div className="rounded-xl border border-studio-border-soft bg-black/25 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                    <ListChecks className="h-4 w-4 text-cyan-300" />
+                    成片就绪检查清单
+                  </div>
+                  <span
+                    className={cn(
+                      'rounded-full border px-2 py-0.5 text-[10px] font-semibold',
+                      !canExport
+                        ? 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                        : readinessWarnings > 0
+                          ? 'border-amber-400/35 bg-amber-400/10 text-amber-200'
+                          : 'border-emerald-400/35 bg-emerald-400/10 text-emerald-200',
+                    )}
+                  >
+                    {!canExport
+                      ? '暂不可导出'
+                      : readinessWarnings > 0
+                        ? `${readinessWarnings} 项建议补全`
+                        : '全部就绪'}
+                  </span>
+                </div>
+                <ul className="mt-3 space-y-2">
+                  {readinessItems.map((item) => (
+                    <li key={item.label} className="flex items-start gap-2">
+                      {item.ok ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                      ) : (
+                        <AlertTriangle
+                          className={cn(
+                            'mt-0.5 h-3.5 w-3.5 shrink-0',
+                            item.blocking ? 'text-rose-300' : 'text-amber-300',
+                          )}
+                        />
+                      )}
+                      <div className="min-w-0">
+                        <div
+                          className={cn(
+                            'text-[11px] font-semibold',
+                            item.ok
+                              ? 'text-slate-200'
+                              : item.blocking
+                                ? 'text-rose-200'
+                                : 'text-amber-200',
+                          )}
+                        >
+                          {item.label}
+                        </div>
+                        <div className="text-[10px] leading-4 text-slate-500">
+                          {item.detail}
+                        </div>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              {/* Export parameter controls */}
+              <div className="rounded-xl border border-studio-border-soft bg-black/25 p-3.5">
+                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
+                  <Settings2 className="h-4 w-4 text-amber-300" />
+                  导出参数配置
+                </div>
+                <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <span className="studio-label !text-[10px]">分辨率</span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {(['1080p', '720p'] as const).map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() =>
+                            setExportOptions((prev) => ({
+                              ...prev,
+                              resolution: option,
+                            }))
+                          }
+                          aria-pressed={exportOptions.resolution === option}
+                          className={cn(
+                            'btn btn-xs justify-center',
+                            exportOptions.resolution === option
+                              ? 'btn-primary'
+                              : 'btn-secondary',
+                          )}
+                        >
+                          {option}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div>
+                    <span className="studio-label !text-[10px]">帧率</span>
+                    <div className="grid grid-cols-2 gap-1.5">
+                      {([30, 25] as const).map((option) => (
+                        <button
+                          key={option}
+                          type="button"
+                          onClick={() =>
+                            setExportOptions((prev) => ({
+                              ...prev,
+                              fps: option,
+                            }))
+                          }
+                          aria-pressed={exportOptions.fps === option}
+                          className={cn(
+                            'btn btn-xs justify-center',
+                            exportOptions.fps === option
+                              ? 'btn-primary'
+                              : 'btn-secondary',
+                          )}
+                        >
+                          {option}fps
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExportOptions((prev) => ({
+                        ...prev,
+                        burnSubtitles: !prev.burnSubtitles,
+                      }))
+                    }
+                    aria-pressed={exportOptions.burnSubtitles}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-slate-200 transition hover:border-amber-400/40"
+                  >
+                    <span>烧录中文字幕</span>
+                    <span
+                      className={cn(
+                        'rounded-full px-1.5 py-0.5 text-[9px] font-semibold',
+                        exportOptions.burnSubtitles
+                          ? 'bg-emerald-400/15 text-emerald-200'
+                          : 'bg-slate-700/60 text-slate-400',
+                      )}
+                    >
+                      {exportOptions.burnSubtitles ? '开启' : '关闭'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExportOptions((prev) => ({
+                        ...prev,
+                        includeBgm: !prev.includeBgm,
+                      }))
+                    }
+                    aria-pressed={exportOptions.includeBgm}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-slate-200 transition hover:border-amber-400/40"
+                  >
+                    <span>混入 BGM 氛围音乐</span>
+                    <span
+                      className={cn(
+                        'rounded-full px-1.5 py-0.5 text-[9px] font-semibold',
+                        exportOptions.includeBgm
+                          ? 'bg-emerald-400/15 text-emerald-200'
+                          : 'bg-slate-700/60 text-slate-400',
+                      )}
+                    >
+                      {exportOptions.includeBgm ? '开启' : '关闭'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!exportOptions.includeBgm}
+                    onClick={() =>
+                      setExportOptions((prev) => ({
+                        ...prev,
+                        bgmDucking: !prev.bgmDucking,
+                      }))
+                    }
+                    aria-pressed={exportOptions.bgmDucking}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-slate-200 transition enabled:hover:border-amber-400/40 disabled:opacity-40"
+                  >
+                    <span>人声闪避（BGM 自动压低）</span>
+                    <span
+                      className={cn(
+                        'rounded-full px-1.5 py-0.5 text-[9px] font-semibold',
+                        exportOptions.bgmDucking && exportOptions.includeBgm
+                          ? 'bg-emerald-400/15 text-emerald-200'
+                          : 'bg-slate-700/60 text-slate-400',
+                      )}
+                    >
+                      {exportOptions.bgmDucking ? '开启' : '关闭'}
+                    </span>
+                  </button>
+                  <div className="rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2">
+                    <div className="text-[10px] text-slate-400">
+                      配音超长处理
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-2 gap-1">
+                      {(
+                        [
+                          ['extend', '自动延展镜头'],
+                          ['trim', '裁剪配音'],
+                        ] as const
+                      ).map(([value, label]) => (
+                        <button
+                          key={value}
+                          type="button"
+                          onClick={() =>
+                            setExportOptions((prev) => ({
+                              ...prev,
+                              audioOverflow: value,
+                            }))
+                          }
+                          aria-pressed={exportOptions.audioOverflow === value}
+                          className={cn(
+                            'rounded-md border px-1.5 py-1 text-[10px] font-semibold transition',
+                            exportOptions.audioOverflow === value
+                              ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
+                              : 'border-studio-border-soft bg-black/30 text-slate-400 hover:text-slate-200',
+                          )}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <p className="mt-2.5 text-[10px] leading-4 text-slate-500">
+                  当前将按 {exportOptions.resolution} · {exportOptions.fps}fps 输出
+                  MP4，以上参数会随导出任务提交至服务端 FFmpeg。
+                </p>
+              </div>
+            </div>
+
             {exportError ? (
               <div className="flex items-center gap-2 rounded-xl border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -1712,6 +2256,112 @@ function TrackLabel({
         <span className="text-[10px] font-bold text-slate-200">{title}</span>
       </div>
       <span className="pl-[18px] text-[9px] text-slate-500">{subtitle}</span>
+    </div>
+  );
+}
+
+/** Isolated timecode display subscribing to the 60fps playhead store. */
+function PlayheadTimecode({ className }: { className?: string }) {
+  const playhead = usePlayhead();
+  if (className) {
+    return <span className={className}>{formatTimecode(playhead)}</span>;
+  }
+  return <>{formatTimecode(playhead)}</>;
+}
+
+/** Transport progress slider isolated from the main timeline tree. */
+function TimelineProgressSlider({
+  totalDuration,
+  isPlaying,
+  onSeek,
+  onPause,
+}: {
+  totalDuration: number;
+  isPlaying: boolean;
+  onSeek: (seconds: number) => void;
+  onPause: () => void;
+}) {
+  const playhead = usePlayhead();
+  const progress =
+    totalDuration > 0
+      ? Math.min(100, Math.max(0, (playhead / totalDuration) * 100))
+      : 0;
+  return (
+    <div
+      className="relative h-2 max-w-[420px] flex-1 cursor-pointer overflow-hidden rounded-full bg-black/60 ring-1 ring-studio-border/80"
+      onClick={(event) => {
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (rect.width <= 0 || totalDuration <= 0) return;
+        const ratio = Math.min(
+          1,
+          Math.max(0, (event.clientX - rect.left) / rect.width),
+        );
+        if (isPlaying) onPause();
+        onSeek(ratio * totalDuration);
+      }}
+      role="slider"
+      aria-label="预演进度"
+      aria-valuemin={0}
+      aria-valuemax={Math.round(totalDuration * 10) / 10}
+      aria-valuenow={Math.round(playhead * 10) / 10}
+      tabIndex={0}
+      onKeyDown={(event) => {
+        if (event.key === 'ArrowLeft') {
+          event.preventDefault();
+          onSeek(playhead - 0.5);
+        } else if (event.key === 'ArrowRight') {
+          event.preventDefault();
+          onSeek(playhead + 0.5);
+        }
+      }}
+    >
+      <div
+        className="h-full rounded-full bg-gradient-to-r from-amber-500 to-amber-300 transition-[width] duration-75"
+        style={{ width: `${progress}%` }}
+      />
+      <span
+        className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-amber-200 bg-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.7)]"
+        style={{ left: `${progress}%` }}
+      />
+    </div>
+  );
+}
+
+/** Red playhead line isolated from the main timeline tree. */
+function TimelinePlayheadMarker({
+  totalDuration,
+  onPointerDown,
+  onPointerMove,
+  onPointerUp,
+}: {
+  totalDuration: number;
+  onPointerDown: (event: ReactPointerEvent<HTMLElement>) => void;
+  onPointerMove: (event: ReactPointerEvent<HTMLElement>) => void;
+  onPointerUp: (event: ReactPointerEvent<HTMLElement>) => void;
+}) {
+  const playhead = usePlayhead();
+  const percent =
+    totalDuration > 0
+      ? Math.min(100, Math.max(0, (playhead / totalDuration) * 100))
+      : 0;
+  return (
+    <div
+      className="pointer-events-none absolute top-0 bottom-0 z-30"
+      style={{ left: `${percent}%` }}
+    >
+      <div className="absolute top-0 bottom-0 -left-px w-0.5 bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.85)]" />
+      <button
+        type="button"
+        className="pointer-events-auto absolute -top-0.5 -left-[7px] flex h-4 w-3.5 cursor-ew-resize items-center justify-center rounded-b-md bg-rose-400 text-black shadow-[0_2px_10px_rgba(251,113,133,0.75)]"
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={onPointerUp}
+        aria-label="拖拽时间轴播放头"
+        title="拖拽播放头定位"
+      >
+        <span className="h-1.5 w-0.5 rounded bg-black/50" />
+      </button>
     </div>
   );
 }

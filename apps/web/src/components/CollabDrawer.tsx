@@ -184,8 +184,10 @@ export default function CollabDrawer() {
               </div>
             ) : (
               messages.map((message) => {
-                const isSelf =
-                  message.actorName === identity.name && message.actorColor === identity.color;
+                const isSelf = message.clientId
+                  ? message.clientId === identity.clientId
+                  : message.actorName === identity.name &&
+                    message.actorColor === identity.color;
                 const refShot = message.shotRefId
                   ? bundle.shots.find((shot) => shot.id === message.shotRefId)
                   : undefined;
@@ -343,7 +345,7 @@ export default function CollabDrawer() {
             </div>
           ) : (
             <ol className="relative space-y-2.5 before:absolute before:top-2 before:bottom-2 before:left-[13px] before:w-px before:bg-studio-border/70">
-              {[...activities].reverse().map((activity) => {
+              {activities.map((activity) => {
                 const canJumpShot =
                   activity.entityType === 'shot' &&
                   activity.entityId &&

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowRight,
   ArrowUp,
   BookOpenText,
   CheckCircle2,
@@ -94,6 +95,7 @@ export default function ScriptStudio() {
   const bundle = useStudioStore((state) => state.bundle);
   const activeEpisodeId = useStudioStore((state) => state.activeEpisodeId);
   const setActiveEpisodeId = useStudioStore((state) => state.setActiveEpisodeId);
+  const setActiveTab = useStudioStore((state) => state.setActiveTab);
   const createEpisode = useStudioStore((state) => state.createEpisode);
   const updateEpisode = useStudioStore((state) => state.updateEpisode);
   const deleteEpisode = useStudioStore((state) => state.deleteEpisode);
@@ -116,6 +118,7 @@ export default function ScriptStudio() {
   const [deletingEpisode, setDeletingEpisode] = useState(false);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
   const [creatingScene, setCreatingScene] = useState(false);
+  const [editorDirty, setEditorDirty] = useState(false);
   const editingRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -184,17 +187,31 @@ export default function ScriptStudio() {
   const handleSelectEpisode = (episodeId: string) => {
     if (episodeId === activeEpisode?.id) return;
     if (editingSceneId) {
+      if (
+        editorDirty &&
+        !window.confirm('当前场次有未保存的修改，切换分集将放弃这些修改，确定继续吗？')
+      ) {
+        return;
+      }
       releaseLock('scene', editingSceneId);
       clearActiveEntity('scene', editingSceneId);
       setEditingSceneId(null);
+      setEditorDirty(false);
     }
     setActiveEpisodeId(episodeId);
   };
 
   const handleStartEdit = (scene: ScriptScene) => {
     if (editingSceneId && editingSceneId !== scene.id) {
+      if (
+        editorDirty &&
+        !window.confirm('当前场次有未保存的修改，切换场次将放弃这些修改，确定继续吗？')
+      ) {
+        return;
+      }
       releaseLock('scene', editingSceneId);
       clearActiveEntity('scene', editingSceneId);
+      setEditorDirty(false);
     }
     const otherLock = otherLockForScene(scene.id);
     if (otherLock) {
@@ -214,6 +231,7 @@ export default function ScriptStudio() {
     releaseLock('scene', sceneId);
     clearActiveEntity('scene', sceneId);
     setEditingSceneId((current) => (current === sceneId ? null : current));
+    setEditorDirty(false);
   };
 
   const handleForceTakeover = (sceneId: string) => {
@@ -262,6 +280,15 @@ export default function ScriptStudio() {
     if (!activeEpisode) return;
     const target = index + delta;
     if (target < 0 || target >= scenes.length) return;
+    const blockingLock = otherLockForScene(scenes[index].id) ?? otherLockForScene(scenes[target].id);
+    if (blockingLock) {
+      pushToast({
+        tone: 'warning',
+        title: '无法调整场次顺序',
+        message: `${formatMemberTag(blockingLock.holderRole, blockingLock.holderName)} 正在编辑相关场次，请等待对方释放或由导演强制接管。`,
+      });
+      return;
+    }
     const ids = scenes.map((scene) => scene.id);
     const temp = ids[index];
     ids[index] = ids[target];
@@ -287,10 +314,8 @@ export default function ScriptStudio() {
   const activeStats = activeEpisode ? shotsByEpisode.get(activeEpisode.id) : undefined;
   const totalDialogueLines = scenes.reduce((sum, scene) => sum + scene.dialogueLines.length, 0);
   const totalHookScenes = scenes.filter((scene) => splitHookTags(scene.hookTag).length > 0).length;
-  const activeOtherLockSceneId = editingSceneId ? otherLockForScene(editingSceneId) : null;
-
   return (
-    <div className="flex h-[calc(100vh-58px)] overflow-hidden">
+    <div className="flex h-full overflow-hidden">
       {/* Episode sidebar */}
       <aside className="hidden w-[248px] shrink-0 flex-col border-r border-studio-border/70 bg-studio-panel/40 backdrop-blur-sm md:flex xl:w-[272px]">
         <div className="flex items-center justify-between border-b border-studio-border/70 px-3.5 py-3">
@@ -445,7 +470,9 @@ export default function ScriptStudio() {
           <div className="mx-auto flex max-w-5xl flex-col gap-3">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="eyebrow flex items-center gap-2">
+                <div className="eyebrow flex flex-wrap items-center gap-2">
+                  <span className="text-amber-300">STEP 1 / 4 · 剧本拆解</span>
+                  <span className="text-slate-600">/</span>
                   <span>Script Studio · 剧本工坊</span>
                   {activeEpisode ? (
                     <span className="timecode rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
@@ -453,6 +480,9 @@ export default function ScriptStudio() {
                     </span>
                   ) : null}
                 </div>
+                <p className="mt-1 max-w-2xl text-[11px] leading-5 text-slate-400">
+                  第 1 步目标：粘贴或编写剧本 → AI 拆解出结构化场次、角色/场景资产与分镜镜头。
+                </p>
                 <div className="mt-1 flex flex-wrap items-center gap-2">
                   <h1 className="truncate text-xl font-bold tracking-tight text-white">
                     {activeEpisode ? activeEpisode.title : '尚未创建分集'}
@@ -483,7 +513,22 @@ export default function ScriptStudio() {
                   </p>
                 ) : null}
               </div>
-              <div className="flex shrink-0 items-center gap-2">
+              <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('assets')}
+                  disabled={scenes.length === 0}
+                  className={cn(
+                    'btn btn-sm',
+                    scenes.length > 0
+                      ? 'btn-secondary !border-emerald-400/40 !text-emerald-200'
+                      : 'btn-secondary opacity-40',
+                  )}
+                  title={scenes.length > 0 ? '进入第 2 步：为角色与场景生成定妆视觉卡' : '先完成剧本拆解或新增场次'}
+                >
+                  下一步：去资产定妆 (Step 2)
+                  <ArrowRight className="h-3.5 w-3.5" />
+                </button>
                 <button
                   type="button"
                   onClick={() => setBreakdownOpen(true)}
@@ -511,25 +556,50 @@ export default function ScriptStudio() {
               </div>
             </div>
 
-            {/* Mobile episode pills */}
+            {/* Mobile episode switcher with edit / delete actions */}
             {episodes.length > 0 ? (
-              <div className="-mx-1 flex gap-1.5 overflow-x-auto px-1 pb-0.5 md:hidden">
+              <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-0.5 md:hidden">
                 {episodes.map((episode) => {
                   const isActive = episode.id === activeEpisode?.id;
                   return (
-                    <button
+                    <div
                       key={episode.id}
-                      type="button"
-                      onClick={() => handleSelectEpisode(episode.id)}
                       className={cn(
-                        'shrink-0 rounded-full border px-2.5 py-1 text-[11px] font-medium transition',
+                        'flex shrink-0 items-center gap-1 rounded-full border pr-1 pl-0.5 transition',
                         isActive
-                          ? 'border-amber-400/60 bg-amber-400/15 text-amber-200'
-                          : 'border-studio-border bg-studio-panel text-slate-400',
+                          ? 'border-amber-400/60 bg-amber-400/15'
+                          : 'border-studio-border bg-studio-panel',
                       )}
                     >
-                      第{episode.episodeNumber}集 · {episode.title}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSelectEpisode(episode.id)}
+                        className={cn(
+                          'rounded-full px-2 py-1 text-[11px] font-medium',
+                          isActive ? 'text-amber-200' : 'text-slate-400',
+                        )}
+                      >
+                        第{episode.episodeNumber}集 · {episode.title}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEpisodeDialog({ mode: 'edit', episode })}
+                        className="rounded-full p-1 text-slate-400 hover:bg-black/30 hover:text-amber-200"
+                        title="编辑分集信息"
+                        aria-label={`编辑第 ${episode.episodeNumber} 集`}
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleteEpisodeTarget(episode)}
+                        className="rounded-full p-1 text-slate-400 hover:bg-black/30 hover:text-rose-300"
+                        title="删除分集"
+                        aria-label={`删除第 ${episode.episodeNumber} 集`}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
                   );
                 })}
                 <button
@@ -540,15 +610,6 @@ export default function ScriptStudio() {
                   + 新分集
                 </button>
               </div>
-            ) : null}
-
-            {activeOtherLockSceneId ? (
-              <LockBanner
-                lock={activeOtherLockSceneId}
-                canForce={identity.role === 'director'}
-                onForce={() => handleForceTakeover(activeOtherLockSceneId.entityId)}
-                note="你正在编辑的场次已被其他成员锁定，输入已暂时禁用。"
-              />
             ) : null}
           </div>
         </header>
@@ -627,6 +688,7 @@ export default function ScriptStudio() {
                   onForceTakeover={() => handleForceTakeover(scene.id)}
                   onMove={(delta) => void handleMoveScene(index, delta)}
                   reorderDisabled={Boolean(editingSceneId)}
+                  onDirtyChange={setEditorDirty}
                 />
               ))
             )}
@@ -637,15 +699,25 @@ export default function ScriptStudio() {
                   <Users className="h-3 w-3" />
                   共 {scenes.length} 场 · {totalDialogueLines} 条对白 · 修改自动实时同步给全剧组
                 </span>
-                <button
-                  type="button"
-                  onClick={() => void handleAddScene()}
-                  disabled={Boolean(editingSceneId) || creatingScene}
-                  className="btn btn-ghost btn-xs"
-                >
-                  <Plus className="h-3 w-3" />
-                  继续新增场次
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleAddScene()}
+                    disabled={Boolean(editingSceneId) || creatingScene}
+                    className="btn btn-ghost btn-xs"
+                  >
+                    <Plus className="h-3 w-3" />
+                    继续新增场次
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('assets')}
+                    className="btn btn-secondary btn-xs !border-emerald-400/40 !text-emerald-200"
+                  >
+                    下一步：去资产定妆 (Step 2)
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                </div>
               </div>
             ) : null}
           </div>
@@ -802,6 +874,7 @@ function SceneCard({
   onForceTakeover,
   onMove,
   reorderDisabled,
+  onDirtyChange,
 }: {
   scene: ScriptScene;
   index: number;
@@ -813,11 +886,13 @@ function SceneCard({
   onForceTakeover: () => void;
   onMove: (delta: number) => void;
   reorderDisabled: boolean;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   const identity = useStudioStore((state) => state.identity);
   const locks = useStudioStore((state) => state.locks);
   const peers = useStudioStore((state) => state.peers);
   const deleteScene = useStudioStore((state) => state.deleteScene);
+  const pushToast = useStudioStore((state) => state.pushToast);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
 
@@ -843,6 +918,15 @@ function SceneCard({
   const isLocked = Boolean(otherLock);
 
   const handleDelete = async () => {
+    if (otherLock) {
+      pushToast({
+        tone: 'warning',
+        title: '场次已被锁定',
+        message: `${formatMemberTag(otherLock.holderRole, otherLock.holderName)} 正在编辑此场次，无法删除。`,
+      });
+      setConfirmDelete(false);
+      return;
+    }
     setDeleting(true);
     const ok = await deleteScene(scene.id);
     setDeleting(false);
@@ -899,8 +983,7 @@ function SceneCard({
           lockedByOther={isLocked}
           onCancel={onCancelEdit}
           onSaved={onSaved}
-          onForceTakeover={onForceTakeover}
-          canForce={identity.role === 'director'}
+          onDirtyChange={onDirtyChange}
         />
       ) : (
         <div className="p-4 sm:p-5">
@@ -1098,28 +1181,16 @@ function SceneEditor({
   lockedByOther,
   onCancel,
   onSaved,
-  onForceTakeover,
-  canForce,
+  onDirtyChange,
 }: {
   scene: ScriptScene;
   lockedByOther: boolean;
   onCancel: () => void;
   onSaved: () => void;
-  onForceTakeover: () => void;
-  canForce: boolean;
+  onDirtyChange: (dirty: boolean) => void;
 }) {
   const updateScene = useStudioStore((state) => state.updateScene);
-  const identity = useStudioStore((state) => state.identity);
-  const locks = useStudioStore((state) => state.locks);
   const pushToast = useStudioStore((state) => state.pushToast);
-
-  const otherLock =
-    locks.find(
-      (lock) =>
-        lock.entityType === 'scene' &&
-        lock.entityId === scene.id &&
-        lock.clientId !== identity.clientId,
-    ) ?? null;
 
   const [heading, setHeading] = useState(scene.heading);
   const [location, setLocation] = useState(scene.location);
@@ -1138,6 +1209,101 @@ function SceneEditor({
   );
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+
+  const buildSignature = (
+    values: {
+      heading: string;
+      location: string;
+      timeOfDay: string;
+      hookTag: string;
+      action: string;
+      notes: string;
+    },
+    dialogue: DialogueDraft[],
+  ) =>
+    JSON.stringify({
+      ...values,
+      lines: dialogue.map((line) => ({
+        id: line.id ?? null,
+        speaker: line.speaker,
+        emotion: line.emotion,
+        text: line.text,
+      })),
+    });
+
+  const draftSignature = buildSignature(
+    { heading, location, timeOfDay, hookTag, action, notes },
+    lines,
+  );
+  const baselineRef = useRef<string | null>(null);
+  if (baselineRef.current === null) baselineRef.current = draftSignature;
+  const dirty = draftSignature !== baselineRef.current;
+  const lastSceneVersionRef = useRef('');
+
+  useEffect(() => {
+    onDirtyChange(dirty);
+  }, [dirty, onDirtyChange]);
+
+  useEffect(() => {
+    return () => onDirtyChange(false);
+  }, [onDirtyChange]);
+
+  // Sync remote WS edits when the local form has no unsaved changes.
+  useEffect(() => {
+    const version = JSON.stringify([
+      scene.updatedAt,
+      scene.heading,
+      scene.location,
+      scene.timeOfDay,
+      scene.hookTag,
+      scene.action,
+      scene.notes,
+      scene.dialogueLines,
+    ]);
+    if (lastSceneVersionRef.current === '') {
+      lastSceneVersionRef.current = version;
+      return;
+    }
+    if (version === lastSceneVersionRef.current) return;
+    lastSceneVersionRef.current = version;
+    if (dirty) return;
+    const remoteLines: DialogueDraft[] = scene.dialogueLines.map((line) => ({
+      key: line.id || nextDialogueKey(),
+      id: line.id,
+      speaker: line.speaker,
+      emotion: line.emotion || '平静',
+      text: line.text,
+    }));
+    const nextValues = {
+      heading: scene.heading,
+      location: scene.location,
+      timeOfDay: scene.timeOfDay || '夜',
+      hookTag: scene.hookTag ?? '',
+      action: scene.action,
+      notes: scene.notes,
+    };
+    setHeading(nextValues.heading);
+    setLocation(nextValues.location);
+    setTimeOfDay(nextValues.timeOfDay);
+    setHookTag(nextValues.hookTag);
+    setAction(nextValues.action);
+    setNotes(nextValues.notes);
+    setLines(remoteLines);
+    baselineRef.current = buildSignature(nextValues, remoteLines);
+    setFormError('');
+    pushToast({
+      tone: 'info',
+      title: '已同步协作更新',
+      message: '其他成员刚刚更新了本场次，内容已自动同步。',
+    });
+  }, [scene, dirty, pushToast]);
+
+  const handleCancel = () => {
+    if (dirty && !window.confirm('当前场次有未保存的修改，确定放弃并退出编辑吗？')) {
+      return;
+    }
+    onCancel();
+  };
 
   const addLine = () => {
     setLines((current) => [
@@ -1216,17 +1382,6 @@ function SceneEditor({
 
   return (
     <form onSubmit={handleSave} className="p-4 sm:p-5">
-      {otherLock ? (
-        <div className="mb-3">
-          <LockBanner
-            lock={otherLock}
-            canForce={canForce}
-            onForce={onForceTakeover}
-            note="保存已锁定，可等待对方释放或由导演强制接管"
-          />
-        </div>
-      ) : null}
-
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <span className="timecode rounded-md border border-amber-400/50 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
@@ -1240,7 +1395,7 @@ function SceneEditor({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={onCancel}
+            onClick={handleCancel}
             disabled={saving}
             className="btn btn-secondary btn-xs"
           >
@@ -1450,7 +1605,7 @@ function SceneEditor({
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={onCancel}
+            onClick={handleCancel}
             disabled={saving}
             className="btn btn-secondary btn-xs"
           >
@@ -1622,6 +1777,7 @@ function BreakdownModal({
   const bundle = useStudioStore((state) => state.bundle);
   const runBreakdown = useStudioStore((state) => state.runBreakdown);
   const polishScript = useStudioStore((state) => state.polishScript);
+  const setActiveTab = useStudioStore((state) => state.setActiveTab);
 
   const nextNumber = useMemo(() => {
     const max = bundle?.episodes.reduce((acc, episode) => Math.max(acc, episode.episodeNumber), 0) ?? 0;
@@ -1643,6 +1799,7 @@ function BreakdownModal({
   } | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
+  const [completed, setCompleted] = useState(false);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -1689,8 +1846,64 @@ function BreakdownModal({
     };
     const ok = await runBreakdown(input, activeEpisode?.id ?? null);
     setSubmitting(false);
-    if (ok) onClose();
+    if (ok) setCompleted(true);
   };
+
+  if (completed) {
+    const totalScenes = bundle?.scenes.length ?? 0;
+    const totalAssets = bundle?.assets.length ?? 0;
+    const totalShots = bundle?.shots.length ?? 0;
+    return (
+      <div
+        className="modal-backdrop"
+        onMouseDown={(event) => {
+          if (event.target === event.currentTarget) onClose();
+        }}
+      >
+        <div className="modal-card max-w-lg" role="dialog" aria-modal="true" aria-label="AI 拆解完成">
+          <div className="flex flex-col items-center px-6 py-7 text-center">
+            <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-emerald-400/40 bg-emerald-400/10 text-emerald-300">
+              <CheckCircle2 className="h-7 w-7" />
+            </div>
+            <h2 className="mt-3 text-base font-bold text-white">剧本拆解完成</h2>
+            <p className="mt-1.5 max-w-sm text-xs leading-5 text-slate-400">
+              已拆解出结构化场次、角色/场景资产与分镜镜头，并实时同步给全剧组。下一步先去资产定妆库补全角色与场景视觉卡。
+            </p>
+            <div className="mt-4 grid w-full grid-cols-3 gap-2">
+              <div className="rounded-xl border border-studio-border-soft bg-black/20 px-2 py-2.5">
+                <div className="timecode text-lg font-bold text-white">{totalScenes}</div>
+                <div className="text-[10px] text-slate-500">场次</div>
+              </div>
+              <div className="rounded-xl border border-studio-border-soft bg-black/20 px-2 py-2.5">
+                <div className="timecode text-lg font-bold text-white">{totalAssets}</div>
+                <div className="text-[10px] text-slate-500">定妆资产</div>
+              </div>
+              <div className="rounded-xl border border-studio-border-soft bg-black/20 px-2 py-2.5">
+                <div className="timecode text-lg font-bold text-white">{totalShots}</div>
+                <div className="text-[10px] text-slate-500">分镜镜头</div>
+              </div>
+            </div>
+          </div>
+          <div className="flex flex-col-reverse justify-end gap-2 border-t border-studio-border/80 bg-black/20 px-5 py-3 sm:flex-row">
+            <button type="button" onClick={onClose} className="btn btn-secondary btn-sm">
+              留在剧本页微调
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setActiveTab('assets');
+                onClose();
+              }}
+              className="btn btn-primary btn-sm"
+            >
+              下一步：去资产定妆 (Step 2)
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div

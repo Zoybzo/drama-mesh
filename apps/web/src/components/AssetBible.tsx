@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   Camera,
+  CheckCircle2,
   Clapperboard,
   Hash,
   Image as ImageIcon,
@@ -112,14 +114,35 @@ export default function AssetBible() {
   const identity = useStudioStore((state) => state.identity);
   const locks = useStudioStore((state) => state.locks);
   const peers = useStudioStore((state) => state.peers);
+  const startBatchGenerateAssets = useStudioStore((state) => state.startBatchGenerateAssets);
+  const setActiveTab = useStudioStore((state) => state.setActiveTab);
+  const pushToast = useStudioStore((state) => state.pushToast);
 
   const [query, setQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | AssetType>('all');
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [batchStarting, setBatchStarting] = useState(false);
 
   const assets = bundle?.assets ?? [];
   const shots = bundle?.shots ?? [];
+  const assetsWithImage = assets.filter((asset) => Boolean(asset.referenceImageUrl)).length;
+  const missingImageCount = assets.length - assetsWithImage;
+
+  const handleBatchGenerate = async () => {
+    if (assets.length === 0) {
+      pushToast({ tone: 'info', message: '还没有资产，请先在 Step 1 拆解剧本或手动新建资产。' });
+      return;
+    }
+    if (missingImageCount === 0) {
+      pushToast({ tone: 'info', message: '所有资产均已有定妆参考图，无需批量生成。' });
+      return;
+    }
+    setBatchStarting(true);
+    const job = await startBatchGenerateAssets({ onlyMissing: true });
+    setBatchStarting(false);
+    if (!job) return;
+  };
 
   useEffect(() => {
     if (selectedAssetId && bundle && !bundle.assets.some((asset) => asset.id === selectedAssetId)) {
@@ -176,7 +199,7 @@ export default function AssetBible() {
         <div className="mx-auto max-w-[1500px]">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
-              <div className="eyebrow">Asset Bible · 资产定妆库</div>
+              <div className="eyebrow">STEP 2 / 4 · Asset Bible · 资产定妆库</div>
               <h1 className="mt-1 flex items-center gap-2.5 text-xl font-bold tracking-tight text-white">
                 角色 · 场景 · 道具定妆库
                 <span className="timecode rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] font-semibold text-slate-400">
@@ -184,7 +207,7 @@ export default function AssetBible() {
                 </span>
               </h1>
               <p className="mt-1 text-[11px] text-slate-400">
-                统一锁定外观提示词与 Consistency Seed，让每一镜的角色与场景都保持一致。
+                第 2 步目标：为角色 / 场景 / 道具定妆并锁定参考图与 Consistency Seed，保证每一镜外观一致。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -206,6 +229,56 @@ export default function AssetBible() {
               >
                 <Plus className="h-4 w-4" />
                 新建资产
+              </button>
+            </div>
+          </div>
+
+          {/* 定妆进度与步骤操作 */}
+          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-studio-border-soft bg-black/20 px-3 py-2">
+            <div className="flex min-w-[180px] flex-1 items-center gap-2">
+              <span className="flex items-center gap-1 text-[11px] font-semibold text-slate-300">
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                已定妆 <span className="timecode text-emerald-300">{assetsWithImage}/{assets.length}</span>
+              </span>
+              <div className="h-1.5 min-w-[80px] flex-1 overflow-hidden rounded-full bg-black/50">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-cyan-400 transition-all duration-500"
+                  style={{ width: `${assets.length > 0 ? Math.round((assetsWithImage / assets.length) * 100) : 0}%` }}
+                />
+              </div>
+              {missingImageCount > 0 ? (
+                <span className="rounded-full border border-amber-400/35 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                  {missingImageCount} 个待定妆
+                </span>
+              ) : assets.length > 0 ? (
+                <span className="rounded-full border border-emerald-400/35 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
+                  全部已定妆
+                </span>
+              ) : null}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void handleBatchGenerate()}
+                disabled={batchStarting || missingImageCount === 0 || assets.length === 0}
+                className="btn btn-secondary btn-xs"
+                title="为所有尚无参考图的资产批量生成定妆视觉卡"
+              >
+                {batchStarting ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3 w-3 text-amber-300" />
+                )}
+                {batchStarting ? '正在提交批量任务…' : `一键生成全部缺失定妆卡${missingImageCount > 0 ? ` (${missingImageCount})` : ''}`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('storyboard')}
+                disabled={assets.length === 0}
+                className="btn btn-primary btn-xs"
+              >
+                下一步：进入分镜导演台 (Step 3)
+                <ArrowRight className="h-3 w-3" />
               </button>
             </div>
           </div>
@@ -305,6 +378,7 @@ export default function AssetBible() {
                   asset.referenceImageUrl ||
                   asset.wardrobes.find((wardrobe) => wardrobe.imageUrl)?.imageUrl ||
                   '';
+                const missingReference = !asset.referenceImageUrl;
                 const refCount = referenceCounts.get(asset.id) ?? 0;
                 return (
                   <button
@@ -313,7 +387,11 @@ export default function AssetBible() {
                     onClick={() => setSelectedAssetId(asset.id)}
                     className={cn(
                       'group overflow-hidden rounded-2xl border bg-studio-panel/70 text-left transition duration-200 hover:-translate-y-0.5 hover:bg-studio-panel',
-                      lock ? '' : 'border-studio-border hover:border-studio-border-strong hover:shadow-[0_20px_50px_-30px_rgba(0,0,0,0.9)]',
+                      lock
+                        ? ''
+                        : missingReference
+                          ? 'border-amber-400/45 hover:border-amber-400/70 hover:shadow-[0_20px_50px_-30px_rgba(251,191,36,0.35)]'
+                          : 'border-studio-border hover:border-studio-border-strong hover:shadow-[0_20px_50px_-30px_rgba(0,0,0,0.9)]',
                     )}
                     style={
                       lock
@@ -329,7 +407,7 @@ export default function AssetBible() {
                         <img
                           src={mediaUrl(preview)}
                           alt={asset.name}
-                          loading="eager"
+                          loading="lazy"
                           className="h-full w-full object-cover object-top transition duration-500 group-hover:scale-[1.03]"
                         />
                       ) : (
@@ -351,15 +429,23 @@ export default function AssetBible() {
                         </div>
                       )}
                       <div className="absolute inset-x-0 top-0 flex items-start justify-between gap-2 bg-gradient-to-b from-black/70 via-black/20 to-transparent p-2.5">
-                        <span
-                          className={cn(
-                            'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold backdrop-blur',
-                            style.badge,
-                          )}
-                        >
-                          <Icon className="h-3 w-3" />
-                          {assetTypeLabel(asset.type)}
-                        </span>
+                        <div className="flex flex-col items-start gap-1">
+                          <span
+                            className={cn(
+                              'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold backdrop-blur',
+                              style.badge,
+                            )}
+                          >
+                            <Icon className="h-3 w-3" />
+                            {assetTypeLabel(asset.type)}
+                          </span>
+                          {missingReference ? (
+                            <span className="inline-flex items-center gap-1 rounded-full border border-amber-300/60 bg-amber-400/20 px-2 py-0.5 text-[10px] font-bold text-amber-100 shadow-[0_0_18px_-4px_rgba(251,191,36,0.7)] backdrop-blur">
+                              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
+                              待定妆
+                            </span>
+                          ) : null}
+                        </div>
                         {lock ? (
                           <span
                             className="inline-flex max-w-[65%] items-center gap-1 truncate rounded-full border px-2 py-0.5 text-[10px] font-semibold backdrop-blur"
@@ -411,7 +497,7 @@ export default function AssetBible() {
                         {asset.summary || asset.appearancePrompt || '尚未填写资产简介与外观提示词…'}
                       </p>
                       <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                        {asset.wardrobes.length > 0 ? (
+                        {asset.type === 'character' && asset.wardrobes.length > 0 ? (
                           <span className="chip !py-0.5 !text-[10px]">
                             <Shirt className="h-2.5 w-2.5 text-violet-300" />
                             {asset.wardrobes.length} 套造型
@@ -771,6 +857,7 @@ function AssetEditorDrawer({
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadingWardrobeKey, setUploadingWardrobeKey] = useState<string | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [formError, setFormError] = useState('');
@@ -785,9 +872,17 @@ function AssetEditorDrawer({
     };
   }, [asset.id, acquireLock, releaseLock, setActiveEntity, clearActiveEntity]);
 
+  const lastAssetVersionRef = useRef('');
+  const dirtyRef = useRef(false);
+
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !saving && !generating && !uploading) onClose();
+      if (event.key === 'Escape' && !saving && !generating && !uploading) {
+        if (dirtyRef.current && !window.confirm('资产设定有未保存的修改，确定关闭并放弃修改吗？')) {
+          return;
+        }
+        onClose();
+      }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -834,6 +929,44 @@ function AssetEditorDrawer({
       })
     );
   }, [asset, draft]);
+  dirtyRef.current = dirty;
+
+  const requestClose = () => {
+    if (saving || generating || uploading) return;
+    if (dirty && !window.confirm('资产设定有未保存的修改，确定关闭并放弃修改吗？')) {
+      return;
+    }
+    onClose();
+  };
+
+  // Sync remote WS updates when the local draft has no unsaved edits.
+  useEffect(() => {
+    const version = JSON.stringify([
+      asset.updatedAt,
+      asset.type,
+      asset.name,
+      asset.summary,
+      asset.appearancePrompt,
+      asset.consistencySeed,
+      asset.voiceProfile,
+      asset.referenceImageUrl,
+      asset.tags,
+      asset.wardrobes,
+    ]);
+    if (lastAssetVersionRef.current === '') {
+      lastAssetVersionRef.current = version;
+      return;
+    }
+    if (version === lastAssetVersionRef.current) return;
+    lastAssetVersionRef.current = version;
+    if (dirtyRef.current) return;
+    setDraft(makeDraft(asset));
+    pushToast({
+      tone: 'info',
+      title: '已同步协作更新',
+      message: '其他成员刚刚更新了该资产，内容已自动同步。',
+    });
+  }, [asset, pushToast]);
 
   const patchDraft = (patch: Partial<AssetDraft>) => {
     setDraft((current) => ({ ...current, ...patch }));
@@ -846,6 +979,14 @@ function AssetEditorDrawer({
       return;
     }
     setGenerating(true);
+    if (dirty) {
+      const saved = await persistDraft();
+      if (!saved) {
+        setGenerating(false);
+        return;
+      }
+      pushToast({ tone: 'info', message: '已先自动保存资产草稿，正在生成定妆视觉卡…' });
+    }
     const updated = await generateAssetImage(asset.id);
     setGenerating(false);
     if (updated) {
@@ -873,6 +1014,24 @@ function AssetEditorDrawer({
       }
     }
     setUploading(false);
+  };
+
+  const handleWardrobeUpload = async (key: string, file: File | undefined) => {
+    if (!file) return;
+    if (lockedByOther) {
+      pushToast({ tone: 'warning', message: '资产正被其他成员编辑，无法上传造型参考图' });
+      return;
+    }
+    setUploadingWardrobeKey(key);
+    const uploaded = await uploadFile(file);
+    setUploadingWardrobeKey(null);
+    if (uploaded) {
+      patchWardrobe(key, { imageUrl: uploaded.url });
+      pushToast({
+        tone: 'success',
+        message: '造型参考图已上传，保存资产设定后生效',
+      });
+    }
   };
 
   const handleTakeover = () => {
@@ -912,31 +1071,33 @@ function AssetEditorDrawer({
     }));
   };
 
-  const handleSave = async () => {
+  const persistDraft = async (): Promise<Asset | null> => {
     if (lockedByOther) {
       setFormError('该资产正被其他成员锁定，请等待释放或由导演强制接管。');
-      return;
+      return null;
     }
     const name = draft.name.trim();
     if (!name) {
       setFormError('必须填写资产名称');
-      return;
+      return null;
     }
     const wardrobes: WardrobeItemInput[] = [];
-    for (let i = 0; i < draft.wardrobes.length; i += 1) {
-      const item = draft.wardrobes[i];
-      const itemName = item.name.trim();
-      if (!itemName && !item.description.trim() && !item.imageUrl.trim()) continue;
-      if (!itemName) {
-        setFormError(`第 ${i + 1} 套衣橱造型缺少名称`);
-        return;
+    if (draft.type === 'character') {
+      for (let i = 0; i < draft.wardrobes.length; i += 1) {
+        const item = draft.wardrobes[i];
+        const itemName = item.name.trim();
+        if (!itemName && !item.description.trim() && !item.imageUrl.trim()) continue;
+        if (!itemName) {
+          setFormError(`第 ${i + 1} 套衣橱造型缺少名称`);
+          return null;
+        }
+        wardrobes.push({
+          ...(item.id ? { id: item.id } : {}),
+          name: itemName,
+          description: item.description.trim(),
+          ...(item.imageUrl.trim() ? { imageUrl: item.imageUrl.trim() } : {}),
+        });
       }
-      wardrobes.push({
-        ...(item.id ? { id: item.id } : {}),
-        name: itemName,
-        description: item.description.trim(),
-        ...(item.imageUrl.trim() ? { imageUrl: item.imageUrl.trim() } : {}),
-      });
     }
     const tags = Array.from(
       new Set(
@@ -963,10 +1124,36 @@ function AssetEditorDrawer({
     setSaving(false);
     if (updated) {
       setDraft(makeDraft(updated));
+      lastAssetVersionRef.current = JSON.stringify([
+        updated.updatedAt,
+        updated.type,
+        updated.name,
+        updated.summary,
+        updated.appearancePrompt,
+        updated.consistencySeed,
+        updated.voiceProfile,
+        updated.referenceImageUrl,
+        updated.tags,
+        updated.wardrobes,
+      ]);
     }
+    return updated ?? null;
+  };
+
+  const handleSave = async () => {
+    await persistDraft();
   };
 
   const handleDelete = async () => {
+    if (lockedByOther) {
+      pushToast({
+        tone: 'warning',
+        title: '资产已被锁定',
+        message: `${lock ? formatMemberTag(lock.holderRole, lock.holderName) : '其他成员'} 正在编辑此资产，无法删除。`,
+      });
+      setConfirmDelete(false);
+      return;
+    }
     setDeleting(true);
     const ok = await deleteAsset(asset.id);
     setDeleting(false);
@@ -980,7 +1167,7 @@ function AssetEditorDrawer({
       className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[3px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !saving && !generating && !uploading) {
-          onClose();
+          requestClose();
         }
       }}
     >
@@ -1018,7 +1205,7 @@ function AssetEditorDrawer({
             ) : null}
             <button
               type="button"
-              onClick={onClose}
+              onClick={requestClose}
               className="rounded-lg border border-studio-border bg-studio-panel/70 p-1.5 text-slate-400 hover:text-white"
               aria-label="关闭资产详情"
             >
@@ -1287,7 +1474,8 @@ function AssetEditorDrawer({
             ) : null}
           </section>
 
-          {/* Wardrobes */}
+          {/* Wardrobes（仅角色展示衣橱） */}
+          {draft.type === 'character' ? (
           <section className="panel-inset space-y-3 p-3.5">
             <div className="flex items-center justify-between">
               <h3 className="section-heading">
@@ -1366,15 +1554,46 @@ function AssetEditorDrawer({
                       <img
                         src={mediaUrl(item.imageUrl.trim())}
                         alt={item.name || '造型图'}
-                        loading="eager"
+                        loading="lazy"
                         className="mt-2 h-20 w-full rounded-lg border border-studio-border object-cover"
                       />
                     ) : null}
+                    <div className="mt-2 flex items-center justify-between gap-2">
+                      <span className="text-[10px] text-slate-600">
+                        造型参考图可直传本地图片，或填写上方 URL
+                      </span>
+                      <label
+                        className={cn(
+                          'btn btn-secondary btn-xs cursor-pointer',
+                          (lockedByOther || uploadingWardrobeKey === item.key) &&
+                            'pointer-events-none opacity-50',
+                        )}
+                      >
+                        {uploadingWardrobeKey === item.key ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Upload className="h-3 w-3" />
+                        )}
+                        {uploadingWardrobeKey === item.key ? '上传中…' : '上传造型图'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          className="hidden"
+                          disabled={lockedByOther || uploadingWardrobeKey === item.key}
+                          onChange={(event) => {
+                            const file = event.target.files?.[0];
+                            event.target.value = '';
+                            void handleWardrobeUpload(item.key, file);
+                          }}
+                        />
+                      </label>
+                    </div>
                   </div>
                 ))}
               </div>
             )}
           </section>
+          ) : null}
 
           {formError ? (
             <div className="flex items-center gap-2 rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
