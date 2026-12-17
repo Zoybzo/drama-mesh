@@ -3,7 +3,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { isValidWav, synthesizeSoftVoiceWav } from '../engines/audio-engine.js';
+import { estimateSpeechDuration, isValidWav, synthesizeSoftVoiceWav } from '../engines/audio-engine.js';
 import { renderShotVideo, supportsSubtitlesFilter } from '../engines/ffmpeg-pipeline.js';
 import {
   FRAME_DIMENSIONS,
@@ -343,7 +343,34 @@ describe('Visual renderer, audio synthesis and FFmpeg render/export pipeline', (
     const totalShotDuration = shots.reduce((sum: number, shot: any) => sum + shot.durationSec, 0);
     const duration = Number(probe.format.duration);
     expect(duration).toBeGreaterThan(2);
-    expect(Math.abs(duration - totalShotDuration)).toBeLessThan(2.5);
+    // Default export mode is audioOverflow: 'extend', which never truncates below
+    // the planned shot durations, and lengthens shots whose dialogue audio runs long.
+    expect(duration).toBeGreaterThanOrEqual(totalShotDuration - 1.0);
+
+    const latestBundle = (await api<any>(t.baseUrl, 'GET', `/api/projects/${projectId}`)).body;
+    const episodeShots = latestBundle.shots
+      .filter((shot: any) => shot.episodeId === episodeId)
+      .sort((a: any, b: any) => a.orderIndex - b.orderIndex || a.id.localeCompare(b.id));
+    const maxExpectedDuration = episodeShots.reduce((sum: number, shot: any) => {
+      let maxAudioSec = 0;
+      if (shot.audioUrl) {
+        const audioPath = mediaFilePath(t, shot.audioUrl);
+        if (existsSync(audioPath)) {
+          const audioProbe = probeMedia(audioPath);
+          const probedDuration = Number(audioProbe.format?.duration);
+          if (Number.isFinite(probedDuration)) maxAudioSec = Math.max(maxAudioSec, probedDuration);
+        }
+      }
+      if (typeof shot.dialogue === 'string' && shot.dialogue.trim()) {
+        maxAudioSec = Math.max(maxAudioSec, estimateSpeechDuration(shot.dialogue));
+      }
+      const extendedSec = Math.max(
+        shot.durationSec,
+        Math.min(120, Math.ceil((maxAudioSec + 0.25) * 10) / 10),
+      );
+      return sum + extendedSec;
+    }, 0);
+    expect(duration).toBeLessThanOrEqual(maxExpectedDuration + 2.5);
 
     // HTTP Range streaming of the large exported file.
     const fileSize = statSync(outputPath).size;
