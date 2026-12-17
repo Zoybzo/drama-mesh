@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Clapperboard,
   FileText,
   Film,
   FolderKanban,
@@ -12,6 +13,7 @@ import {
   Radio,
   Scissors,
   Settings2,
+  Sparkles,
   Users,
   Wifi,
   WifiOff,
@@ -211,7 +213,7 @@ export default function TopBar() {
   }, [bundle, renderJobs, activeEpisodeId]);
 
   return (
-    <header className="glass-bar sticky top-0 z-40 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 sm:px-4 lg:h-[58px] lg:flex-nowrap lg:py-0">
+    <header className="glass-bar sticky top-0 z-40 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 px-3 py-2 sm:px-4 xl:h-[58px] xl:flex-nowrap xl:py-0">
       {/* Brand */}
       <button
         type="button"
@@ -325,7 +327,7 @@ export default function TopBar() {
 
       {/* Desktop production step bar */}
       <nav
-        className="ml-1 hidden items-center gap-1 rounded-xl border border-studio-border-soft bg-black/25 p-1 lg:flex"
+        className="ml-1 hidden items-center gap-1 rounded-xl border border-studio-border-soft bg-black/25 p-1 xl:flex"
         aria-label="制片步骤导航"
       >
         {WORK_TABS.map((tab, index) => {
@@ -447,13 +449,13 @@ export default function TopBar() {
           </span>
 
           {statusTone === 'live' ? (
-            <span className="timecode hidden rounded-md border border-emerald-400/25 bg-black/25 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 sm:inline">
+            <span className="timecode hidden rounded-md border border-emerald-400/25 bg-black/25 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-300 2xl:inline">
               {rttMs !== null ? `${rttMs}ms` : '--ms'}
             </span>
           ) : null}
 
           {stackPeers.length > 0 ? (
-            <span className="flex items-center -space-x-1.5 pl-0.5">
+            <span className="hidden items-center -space-x-1.5 pl-0.5 2xl:flex">
               {stackPeers.map((peer) => (
                 <PeerAvatar key={peer.clientId} peer={peer} size="xs" />
               ))}
@@ -466,6 +468,31 @@ export default function TopBar() {
           ) : null}
         </button>
 
+        {bundle ? (
+          <div className="hidden items-center gap-2 xl:flex">
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('drama:open-agent-crew'))}
+              className="group relative inline-flex items-center gap-1.5 rounded-lg border border-amber-400/55 bg-gradient-to-b from-amber-400/25 to-amber-500/[0.08] px-2.5 py-2 text-xs font-bold whitespace-nowrap text-amber-100 shadow-[0_0_22px_-10px_rgba(245,158,11,0.95)] transition hover:border-amber-300/75 hover:from-amber-400/35 hover:text-white"
+              title="AI 剧组指挥台 · 四岗 Agent 协同规划与一键改片"
+            >
+              <Sparkles className="h-4 w-4 text-amber-300 transition group-hover:scale-110" />
+              AI 剧组
+              <span className="absolute -top-1 -right-1 h-2 w-2 rounded-full border border-[#0d111b] bg-cyan-300 shadow-[0_0_8px_rgba(34,211,238,0.9)]" />
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('drama:open-benchmark'))}
+              className="btn btn-secondary !px-2.5 !py-2"
+              title="对标爆款拉片拆解 · 上传对标视频诊断本集节奏"
+              aria-label="对标爆款拉片拆解"
+            >
+              <Clapperboard className="h-4 w-4 text-cyan-300" />
+              <span className="hidden text-xs 2xl:inline">拉片</span>
+            </button>
+          </div>
+        ) : null}
+
         <button
           type="button"
           onClick={() => setSettingsModalOpen(true)}
@@ -473,7 +500,7 @@ export default function TopBar() {
           title="AI 引擎与外部模型设置"
         >
           <Settings2 className="h-4 w-4 text-amber-300" />
-          <span className="hidden text-xs xl:inline">AI 引擎</span>
+          <span className="hidden text-xs 2xl:inline">AI 引擎</span>
         </button>
 
         <button
@@ -488,7 +515,7 @@ export default function TopBar() {
           title="剧组实时聊天与协作动态"
         >
           <MessagesSquare className="h-4 w-4" />
-          <span className="hidden text-xs xl:inline">协作</span>
+          <span className="hidden text-xs 2xl:inline">协作</span>
           {unreadChatCount > 0 ? (
             <span className="absolute -top-1.5 -right-1.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full border border-[#0d111b] bg-rose-500 px-1 text-[10px] font-bold text-white shadow-lg">
               {unreadChatCount > 99 ? '99+' : unreadChatCount}
@@ -500,7 +527,7 @@ export default function TopBar() {
       {/* Mobile / narrow-screen clickable production step switcher */}
       {bundle ? (
         <nav
-          className="order-last flex w-full basis-full items-center gap-1 overflow-x-auto border-t border-studio-border-soft pt-1.5 pb-0.5 lg:hidden"
+          className="order-last flex w-full basis-full items-center gap-1 overflow-x-auto border-t border-studio-border-soft pt-1.5 pb-0.5 xl:hidden"
           aria-label="制片步骤导航（移动端）"
         >
           {WORK_TABS.map((tab, index) => {
@@ -541,6 +568,26 @@ export default function TopBar() {
               </div>
             );
           })}
+          <div className="sticky right-0 ml-auto flex shrink-0 items-center gap-1 border-l border-studio-border-soft bg-[#0c1018] pl-2">
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('drama:open-agent-crew'))}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-400/50 bg-amber-400/15 px-2 py-1 text-[11px] font-bold whitespace-nowrap text-amber-100 transition hover:border-amber-300/70 hover:bg-amber-400/25"
+              title="AI 剧组指挥台"
+            >
+              <Sparkles className="h-3 w-3" />
+              AI 剧组
+            </button>
+            <button
+              type="button"
+              onClick={() => window.dispatchEvent(new CustomEvent('drama:open-benchmark'))}
+              className="inline-flex items-center justify-center rounded-lg border border-cyan-400/35 bg-cyan-400/10 p-1.5 text-cyan-200 transition hover:border-cyan-300/70 hover:bg-cyan-400/20"
+              title="对标爆款拉片拆解"
+              aria-label="对标爆款拉片拆解"
+            >
+              <Clapperboard className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </nav>
       ) : null}
     </header>

@@ -12,6 +12,8 @@ import PinGateModal from './components/PinGateModal';
 import ToastContainer from './components/ToastContainer';
 import WorkflowGuideBar from './components/WorkflowGuideBar';
 import LockConflictModal from './components/LockConflictModal';
+import AgentCrewDrawer from './components/AgentCrewDrawer';
+import BenchmarkModal from './components/BenchmarkModal';
 import { useStudioStore } from './store/useStudioStore';
 
 export default function App() {
@@ -66,6 +68,8 @@ export default function App() {
       <LanCollabModal />
       <PinGateModal />
       <LockConflictModal />
+      <AgentCrewDrawer />
+      <BenchmarkModal />
       <ToastContainer />
     </div>
   );
