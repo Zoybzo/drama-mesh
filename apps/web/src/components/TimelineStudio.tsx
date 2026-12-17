@@ -41,6 +41,7 @@ import {
   type Shot,
 } from '@drama-mesh/shared';
 import { api, mediaUrl } from '../lib/api';
+import { productionPackUrl } from '../lib/api-director';
 import {
   getPlayhead,
   setPlayhead as setPlayheadValue,
@@ -117,6 +118,9 @@ export default function TimelineStudio() {
   const [uploadingBgm, setUploadingBgm] = useState(false);
   const [durationDraft, setDurationDraft] = useState('');
   const [savingDuration, setSavingDuration] = useState(false);
+  const [trimStartDraft, setTrimStartDraft] = useState('');
+  const [trimEndDraft, setTrimEndDraft] = useState('');
+  const [savingTrim, setSavingTrim] = useState(false);
   const [startingExport, setStartingExport] = useState(false);
   const [exportError, setExportError] = useState('');
   const [exportOptions, setExportOptions] = useState<Required<ExportMp4Options>>({
@@ -307,6 +311,21 @@ export default function TimelineStudio() {
       setDurationDraft('');
     }
   }, [currentShot?.id, currentShot?.durationSec]);
+
+  /* Sync trim in/out drafts with current shot */
+  useEffect(() => {
+    if (currentShot) {
+      setTrimStartDraft(
+        currentShot.trimStartSec != null ? String(currentShot.trimStartSec) : '',
+      );
+      setTrimEndDraft(
+        currentShot.trimEndSec != null ? String(currentShot.trimEndSec) : '',
+      );
+    } else {
+      setTrimStartDraft('');
+      setTrimEndDraft('');
+    }
+  }, [currentShot?.id, currentShot?.trimStartSec, currentShot?.trimEndSec]);
 
   /* Clamp playhead / stop when timeline empties */
   useEffect(() => {
@@ -690,6 +709,63 @@ export default function TimelineStudio() {
     setSavingDuration(false);
     if (updated) {
       setDurationDraft(String(updated.durationSec));
+    }
+  };
+
+  const trimDirty = currentShot
+    ? trimStartDraft.trim() !==
+        (currentShot.trimStartSec != null ? String(currentShot.trimStartSec) : '') ||
+      trimEndDraft.trim() !==
+        (currentShot.trimEndSec != null ? String(currentShot.trimEndSec) : '')
+    : false;
+
+  const handleSaveTrim = async () => {
+    if (!currentShot || savingTrim) return;
+    if (otherLock) {
+      pushToast({
+        tone: 'warning',
+        message: '镜头正被其他成员锁定，请等待释放或由导演强制接管。',
+      });
+      return;
+    }
+    const rawStart = trimStartDraft.trim();
+    const rawEnd = trimEndDraft.trim();
+    const start = rawStart === '' ? null : Number(rawStart);
+    const end = rawEnd === '' ? null : Number(rawEnd);
+    if (
+      (start !== null && (!Number.isFinite(start) || start < 0 || start > 120)) ||
+      (end !== null && (!Number.isFinite(end) || end < 0 || end > 120))
+    ) {
+      pushToast({
+        tone: 'warning',
+        message: '请输入 0 到 120 秒之间的有效入点 / 出点（留空表示不裁切）。',
+      });
+      return;
+    }
+    if (start !== null && end !== null && end <= start) {
+      pushToast({ tone: 'warning', message: '视频出点必须大于入点。' });
+      return;
+    }
+    if (!trimDirty) return;
+    setSavingTrim(true);
+    const updated = await updateShot(
+      currentShot.id,
+      { trimStartSec: start, trimEndSec: end },
+      {
+        successMessage:
+          start === null && end === null
+            ? '已清除视频裁切，使用完整片段'
+            : `视频裁切已保存：入点 ${start ?? 0}s → 出点 ${end ?? '结尾'}${end !== null ? 's' : ''}`,
+      },
+    );
+    setSavingTrim(false);
+    if (updated) {
+      setTrimStartDraft(
+        updated.trimStartSec != null ? String(updated.trimStartSec) : '',
+      );
+      setTrimEndDraft(
+        updated.trimEndSec != null ? String(updated.trimEndSec) : '',
+      );
     }
   };
 
@@ -1704,6 +1780,73 @@ export default function TimelineStudio() {
                   {savingDuration ? '保存中…' : '保存时长并同步时间轴'}
                 </button>
 
+                <div className="rounded-xl border border-studio-border-soft bg-black/25 p-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="studio-label !mb-0 !text-[10px]">
+                      视频入点 / 出点裁切（秒）
+                    </span>
+                    <span className="text-[9px] text-slate-500">
+                      留空 = 不裁切
+                    </span>
+                  </div>
+                  <div className="mt-1.5 grid grid-cols-2 gap-1.5">
+                    <label className="block">
+                      <span className="mb-1 block text-[9px] text-slate-500">
+                        入点 trimStartSec
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={120}
+                        step={0.1}
+                        value={trimStartDraft}
+                        onChange={(event) =>
+                          setTrimStartDraft(event.target.value)
+                        }
+                        disabled={Boolean(otherLock) || savingTrim}
+                        placeholder="0"
+                        className="studio-input timecode !py-1.5 text-center text-[11px]"
+                        aria-label="视频入点秒数"
+                      />
+                    </label>
+                    <label className="block">
+                      <span className="mb-1 block text-[9px] text-slate-500">
+                        出点 trimEndSec
+                      </span>
+                      <input
+                        type="number"
+                        min={0}
+                        max={120}
+                        step={0.1}
+                        value={trimEndDraft}
+                        onChange={(event) => setTrimEndDraft(event.target.value)}
+                        disabled={Boolean(otherLock) || savingTrim}
+                        placeholder={`${currentShot.durationSec}`}
+                        className="studio-input timecode !py-1.5 text-center text-[11px]"
+                        aria-label="视频出点秒数"
+                      />
+                    </label>
+                  </div>
+                  <p className="mt-1.5 text-[9px] leading-4 text-slate-500">
+                    裁切将随镜头保存，并在 FFmpeg 成片合成时生效；出点需大于入点。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleSaveTrim()}
+                    disabled={
+                      !trimDirty || savingTrim || Boolean(otherLock)
+                    }
+                    className="btn btn-secondary btn-xs mt-2 w-full justify-center"
+                  >
+                    {savingTrim ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3 w-3" />
+                    )}
+                    {savingTrim ? '保存裁切中…' : '保存视频裁切'}
+                  </button>
+                </div>
+
                 <button
                   type="button"
                   onClick={() => {
@@ -1816,6 +1959,24 @@ export default function TimelineStudio() {
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={productionPackUrl(episode.id, 'md')}
+                download={`dramamesh-ep${episode.episodeNumber}-production-pack.md`}
+                className="btn btn-secondary btn-sm"
+                title="下载外部投产包 Markdown（可用于即梦 / 可灵 / ComfyUI / 剪映等外部工具）"
+              >
+                <FileText className="h-3.5 w-3.5" />
+                下载投产包 (.md)
+              </a>
+              <a
+                href={productionPackUrl(episode.id, 'json')}
+                download={`dramamesh-ep${episode.episodeNumber}-production-pack.json`}
+                className="btn btn-secondary btn-sm"
+                title="下载外部投产包 JSON（包含镜头提示词、参考图与剪辑参数）"
+              >
+                <Download className="h-3.5 w-3.5" />
+                投产包 (.json)
+              </a>
               <a
                 href={mediaUrl(srtUrl)}
                 download
@@ -2064,6 +2225,32 @@ export default function TimelineStudio() {
                       )}
                     >
                       {exportOptions.bgmDucking ? '开启' : '关闭'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setExportOptions((prev) => ({
+                        ...prev,
+                        normalizeLoudness: !prev.normalizeLoudness,
+                      }))
+                    }
+                    aria-pressed={exportOptions.normalizeLoudness}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-slate-200 transition hover:border-amber-400/40 sm:col-span-2"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      <Volume2 className="h-3.5 w-3.5 text-cyan-300" />
+                      播音级响度统一 (-16 LUFS)
+                    </span>
+                    <span
+                      className={cn(
+                        'rounded-full px-1.5 py-0.5 text-[9px] font-semibold',
+                        exportOptions.normalizeLoudness
+                          ? 'bg-emerald-400/15 text-emerald-200'
+                          : 'bg-slate-700/60 text-slate-400',
+                      )}
+                    >
+                      {exportOptions.normalizeLoudness ? '开启' : '关闭'}
                     </span>
                   </button>
                   <div className="rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2">

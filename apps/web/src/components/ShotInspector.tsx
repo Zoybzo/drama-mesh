@@ -71,6 +71,8 @@ interface ShotDraft {
   transition: string;
   status: ShotStatus;
   visualPrompt: string;
+  motionPrompt: string;
+  groupId: string;
   negativePrompt: string;
   dialogue: string;
   speakerAssetId: string;
@@ -104,6 +106,8 @@ function makeShotDraft(shot: Shot): ShotDraft {
     transition: shot.transition || 'cut',
     status: shot.status,
     visualPrompt: shot.visualPrompt,
+    motionPrompt: shot.motionPrompt ?? '',
+    groupId: shot.groupId ?? '',
     negativePrompt: shot.negativePrompt,
     dialogue: shot.dialogue,
     speakerAssetId: shot.speakerAssetId ?? '',
@@ -122,6 +126,8 @@ function draftsEqual(a: ShotDraft, b: ShotDraft): boolean {
     a.transition === b.transition &&
     a.status === b.status &&
     a.visualPrompt === b.visualPrompt &&
+    a.motionPrompt === b.motionPrompt &&
+    a.groupId === b.groupId &&
     a.negativePrompt === b.negativePrompt &&
     a.dialogue === b.dialogue &&
     a.speakerAssetId === b.speakerAssetId &&
@@ -166,6 +172,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   const generateShotVideo = useStudioStore((state) => state.generateShotVideo);
   const generateShotAudio = useStudioStore((state) => state.generateShotAudio);
   const selectShotTake = useStudioStore((state) => state.selectShotTake);
+  const extractLastFrameToShot = useStudioStore((state) => state.extractLastFrameToShot);
   const uploadFile = useStudioStore((state) => state.uploadFile);
   const refreshRenderJob = useStudioStore((state) => state.refreshRenderJob);
   const refreshBundle = useStudioStore((state) => state.refreshBundle);
@@ -183,6 +190,8 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   const [uploadingAudio, setUploadingAudio] = useState(false);
   const [selectingTakeId, setSelectingTakeId] = useState<string | null>(null);
   const [compiledOpen, setCompiledOpen] = useState(false);
+  const [compiledTab, setCompiledTab] = useState<'generation' | 'motion'>('generation');
+  const [extractingFrame, setExtractingFrame] = useState(false);
   const [claiming, setClaiming] = useState(false);
   const [generatingVideo, setGeneratingVideo] = useState(false);
   const [generatingAudio, setGeneratingAudio] = useState(false);
@@ -314,6 +323,8 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   }, [bundle, shot.episodeId]);
 
   const shotNumber = episodeShots.findIndex((item) => item.id === shot.id) + 1;
+  const previousShot = shotNumber > 1 ? episodeShots[shotNumber - 2] ?? null : null;
+  const canExtractLastFrame = Boolean(previousShot?.videoUrl);
 
   const pins = useMemo(() => {
     if (!bundle) return [];
@@ -340,6 +351,8 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       transition: draft.transition.trim() || 'cut',
       status: draft.status,
       visualPrompt: draft.visualPrompt,
+      motionPrompt: draft.motionPrompt,
+      groupId: draft.groupId.trim() || undefined,
       negativePrompt: draft.negativePrompt,
       dialogue: draft.dialogue,
       speakerAssetId: draft.speakerAssetId || undefined,
@@ -347,12 +360,14 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       boundAssetIds: draft.boundAssetIds,
       wardrobeId: draft.wardrobeId || undefined,
     };
+    const scene = bundle.scenes.find((item) => item.id === shot.sceneId) ?? null;
     return compileShotPrompt({
       project: bundle.project,
       shot: previewShot,
       boundAssets: bundle.assets,
       frameTarget,
       strictBoundIds: true,
+      scene,
     });
   }, [bundle, shot, draft, frameTarget]);
 
@@ -397,6 +412,8 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       transition: draft.transition.trim() || 'cut',
       status: draft.status,
       visualPrompt: draft.visualPrompt.trim(),
+      motionPrompt: draft.motionPrompt.trim(),
+      groupId: draft.groupId.trim() || null,
       negativePrompt: draft.negativePrompt.trim(),
       dialogue: draft.dialogue.trim(),
       speakerAssetId: draft.speakerAssetId || null,
@@ -479,6 +496,27 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       }
     }
     setUploadingFrame(null);
+  };
+
+  const handleExtractLastFrame = async () => {
+    if (lockedByOther) {
+      pushToast({ tone: 'warning', message: '镜头正被其他成员编辑，无法抽取尾帧' });
+      return;
+    }
+    if (!previousShot) {
+      pushToast({ tone: 'warning', message: '当前已是本集第一镜，没有上一镜视频可抽取。' });
+      return;
+    }
+    if (!previousShot.videoUrl) {
+      pushToast({ tone: 'warning', message: '上一镜尚未生成视频，无法抽取尾帧。' });
+      return;
+    }
+    setExtractingFrame(true);
+    const updated = await extractLastFrameToShot(previousShot.id, shot.id);
+    setExtractingFrame(false);
+    if (updated) {
+      setFrameTarget('start');
+    }
   };
 
   const handleGenerateVideo = async () => {
@@ -724,6 +762,15 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                   />
                   {shotStatusLabel(draft.status)}
                 </span>
+                {draft.groupId.trim() ? (
+                  <span
+                    className="inline-flex max-w-[120px] items-center gap-1 truncate rounded-full border border-violet-400/40 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-violet-100"
+                    title={`多镜合生分组 ${draft.groupId.trim()}`}
+                  >
+                    <span className="h-1 w-1 shrink-0 rounded-full bg-violet-300" />
+                    {draft.groupId.trim()}
+                  </span>
+                ) : null}
                 {dirty ? (
                   <span className="rounded bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200">
                     未保存
@@ -959,34 +1006,73 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                 1
               </span>
               <Sparkles className="h-3.5 w-3.5 text-amber-300" />
-              画面提示词 Prompt
+              画面与运镜提示词 Prompt
+              <span className="rounded bg-black/35 px-1.5 font-mono text-[9px] font-normal text-slate-500">
+                动静分离
+              </span>
             </h3>
-            <label className="block">
-              <span className="studio-label !text-[10px]">
-                画面描述 visualPrompt
-              </span>
-              <textarea
-                value={draft.visualPrompt}
-                onChange={(event) => patchDraft({ visualPrompt: event.target.value })}
-                disabled={lockedByOther}
-                rows={3}
-                placeholder="描述构图、光线、角色动作与情绪氛围…"
-                className="studio-input resize-y text-xs leading-5"
-              />
-            </label>
-            <label className="block">
-              <span className="studio-label !text-[10px]">
-                负面提示词 negativePrompt
-              </span>
-              <textarea
-                value={draft.negativePrompt}
-                onChange={(event) => patchDraft({ negativePrompt: event.target.value })}
-                disabled={lockedByOther}
-                rows={2}
-                placeholder="需要避免的画面元素（留空则使用默认负面词库）…"
-                className="studio-input resize-y text-xs leading-5"
-              />
-            </label>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="studio-label !text-[10px] flex items-center gap-1.5">
+                  <ImageIcon className="h-3 w-3 text-amber-300" />
+                  首帧静态画面提示词 visualPrompt
+                </span>
+                <textarea
+                  value={draft.visualPrompt}
+                  onChange={(event) => patchDraft({ visualPrompt: event.target.value })}
+                  disabled={lockedByOther}
+                  rows={4}
+                  placeholder="描述首帧静态构图、光线、角色站位与情绪氛围…"
+                  className="studio-input resize-y text-xs leading-5"
+                />
+              </label>
+              <label className="block">
+                <span className="studio-label !text-[10px] flex items-center gap-1.5">
+                  <Video className="h-3 w-3 text-cyan-300" />
+                  视频动态运镜提示词 motionPrompt
+                </span>
+                <textarea
+                  value={draft.motionPrompt}
+                  onChange={(event) => patchDraft({ motionPrompt: event.target.value })}
+                  disabled={lockedByOther}
+                  rows={4}
+                  placeholder="描述镜头运动、主体动作、微表情与节奏变化…（留空则使用默认运镜描述）"
+                  className="studio-input resize-y text-xs leading-5"
+                />
+              </label>
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="block">
+                <span className="studio-label !text-[10px]">
+                  负面提示词 negativePrompt
+                </span>
+                <textarea
+                  value={draft.negativePrompt}
+                  onChange={(event) => patchDraft({ negativePrompt: event.target.value })}
+                  disabled={lockedByOther}
+                  rows={2}
+                  placeholder="需要避免的画面元素（留空则使用默认负面词库）…"
+                  className="studio-input resize-y text-xs leading-5"
+                />
+              </label>
+              <label className="block">
+                <span className="studio-label !text-[10px]">
+                  多镜合生分组 groupId
+                </span>
+                <input
+                  type="text"
+                  value={draft.groupId}
+                  onChange={(event) => patchDraft({ groupId: event.target.value })}
+                  disabled={lockedByOther}
+                  maxLength={32}
+                  placeholder="例：GROUP-01"
+                  className="studio-input font-mono text-xs"
+                />
+                <span className="mt-1 block text-[10px] leading-4 text-slate-500">
+                  同组镜头可在分镜台以 GROUP-* 徽标识别并用于多镜合生，保持角色与场景连续。
+                </span>
+              </label>
+            </div>
           </section>
 
           {/* Asset binding */}
@@ -1100,7 +1186,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                   </div>
                   <div className="mt-0.5 truncate text-[10px] text-slate-500">
                     {compiled
-                      ? `锚点 ${compiled.anchorAssets.length} 个 · 参考图 ${compiled.referenceImageUrls.length} 张 · 连续性提示 ${compiled.continuityNotes.length} 条 · 实时随草稿更新`
+                      ? `锚点 ${compiled.anchorAssets.length} 个 · 参考图 ${compiled.referenceImageUrls.length} 张 · 锁定词 ${compiled.lockPhrases.length} 条 · 连续性提示 ${compiled.continuityNotes.length} 条 · 实时随草稿更新`
                       : '等待项目数据…'}
                   </div>
                 </div>
@@ -1118,17 +1204,52 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
             {compiledOpen && compiled ? (
               <div className="mt-3 space-y-3 border-t border-studio-border-soft pt-3">
                 <div>
-                  <div className="mb-1.5 flex items-center justify-between gap-2">
-                    <span className="text-[10px] font-semibold tracking-wide text-amber-200/90 uppercase">
-                      外部 AI 实际生成 Prompt（generationPrompt · {frameLabel}）
-                    </span>
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-lg border border-studio-border bg-black/30 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setCompiledTab('generation')}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-semibold transition',
+                          compiledTab === 'generation'
+                            ? 'bg-amber-400/15 text-amber-200'
+                            : 'text-slate-400 hover:text-slate-200',
+                        )}
+                        aria-pressed={compiledTab === 'generation'}
+                      >
+                        <ImageIcon className="h-3 w-3" />
+                        生图 Prompt (generationPrompt)
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCompiledTab('motion')}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-md px-2 py-1 text-[10px] font-semibold transition',
+                          compiledTab === 'motion'
+                            ? 'bg-cyan-400/15 text-cyan-200'
+                            : 'text-slate-400 hover:text-slate-200',
+                        )}
+                        aria-pressed={compiledTab === 'motion'}
+                      >
+                        <Video className="h-3 w-3" />
+                        视频动态 Prompt (videoMotionPrompt)
+                      </button>
+                    </div>
                     <span className="shrink-0 text-[9px] text-slate-500">
-                      参考图 {compiled.referenceImageUrls.length} 张 · 严格按已绑定资产生成
+                      {compiledTab === 'generation'
+                        ? `参考图 ${compiled.referenceImageUrls.length} 张 · 严格按已绑定资产生成`
+                        : '用于视频模型的运镜 / 动作动态提示词'}
                     </span>
                   </div>
-                  <pre className="max-h-40 overflow-auto rounded-xl border border-amber-400/25 bg-amber-400/[0.04] p-3 font-mono text-[10px] leading-4 whitespace-pre-wrap break-words text-amber-50/90 select-text">
-                    {compiled.generationPrompt}
-                  </pre>
+                  {compiledTab === 'generation' ? (
+                    <pre className="max-h-40 overflow-auto rounded-xl border border-amber-400/25 bg-amber-400/[0.04] p-3 font-mono text-[10px] leading-4 whitespace-pre-wrap break-words text-amber-50/90 select-text">
+                      {compiled.generationPrompt}
+                    </pre>
+                  ) : (
+                    <pre className="max-h-40 overflow-auto rounded-xl border border-cyan-400/25 bg-cyan-400/[0.04] p-3 font-mono text-[10px] leading-4 whitespace-pre-wrap break-words text-cyan-50/90 select-text">
+                      {compiled.videoMotionPrompt}
+                    </pre>
+                  )}
                 </div>
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
@@ -1156,6 +1277,28 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                     {compiled.negativePrompt}
                   </p>
                 </div>
+                {compiled.lockPhrases.length > 0 ? (
+                  <div>
+                    <div className="mb-1.5 text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
+                      生效连戏锁定词 Lock Phrases
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {compiled.lockPhrases.map((phrase, index) => (
+                        <span
+                          key={`${phrase}-${index}`}
+                          className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10px] text-emerald-100"
+                        >
+                          <Lock className="h-3 w-3 text-emerald-300" />
+                          {phrase}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : (
+                  <p className="text-[10px] text-slate-600">
+                    当前未绑定带连戏锁定词的角色 / 场景资产，锁定词将不会注入提示词。
+                  </p>
+                )}
                 {compiled.anchorAssets.length > 0 ? (
                   <div>
                     <div className="mb-1.5 text-[10px] font-semibold tracking-wide text-slate-400 uppercase">
@@ -1283,6 +1426,36 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
                     : frameBusy
                       ? '队列生成中…'
                       : `生成${frameLabel}关键帧 PNG`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExtractLastFrame()}
+                  disabled={
+                    !canExtractLastFrame ||
+                    extractingFrame ||
+                    frameBusy !== null ||
+                    uploadingFrame !== null ||
+                    lockedByOther
+                  }
+                  className={cn(
+                    'btn btn-secondary btn-xs',
+                    canExtractLastFrame &&
+                      '!border-cyan-400/60 !bg-cyan-400/15 !text-cyan-100 hover:!bg-cyan-400/25',
+                  )}
+                  title={
+                    canExtractLastFrame
+                      ? `抽取上一镜 #${shotNumber - 1} 的视频尾帧，写入本镜首帧`
+                      : previousShot
+                        ? `上一镜 #${shotNumber - 1} 暂无视频，无法抽取尾帧`
+                        : '本镜为第一镜，没有上一镜视频可抽取'
+                  }
+                >
+                  {extractingFrame ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Clapperboard className="h-3 w-3" />
+                  )}
+                  {extractingFrame ? '抽帧中…' : '从上一镜视频抽尾帧'}
                 </button>
                 <button
                   type="button"

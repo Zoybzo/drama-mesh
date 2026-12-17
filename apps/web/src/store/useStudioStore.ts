@@ -40,6 +40,10 @@ import type {
   UpdateShotInput,
 } from '@drama-mesh/shared';
 import {
+  extractLastFrame as extractShotLastFrame,
+  retryFailedJob as retryFailedRenderJobApi,
+} from '../lib/api-director';
+import {
   api,
   ApiError,
   setLockConflictHandler,
@@ -190,6 +194,8 @@ export interface StudioState {
   generateShotVideo: (shotId: string) => Promise<Shot | null>;
   generateShotAudio: (shotId: string) => Promise<Shot | null>;
   selectShotTake: (shotId: string, input: SelectShotTakeInput) => Promise<Shot | null>;
+  extractLastFrameToShot: (sourceShotId: string, targetShotId: string) => Promise<Shot | null>;
+  retryFailedRenderJob: (jobId: string) => Promise<RenderJob | null>;
   startBatchGenerateShots: (
     episodeId: string,
     input: BatchGenerateShotsInput,
@@ -566,13 +572,16 @@ export const useStudioStore = create<StudioState>((set, get) => {
         });
       } else if (job.type.startsWith('batch_')) {
         const total = job.totalItems ?? job.completedItems;
+        const failedCount = job.failedItemIds?.length ?? 0;
         pushToast({
-          tone: 'success',
-          title: '批量生成完成',
+          tone: failedCount > 0 ? 'warning' : 'success',
+          title: failedCount > 0 ? '批量生成部分完成' : '批量生成完成',
           message:
-            total !== undefined
-              ? `批量任务已完成 ${job.completedItems ?? total} / ${total} 项素材。`
-              : '批量素材生成任务已完成。',
+            failedCount > 0
+              ? `已完成 ${job.completedItems ?? 0} / ${total ?? '—'} 项，${failedCount} 项失败，可在任务条中仅重试失败项。`
+              : total !== undefined
+                ? `批量任务已完成 ${job.completedItems ?? total} / ${total} 项素材。`
+                : '批量素材生成任务已完成。',
         });
       } else {
         pushToast({ tone: 'success', title: '素材生成完成', message: '渲染任务已完成。' });
@@ -586,10 +595,13 @@ export const useStudioStore = create<StudioState>((set, get) => {
             : job.type === 'shot_video'
               ? '镜头视频生成失败'
               : '渲染失败';
+      const failedCount = job.failedItemIds?.length ?? 0;
       pushToast({
         tone: 'error',
         title,
-        message: job.error || job.stage || '请检查 FFmpeg 环境与素材后重试。',
+        message:
+          (job.error || job.stage || '请检查 FFmpeg 环境与素材后重试。') +
+          (failedCount > 0 ? `（${failedCount} 项失败，可仅重试失败项）` : ''),
       });
     }
   };
@@ -1831,6 +1843,46 @@ export const useStudioStore = create<StudioState>((set, get) => {
         return shot;
       } catch (error) {
         reportError(error, '切换素材版本失败');
+        return null;
+      }
+    },
+
+    extractLastFrameToShot: async (sourceShotId, targetShotId) => {
+      try {
+        const result = await extractShotLastFrame(sourceShotId, targetShotId);
+        const current = get().bundle;
+        if (current) {
+          set({
+            bundle: {
+              ...bumpRevision(current, result.revision),
+              shots: sortShots(upsertById(current.shots, result.shot)),
+            },
+          });
+        }
+        pushToast({
+          tone: 'success',
+          title: '尾帧已衔接',
+          message: '已从上一镜视频抽取尾帧，并写入本镜首帧。',
+        });
+        return result.shot;
+      } catch (error) {
+        reportError(error, '从上一镜视频抽取尾帧失败');
+        return null;
+      }
+    },
+
+    retryFailedRenderJob: async (jobId) => {
+      try {
+        const { job } = await retryFailedRenderJobApi(jobId);
+        applyRenderJob(job);
+        pushToast({
+          tone: 'info',
+          title: '已提交失败项重试',
+          message: '后台正在仅重试失败条目，可在进度条查看实时状态。',
+        });
+        return job;
+      } catch (error) {
+        reportError(error, '重试批量失败项失败');
         return null;
       }
     },
