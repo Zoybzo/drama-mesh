@@ -7,7 +7,12 @@ import {
   type AssetType,
   type FrameTarget,
   type Project,
+  type ReferenceViewKind,
+  type SceneStaging,
+  type ScriptScene,
   type Shot,
+  type StagingFacing,
+  type StagingPosture,
   type WardrobeItem,
 } from './types.js';
 
@@ -23,6 +28,8 @@ export interface CompileShotPromptInput {
    * asset in `boundAssets`. Defaults to `false` to preserve legacy behavior.
    */
   strictBoundIds?: boolean;
+  /** Scene the shot belongs to, used to inject 2D staging / blocking text. */
+  scene?: ScriptScene | null;
 }
 
 export interface PromptAnchor {
@@ -42,8 +49,15 @@ export interface CompiledShotPrompt {
   continuityNotes: string[];
   /** Clean natural-language prompt for external image/video generation APIs. */
   generationPrompt: string;
+  /**
+   * Dynamic prompt for external video models (camera motion, action, micro
+   * expressions). Separate from the static keyframe `generationPrompt`.
+   */
+  videoMotionPrompt: string;
   /** Deduplicated non-empty reference image URLs in bound-asset order. */
   referenceImageUrls: string[];
+  /** Deduplicated non-empty `lockPhrase` values from the bound assets. */
+  lockPhrases: string[];
   /** Stable positive integer seed in the range `1` to `2147483647`. */
   numericSeed: number;
 }
@@ -66,6 +80,63 @@ const DEFAULT_NEGATIVE_PROMPT = [
 ] as const;
 
 const MAX_INT32 = 2147483647;
+const MAX_REFERENCE_IMAGES = 8;
+
+const REFERENCE_VIEW_PRIORITY: readonly ReferenceViewKind[] = [
+  'front_anchor',
+  'closeup',
+  'side_90',
+  'detail',
+  'back',
+];
+
+const STAGING_POSTURE_LABELS: Record<StagingPosture, string> = {
+  standing: '站立',
+  sitting: '坐着',
+  lying: '躺着',
+  walking: '行走',
+  crouching: '蹲伏',
+};
+
+const STAGING_FACING_LABELS: Record<StagingFacing, string> = {
+  N: '朝北',
+  NE: '朝东北',
+  E: '朝东',
+  SE: '朝东南',
+  S: '朝南',
+  SW: '朝西南',
+  W: '朝西',
+  NW: '朝西北',
+};
+
+function formatPercent(value: number): string {
+  const rounded = Math.round(value * 10) / 10;
+  return `${Number.isInteger(rounded) ? rounded.toFixed(0) : rounded.toFixed(1)}%`;
+}
+
+/**
+ * Deterministically compiles a 2D staging layout into a single Chinese
+ * "opening blocking sentence" shared by server prompts and the web editor.
+ * Coordinates are top-down percentages (`0..100`): x splits left/center/right,
+ * y splits background/midground/foreground.
+ */
+export function buildStagingBlockingText(staging: SceneStaging): string {
+  const placements = staging.placements ?? [];
+  if (placements.length === 0) return '';
+  const clauses = placements.map((placement) => {
+    const horizontal = placement.x < 100 / 3 ? '左侧' : placement.x > 200 / 3 ? '右侧' : '中央';
+    const depth = placement.y < 100 / 3 ? '背景' : placement.y > 200 / 3 ? '前景' : '中景';
+    const kindLabel =
+      placement.kind === 'camera' ? '机位' : placement.kind === 'prop' ? '道具' : '角色';
+    const postureLabel = STAGING_POSTURE_LABELS[placement.posture] ?? placement.posture;
+    const facingLabel = STAGING_FACING_LABELS[placement.facing] ?? placement.facing;
+    const anchor = clean(placement.anchorNote);
+    return `${kindLabel}「${placement.name}」位于${depth}${horizontal}（横 ${formatPercent(placement.x)}、纵 ${formatPercent(placement.y)}），${postureLabel}，${facingLabel}${anchor ? `，${anchor}` : ''}`;
+  });
+  const room = clean(staging.roomLabel);
+  const prefix = room ? `开场走位（${room}）：` : '开场走位：';
+  return `${prefix}${clauses.join('；')}。`;
+}
 
 function enumLabel<T extends string>(
   options: readonly { value: T; label: string; labelEn: string }[],
@@ -189,6 +260,7 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
   const referenceImageUrls: string[] = [];
   const seenReferenceUrls = new Set<string>();
   const pushReferenceUrl = (raw: string | undefined) => {
+    if (referenceImageUrls.length >= MAX_REFERENCE_IMAGES) return;
     const url = clean(raw);
     if (!url || seenReferenceUrls.has(url)) return;
     seenReferenceUrls.add(url);
@@ -204,7 +276,37 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
       if (selectedWardrobe) pushReferenceUrl(selectedWardrobe.imageUrl);
     }
     pushReferenceUrl(asset.referenceImageUrl);
+    if (asset.type === 'character' && asset.referenceViews && asset.referenceViews.length > 0) {
+      const freshViews = asset.referenceViews
+        .filter((view) => !view.stale && clean(view.imageUrl).length > 0)
+        .slice()
+        .sort(
+          (left, right) =>
+            REFERENCE_VIEW_PRIORITY.indexOf(left.kind) - REFERENCE_VIEW_PRIORITY.indexOf(right.kind),
+        );
+      for (const view of freshViews) {
+        pushReferenceUrl(view.imageUrl);
+      }
+    }
   }
+
+  const lockPhrases: string[] = [];
+  const seenLockPhrases = new Set<string>();
+  for (const asset of selectedAssets) {
+    const phrase = clean(asset.lockPhrase);
+    if (!phrase || seenLockPhrases.has(phrase)) continue;
+    seenLockPhrases.add(phrase);
+    lockPhrases.push(phrase);
+  }
+  const stagingBlockingText = (() => {
+    const staging = input.scene?.staging;
+    if (!staging) return '';
+    const explicit = clean(staging.blockingText);
+    if (explicit) return explicit;
+    return staging.placements && staging.placements.length > 0
+      ? buildStagingBlockingText(staging)
+      : '';
+  })();
 
   const aspectLabel = enumLabel(ASPECT_RATIOS, project.aspectRatio);
   const shotSizeLabel = enumLabel(SHOT_SIZES, shot.shotSize);
@@ -215,6 +317,7 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
     `${shot.title} — cinematic keyframe capturing the scene's emotional beat.`;
   const visualStyleText = clean(project.visualStyle) || 'cinematic film still';
   const genreText = clean(project.genre) || 'short drama';
+  const hasCustomVisualPrompt = clean(shot.visualPrompt).length > 0;
 
   const continuityNotes: string[] = [];
   const lines: string[] = [];
@@ -265,9 +368,16 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
       const selectedWardrobeNote = selectedWardrobe
         ? ` | selectedWardrobe: ${selectedWardrobeName}${selectedWardrobeDesc ? ` — ${selectedWardrobeDesc}` : ''}`
         : '';
+      const lockPhrase = clean(asset.lockPhrase);
+      const lockNote = lockPhrase ? ` | lockPhrase=${lockPhrase}` : '';
       lines.push(
-        `- @${asset.name} [character | consistencySeed=${seed || 'UNSET'}${refFlag}${wardrobeNote}${selectedWardrobeNote}]: ${describeAsset(asset)}`,
+        `- @${asset.name} [character | consistencySeed=${seed || 'UNSET'}${refFlag}${wardrobeNote}${selectedWardrobeNote}${lockNote}]: ${describeAsset(asset)}`,
       );
+      if (lockPhrase) {
+        continuityNotes.push(
+          `Character @${asset.name}: continuity lock active — keep "${lockPhrase}" verbatim across shots.`,
+        );
+      }
       if (seed) {
         continuityNotes.push(
           `Character @${asset.name}: reuse Consistency Seed "${seed}" to lock face, hairstyle, costume and palette.`,
@@ -327,6 +437,24 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
         );
       }
     }
+  }
+
+  if (lockPhrases.length > 0) {
+    lines.push('');
+    lines.push('CONTINUITY LOCK PHRASES (连戏锁定词 - preserve verbatim):');
+    for (const phrase of lockPhrases) {
+      lines.push(`- ${phrase}`);
+    }
+    if (continuityNotes.every((note) => !note.includes('continuity lock active'))) {
+      continuityNotes.push('Continuity lock phrase(s) active for this shot.');
+    }
+  }
+
+  if (stagingBlockingText) {
+    lines.push('');
+    lines.push('SCENE STAGING / BLOCKING (开场走位):');
+    lines.push(stagingBlockingText);
+    continuityNotes.push(`Scene staging blocking applied: ${truncate(stagingBlockingText, 120)}`);
   }
 
   if (selectedAssets.length === 0) {
@@ -430,6 +558,59 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
       'No bound character, scene or prop anchors; render as a style-driven environment or insert shot.',
     );
   }
+  for (const asset of selectedAssets) {
+    const lockPhrase = clean(asset.lockPhrase);
+    if (lockPhrase) {
+      generationParts.push(`Continuity lock for ${asset.name}: ${lockPhrase}`);
+    }
+  }
+  if (stagingBlockingText) {
+    generationParts.push(`Scene staging blocking: ${stagingBlockingText}`);
+  }
+
+  const videoMotionParts: string[] = [];
+  const pacing =
+    shot.durationSec <= 3
+      ? { label: 'fast / 紧凑', guidance: ' brisk cuts and decisive beats' }
+      : shot.durationSec <= 6
+        ? { label: 'measured / 稳健', guidance: ' clear build-up and readable action beats' }
+        : { label: 'slow / 舒缓', guidance: ' lingering atmosphere and gradual motion' };
+  videoMotionParts.push(
+    `Cinematic ${genreText} short drama video shot. Visual style: ${styleDetail}. Aspect ratio: ${project.aspectRatio} (${aspectLabel}).`,
+  );
+  videoMotionParts.push(
+    `Shot "${shot.title}" duration ${shot.durationSec}s (${pacing.label} pacing — ${pacing.guidance}). Camera move: ${shot.cameraMove} (${cameraMoveLabel}); shot size: ${shot.shotSize} (${shotSizeLabel}); transition: ${shot.transition}.`,
+  );
+  const explicitMotion = clean(shot.motionPrompt);
+  if (explicitMotion) {
+    videoMotionParts.push(`Motion & action: ${explicitMotion}.`);
+  } else {
+    const motionDerived: string[] = [];
+    motionDerived.push(
+      hasCustomVisualPrompt
+        ? `${visualPrompt} — animate the subject with natural continuous movement matching the camera move.`
+        : `Animate "${shot.title}" with motivated subject action and camera movement matching the scene beat.`,
+    );
+    if (clean(shot.emotion)) {
+      motionDerived.push(`Micro-expressions and body language convey ${clean(shot.emotion)}.`);
+    }
+    if (clean(shot.dialogue)) {
+      motionDerived.push(`Dialogue beat spoken in sync: "${clean(shot.dialogue)}".`);
+    }
+    videoMotionParts.push(`Motion & action: ${motionDerived.join(' ')}`);
+  }
+  if (stagingBlockingText) {
+    videoMotionParts.push(`Blocking & spatial staging: ${stagingBlockingText}`);
+  }
+  for (const asset of selectedAssets) {
+    const lockPhrase = clean(asset.lockPhrase);
+    if (lockPhrase) {
+      videoMotionParts.push(`Keep identity & look locked for ${asset.name}: ${lockPhrase}`);
+    }
+  }
+  videoMotionParts.push(
+    `Pacing: ${shot.durationSec <= 3 ? 'fast, punchy movement' : shot.durationSec <= 6 ? 'steady, clearly readable action' : 'slow, atmospheric motion'} over ${shot.durationSec}s; smooth motion, no static slideshow feel, no subtitles or watermark.`,
+  );
 
   return {
     fullPrompt: lines.join('\n'),
@@ -437,7 +618,9 @@ export function compileShotPrompt(input: CompileShotPromptInput): CompiledShotPr
     anchorAssets,
     continuityNotes,
     generationPrompt: generationParts.join(' '),
+    videoMotionPrompt: videoMotionParts.join(' '),
     referenceImageUrls,
+    lockPhrases,
     numericSeed,
   };
 }

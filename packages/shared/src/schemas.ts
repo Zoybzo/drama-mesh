@@ -1,9 +1,13 @@
 import { z } from 'zod';
 import {
+  AGENT_CREW_OPERATION_VALUES,
+  AGENT_CREW_STEP_STATUS_VALUES,
+  AGENT_ROLE_VALUES,
   ASSET_TYPE_VALUES,
   ASPECT_RATIO_VALUES,
   AUDIO_OVERFLOW_POLICY_VALUES,
   BATCH_SHOT_TARGET_VALUES,
+  BENCHMARK_PACING_TAG_VALUES,
   CAMERA_MOVE_VALUES,
   DEFAULT_VISUAL_STYLE,
   ENTITY_TYPE_VALUES,
@@ -11,9 +15,16 @@ import {
   EXPORT_RESOLUTION_VALUES,
   FRAME_TARGET_VALUES,
   PROVIDER_MODE_VALUES,
+  PROVIDER_PRESET_KINDS,
+  QUALITY_SEVERITY_VALUES,
+  QUALITY_STAGE_VALUES,
+  REFERENCE_VIEW_KIND_VALUES,
   SHOT_MEDIA_KIND_VALUES,
   SHOT_SIZE_VALUES,
   SHOT_STATUS_VALUES,
+  STAGING_ACTOR_KIND_VALUES,
+  STAGING_FACING_VALUES,
+  STAGING_POSTURE_VALUES,
   STUDIO_ROLE_VALUES,
   STUDIO_TAB_VALUES,
   TRANSITION_VALUES,
@@ -41,6 +52,17 @@ export const audioOverflowPolicySchema = z.enum(AUDIO_OVERFLOW_POLICY_VALUES);
 export const transitionSchema = z.enum(TRANSITION_VALUES);
 export const videoAsyncModeSchema = z.enum(VIDEO_ASYNC_MODE_VALUES);
 export const batchShotTargetSchema = z.enum(BATCH_SHOT_TARGET_VALUES);
+export const referenceViewKindSchema = z.enum(REFERENCE_VIEW_KIND_VALUES);
+export const stagingFacingSchema = z.enum(STAGING_FACING_VALUES);
+export const stagingPostureSchema = z.enum(STAGING_POSTURE_VALUES);
+export const stagingActorKindSchema = z.enum(STAGING_ACTOR_KIND_VALUES);
+export const qualitySeveritySchema = z.enum(QUALITY_SEVERITY_VALUES);
+export const qualityStageSchema = z.enum(QUALITY_STAGE_VALUES);
+export const providerPresetKindSchema = z.enum(PROVIDER_PRESET_KINDS);
+export const agentRoleSchema = z.enum(AGENT_ROLE_VALUES);
+export const agentCrewOperationKindSchema = z.enum(AGENT_CREW_OPERATION_VALUES);
+export const agentCrewStepStatusSchema = z.enum(AGENT_CREW_STEP_STATUS_VALUES);
+export const benchmarkPacingTagSchema = z.enum(BENCHMARK_PACING_TAG_VALUES);
 
 const nonEmptyText = z.string().trim().min(1);
 const optionalText = z.string().trim();
@@ -51,6 +73,54 @@ function requireAtLeastOneField<T extends z.ZodRawShape>(schema: z.ZodObject<T>)
     message: 'At least one field must be provided',
   });
 }
+
+/* -------------------------------------------------------------------------- */
+/* Outline Bible                                                               */
+/* -------------------------------------------------------------------------- */
+
+export const outlineCharacterSummarySchema = z.object({
+  name: nonEmptyText,
+  role: optionalText.default(''),
+  motivation: optionalText.default(''),
+  arc: optionalText.default(''),
+  appearanceHint: optionalText.optional(),
+  voiceHint: optionalText.optional(),
+});
+
+export const outlineBeatHookSchema = z.object({
+  episodeNumber: z.number().int().min(1),
+  timestampHint: optionalText.default(''),
+  hookType: optionalText.default(''),
+  summary: optionalText.default(''),
+});
+
+export const outlineEpisodeSynopsisSchema = z.object({
+  episodeNumber: z.number().int().min(1),
+  title: optionalText.default(''),
+  summary: optionalText.default(''),
+  cliffhanger: optionalText.default(''),
+  keyLocations: z.array(z.string().trim().min(1)).default([]),
+  keyCharacters: z.array(z.string().trim().min(1)).default([]),
+});
+
+export const outlineAssetHintSchema = z.object({
+  type: assetTypeSchema,
+  name: nonEmptyText,
+  note: optionalText.default(''),
+  isNarrativeProp: z.boolean().optional(),
+});
+
+export const projectOutlineSchema = z.object({
+  sourceSummary: optionalText.default(''),
+  adaptationNotes: optionalText.default(''),
+  coreConflict: optionalText.default(''),
+  targetEpisodeCount: z.number().int().min(1).max(120).default(10),
+  characters: z.array(outlineCharacterSummarySchema).default([]),
+  hookTable: z.array(outlineBeatHookSchema).default([]),
+  episodes: z.array(outlineEpisodeSynopsisSchema).default([]),
+  assetHints: z.array(outlineAssetHintSchema).default([]),
+  updatedAt: z.string().default(''),
+});
 
 /* -------------------------------------------------------------------------- */
 /* Projects                                                                    */
@@ -71,6 +141,7 @@ export const updateProjectSchema = requireAtLeastOneField(
     genre: optionalText.optional(),
     visualStyle: optionalText.optional(),
     aspectRatio: aspectRatioSchema.optional(),
+    outline: projectOutlineSchema.nullable().optional(),
   }),
 );
 
@@ -111,6 +182,27 @@ export const dialogueLineSchema = z.object({
   text: nonEmptyText,
 });
 
+export const stagingActorPlacementSchema = z.object({
+  id: z.string().min(1).optional(),
+  assetId: z.string().min(1).optional(),
+  name: nonEmptyText,
+  kind: stagingActorKindSchema,
+  x: z.number().min(0).max(100),
+  y: z.number().min(0).max(100),
+  facing: stagingFacingSchema.default('S'),
+  posture: stagingPostureSchema.default('standing'),
+  anchorNote: optionalText.optional(),
+});
+
+export const sceneStagingSchema = z.object({
+  roomLabel: optionalText.optional(),
+  widthRatio: z.number().positive().max(20).optional(),
+  heightRatio: z.number().positive().max(20).optional(),
+  placements: z.array(stagingActorPlacementSchema).default([]),
+  blockingText: optionalText.default(''),
+  updatedAt: z.string().optional(),
+});
+
 export const createSceneSchema = z.object({
   orderIndex: z.number().int().min(0).optional(),
   heading: nonEmptyText,
@@ -120,6 +212,7 @@ export const createSceneSchema = z.object({
   dialogueLines: z.array(dialogueLineSchema).default([]),
   hookTag: optionalText.nullable().optional(),
   notes: optionalText.default(''),
+  staging: sceneStagingSchema.nullable().optional(),
 });
 
 export const updateSceneSchema = requireAtLeastOneField(
@@ -131,6 +224,7 @@ export const updateSceneSchema = requireAtLeastOneField(
     dialogueLines: z.array(dialogueLineSchema).optional(),
     hookTag: optionalText.nullable().optional(),
     notes: optionalText.optional(),
+    staging: sceneStagingSchema.nullable().optional(),
   }),
 );
 
@@ -156,6 +250,16 @@ export const wardrobeItemSchema = z.object({
   imageUrl: z.string().optional(),
 });
 
+export const assetReferenceViewSchema = z.object({
+  id: z.string().min(1).optional(),
+  kind: referenceViewKindSchema,
+  label: optionalText.default(''),
+  imageUrl: z.string().default(''),
+  prompt: optionalText.optional(),
+  stale: z.boolean().optional(),
+  updatedAt: z.string().optional(),
+});
+
 export const createAssetSchema = z.object({
   type: assetTypeSchema,
   name: nonEmptyText,
@@ -166,6 +270,9 @@ export const createAssetSchema = z.object({
   referenceImageUrl: z.string().default(''),
   wardrobes: z.array(wardrobeItemSchema).default([]),
   tags: z.array(z.string().trim().min(1)).default([]),
+  lockPhrase: optionalText.optional(),
+  referenceViews: z.array(assetReferenceViewSchema).optional(),
+  lightingVariants: z.array(z.string().trim().min(1)).optional(),
 });
 
 export const updateAssetSchema = requireAtLeastOneField(
@@ -179,6 +286,9 @@ export const updateAssetSchema = requireAtLeastOneField(
     referenceImageUrl: z.string().optional(),
     wardrobes: z.array(wardrobeItemSchema).optional(),
     tags: z.array(z.string().trim().min(1)).optional(),
+    lockPhrase: optionalText.optional(),
+    referenceViews: z.array(assetReferenceViewSchema).optional(),
+    lightingVariants: z.array(z.string().trim().min(1)).optional(),
   }),
 );
 
@@ -202,6 +312,12 @@ export const createShotSchema = z.object({
   wardrobeId: nullableId,
   orderIndex: z.number().int().min(0).optional(),
   status: shotStatusSchema.default('draft'),
+  motionPrompt: optionalText.optional(),
+  groupId: optionalText.nullable().optional(),
+  trimStartSec: z.number().min(0).max(120).nullable().optional(),
+  trimEndSec: z.number().min(0).max(120).nullable().optional(),
+  canvasX: z.number().finite().nullable().optional(),
+  canvasY: z.number().finite().nullable().optional(),
 });
 
 export const updateShotSchema = requireAtLeastOneField(
@@ -227,6 +343,12 @@ export const updateShotSchema = requireAtLeastOneField(
     endFrameUrl: optionalText.nullable().optional(),
     videoUrl: optionalText.nullable().optional(),
     audioUrl: optionalText.nullable().optional(),
+    motionPrompt: optionalText.optional(),
+    groupId: optionalText.nullable().optional(),
+    trimStartSec: z.number().min(0).max(120).nullable().optional(),
+    trimEndSec: z.number().min(0).max(120).nullable().optional(),
+    canvasX: z.number().finite().nullable().optional(),
+    canvasY: z.number().finite().nullable().optional(),
   }),
 );
 
@@ -251,6 +373,7 @@ export const exportMp4Schema = z.object({
   includeBgm: z.boolean().default(true),
   bgmDucking: z.boolean().default(true),
   audioOverflow: audioOverflowPolicySchema.default('extend'),
+  normalizeLoudness: z.boolean().default(true),
 });
 
 export const batchGenerateShotsSchema = z.object({
@@ -342,6 +465,174 @@ export const providerSettingsInputSchema = z.object({
   image: providerEndpointInputSchema,
   video: videoProviderInputSchema,
   tts: ttsProviderInputSchema,
+  agentPrompts: z.record(z.string(), z.string().max(8000)).optional(),
+});
+
+/* -------------------------------------------------------------------------- */
+/* Wave 4 & 5 request & report schemas                                         */
+/* -------------------------------------------------------------------------- */
+
+export const generateOutlineSchema = z.object({
+  sourceText: z.string().trim().min(1),
+  targetEpisodes: z.number().int().min(1).max(120).default(10),
+  genre: optionalText.optional(),
+  visualStyle: optionalText.optional(),
+});
+
+export const generateEpisodeScriptSchema = z.object({
+  episodeNumber: z.number().int().min(1),
+  customNotes: optionalText.optional(),
+  autoBreakdown: z.boolean().default(false),
+});
+
+export const generateAssetViewSchema = z.object({
+  kind: referenceViewKindSchema,
+  label: optionalText.optional(),
+  prompt: optionalText.optional(),
+});
+
+export const extractLastFrameSchema = z.object({
+  targetShotId: nonEmptyText,
+});
+
+export const batchPreviewShotsSchema = batchGenerateShotsSchema;
+export const batchPreviewAssetsSchema = batchGenerateAssetsSchema;
+
+export const qualityAutoFixSchema = z.object({
+  ruleCodes: z.array(z.string().min(1)).optional(),
+});
+
+export const agentCrewRunSchema = z.object({
+  instruction: z.string().trim().min(1).max(4000),
+  episodeId: nullableId,
+  applyImmediately: z.boolean().default(false),
+});
+
+export const agentCrewApplySchema = z.object({
+  operations: z
+    .array(
+      z.object({
+        op: agentCrewOperationKindSchema,
+        targetId: z.string().min(1).optional(),
+        summary: z.string().default(''),
+        payload: z.record(z.string(), z.unknown()),
+      }),
+    )
+    .min(1)
+    .max(100),
+  episodeId: nullableId,
+});
+
+export const qualityIssueSchema = z.object({
+  id: z.string().min(1),
+  ruleCode: z.string().min(1),
+  severity: qualitySeveritySchema,
+  stage: qualityStageSchema,
+  entityType: z.enum([...ENTITY_TYPE_VALUES, 'episode']).optional(),
+  entityId: z.string().optional(),
+  entityTitle: z.string().optional(),
+  message: z.string(),
+  suggestion: z.string(),
+  autoFixable: z.boolean().optional(),
+  autoFixAction: z.string().optional(),
+});
+
+export const qualityCheckReportSchema = z.object({
+  projectId: z.string().min(1),
+  episodeId: z.string().min(1),
+  score: z.number().min(0).max(100),
+  passed: z.boolean(),
+  errorCount: z.number().int().min(0),
+  warningCount: z.number().int().min(0),
+  infoCount: z.number().int().min(0),
+  checkedAt: z.string(),
+  issues: z.array(qualityIssueSchema),
+});
+
+export const batchPreviewItemSchema = z.object({
+  shotId: z.string().min(1).optional(),
+  assetId: z.string().min(1).optional(),
+  title: z.string(),
+  target: z.string(),
+  promptPreview: z.string(),
+  referenceImages: z.array(z.string()),
+  model: z.string(),
+  durationSec: z.number().min(0).optional(),
+  alreadyHasMedia: z.boolean(),
+  estimatedUnits: z.number().min(0),
+});
+
+export const batchDryRunPreviewSchema = z.object({
+  kind: z.enum(['shots', 'assets']),
+  target: z.string(),
+  engineMode: providerModeSchema,
+  providerEnabled: z.boolean(),
+  model: z.string(),
+  totalCount: z.number().int().min(0),
+  items: z.array(batchPreviewItemSchema),
+  estimatedUnits: z.number().min(0),
+  estimatedNote: z.string(),
+});
+
+export const agentCrewStepSchema = z.object({
+  agent: agentRoleSchema,
+  label: z.string(),
+  status: agentCrewStepStatusSchema,
+  summary: z.string(),
+  changesPreview: z.array(z.string()).optional(),
+});
+
+export const agentCrewOperationSchema = z.object({
+  op: agentCrewOperationKindSchema,
+  targetId: z.string().min(1).optional(),
+  summary: z.string(),
+  payload: z.record(z.string(), z.unknown()),
+});
+
+export const agentCrewPlanSchema = z.object({
+  runId: z.string().min(1),
+  instruction: z.string(),
+  episodeId: z.string().optional(),
+  engine: z.enum(['llm', 'local_studio']),
+  summary: z.string(),
+  steps: z.array(agentCrewStepSchema),
+  operations: z.array(agentCrewOperationSchema),
+  createdAt: z.string(),
+});
+
+export const benchmarkShotSegmentSchema = z.object({
+  index: z.number().int().min(0),
+  startSec: z.number().min(0),
+  endSec: z.number().min(0),
+  durationSec: z.number().min(0),
+  brightnessHint: z.string().optional(),
+  pacingTag: benchmarkPacingTagSchema,
+});
+
+export const benchmarkAnalysisReportSchema = z.object({
+  id: z.string().min(1),
+  filename: z.string(),
+  durationSec: z.number().min(0),
+  width: z.number().int().min(0),
+  height: z.number().int().min(0),
+  fps: z.number().min(0),
+  shotCount: z.number().int().min(0),
+  avgShotDurationSec: z.number().min(0),
+  opening3sCuts: z.number().int().min(0),
+  pacingDistribution: z.object({
+    fast: z.number().int().min(0),
+    medium: z.number().int().min(0),
+    slow: z.number().int().min(0),
+  }),
+  segments: z.array(benchmarkShotSegmentSchema),
+  comparison: z
+    .object({
+      currentShotCount: z.number().int().min(0),
+      currentAvgShotDurationSec: z.number().min(0),
+      gapNotes: z.array(z.string()),
+    })
+    .optional(),
+  analyzedAt: z.string(),
 });
 
 /* -------------------------------------------------------------------------- */
@@ -377,3 +668,25 @@ export type ProviderEndpointInput = z.infer<typeof providerEndpointInputSchema>;
 export type VideoProviderInput = z.infer<typeof videoProviderInputSchema>;
 export type TtsProviderInput = z.infer<typeof ttsProviderInputSchema>;
 export type ProviderSettingsInput = z.infer<typeof providerSettingsInputSchema>;
+export type GenerateOutlineInput = z.infer<typeof generateOutlineSchema>;
+export type GenerateEpisodeScriptInput = z.infer<typeof generateEpisodeScriptSchema>;
+export type GenerateAssetViewInput = z.infer<typeof generateAssetViewSchema>;
+export type ExtractLastFrameInput = z.infer<typeof extractLastFrameSchema>;
+export type BatchPreviewShotsInput = z.infer<typeof batchPreviewShotsSchema>;
+export type BatchPreviewAssetsInput = z.infer<typeof batchPreviewAssetsSchema>;
+export type QualityAutoFixInput = z.infer<typeof qualityAutoFixSchema>;
+export type AgentCrewRunInput = z.infer<typeof agentCrewRunSchema>;
+export type AgentCrewApplyInput = z.infer<typeof agentCrewApplySchema>;
+export type OutlineCharacterSummaryInput = z.infer<typeof outlineCharacterSummarySchema>;
+export type OutlineBeatHookInput = z.infer<typeof outlineBeatHookSchema>;
+export type OutlineEpisodeSynopsisInput = z.infer<typeof outlineEpisodeSynopsisSchema>;
+export type OutlineAssetHintInput = z.infer<typeof outlineAssetHintSchema>;
+export type ProjectOutlineInput = z.infer<typeof projectOutlineSchema>;
+export type AssetReferenceViewInput = z.infer<typeof assetReferenceViewSchema>;
+export type SceneStagingInput = z.infer<typeof sceneStagingSchema>;
+export type StagingActorPlacementInput = z.infer<typeof stagingActorPlacementSchema>;
+export type QualityIssueInput = z.infer<typeof qualityIssueSchema>;
+export type QualityCheckReportInput = z.infer<typeof qualityCheckReportSchema>;
+export type BatchDryRunPreviewInput = z.infer<typeof batchDryRunPreviewSchema>;
+export type AgentCrewPlanInput = z.infer<typeof agentCrewPlanSchema>;
+export type BenchmarkAnalysisReportInput = z.infer<typeof benchmarkAnalysisReportSchema>;

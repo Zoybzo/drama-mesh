@@ -69,6 +69,62 @@ export const TRANSITION_VALUES = [
 ] as const;
 export const VIDEO_ASYNC_MODE_VALUES = ['auto', 'sync', 'async'] as const;
 export const BATCH_SHOT_TARGET_VALUES = ['start_frame', 'end_frame', 'video', 'audio'] as const;
+export const REFERENCE_VIEW_KIND_VALUES = [
+  'front_anchor',
+  'closeup',
+  'side_90',
+  'back',
+  'detail',
+] as const;
+export const STAGING_FACING_VALUES = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'] as const;
+export const STAGING_POSTURE_VALUES = [
+  'standing',
+  'sitting',
+  'lying',
+  'walking',
+  'crouching',
+] as const;
+export const STAGING_ACTOR_KIND_VALUES = ['character', 'prop', 'camera'] as const;
+export const QUALITY_SEVERITY_VALUES = ['error', 'warning', 'info'] as const;
+export const QUALITY_STAGE_VALUES = [
+  'outline',
+  'script',
+  'assets',
+  'storyboard',
+  'timeline',
+] as const;
+export const PROVIDER_PRESET_KINDS = [
+  'openai',
+  'jimeng_seedance',
+  'minimax_h3',
+  'bailian_wan',
+  'kling',
+  'comfyui',
+] as const;
+export const AGENT_ROLE_VALUES = [
+  'outline_architect',
+  'script_writer',
+  'art_director',
+  'storyboard_director',
+  'quality_reviewer',
+] as const;
+export const AGENT_CREW_OPERATION_VALUES = [
+  'create_scene',
+  'update_scene',
+  'create_asset',
+  'update_asset',
+  'create_shot',
+  'update_shot',
+  'reorder_shots',
+  'update_outline',
+] as const;
+export const AGENT_CREW_STEP_STATUS_VALUES = [
+  'pending',
+  'running',
+  'completed',
+  'failed',
+] as const;
+export const BENCHMARK_PACING_TAG_VALUES = ['fast', 'medium', 'slow'] as const;
 
 export type StudioRole = (typeof STUDIO_ROLE_VALUES)[number];
 export type AspectRatio = (typeof ASPECT_RATIO_VALUES)[number];
@@ -89,6 +145,17 @@ export type AudioOverflowPolicy = (typeof AUDIO_OVERFLOW_POLICY_VALUES)[number];
 export type TransitionType = (typeof TRANSITION_VALUES)[number];
 export type VideoAsyncMode = (typeof VIDEO_ASYNC_MODE_VALUES)[number];
 export type BatchShotTarget = (typeof BATCH_SHOT_TARGET_VALUES)[number];
+export type ReferenceViewKind = (typeof REFERENCE_VIEW_KIND_VALUES)[number];
+export type StagingFacing = (typeof STAGING_FACING_VALUES)[number];
+export type StagingPosture = (typeof STAGING_POSTURE_VALUES)[number];
+export type StagingActorKind = (typeof STAGING_ACTOR_KIND_VALUES)[number];
+export type QualitySeverity = (typeof QUALITY_SEVERITY_VALUES)[number];
+export type QualityStage = (typeof QUALITY_STAGE_VALUES)[number];
+export type ProviderPresetKind = (typeof PROVIDER_PRESET_KINDS)[number];
+export type AgentRoleKey = (typeof AGENT_ROLE_VALUES)[number];
+export type AgentCrewOperationKind = (typeof AGENT_CREW_OPERATION_VALUES)[number];
+export type AgentCrewStepStatus = (typeof AGENT_CREW_STEP_STATUS_VALUES)[number];
+export type BenchmarkPacingTag = (typeof BENCHMARK_PACING_TAG_VALUES)[number];
 
 /* -------------------------------------------------------------------------- */
 /* Display metadata constants                                                  */
@@ -246,9 +313,96 @@ export const STUDIO_TABS: readonly EnumOption<StudioTab>[] = [
   { value: 'timeline', label: '时间轴剪辑', labelEn: 'Timeline' },
 ];
 
+export const REFERENCE_VIEW_KINDS: readonly EnumOption<ReferenceViewKind>[] = [
+  { value: 'front_anchor', label: '正面锚点', labelEn: 'Front Anchor' },
+  { value: 'closeup', label: '面部特写', labelEn: 'Close-Up' },
+  { value: 'side_90', label: '90°侧面', labelEn: 'Side 90°' },
+  { value: 'back', label: '背面', labelEn: 'Back' },
+  { value: 'detail', label: '细节特写', labelEn: 'Detail' },
+];
+
+export const STAGING_FACINGS: readonly EnumOption<StagingFacing>[] = [
+  { value: 'N', label: '北', labelEn: 'North' },
+  { value: 'NE', label: '东北', labelEn: 'North-East' },
+  { value: 'E', label: '东', labelEn: 'East' },
+  { value: 'SE', label: '东南', labelEn: 'South-East' },
+  { value: 'S', label: '南', labelEn: 'South' },
+  { value: 'SW', label: '西南', labelEn: 'South-West' },
+  { value: 'W', label: '西', labelEn: 'West' },
+  { value: 'NW', label: '西北', labelEn: 'North-West' },
+];
+
+export const STAGING_POSTURES: readonly EnumOption<StagingPosture>[] = [
+  { value: 'standing', label: '站立', labelEn: 'Standing' },
+  { value: 'sitting', label: '坐姿', labelEn: 'Sitting' },
+  { value: 'lying', label: '躺卧', labelEn: 'Lying' },
+  { value: 'walking', label: '行走', labelEn: 'Walking' },
+  { value: 'crouching', label: '蹲伏', labelEn: 'Crouching' },
+];
+
+export const QUALITY_SEVERITIES: readonly EnumOption<QualitySeverity>[] = [
+  { value: 'error', label: '错误', labelEn: 'Error' },
+  { value: 'warning', label: '警告', labelEn: 'Warning' },
+  { value: 'info', label: '提示', labelEn: 'Info' },
+];
+
+export const AGENT_ROLES: readonly EnumOption<AgentRoleKey>[] = [
+  { value: 'outline_architect', label: '大纲架构师', labelEn: 'Outline Architect' },
+  { value: 'script_writer', label: '分集编剧', labelEn: 'Script Writer' },
+  { value: 'art_director', label: '美术指导', labelEn: 'Art Director' },
+  { value: 'storyboard_director', label: '分镜导演', labelEn: 'Storyboard Director' },
+  { value: 'quality_reviewer', label: '质检审片', labelEn: 'Quality Reviewer' },
+];
+
 /* -------------------------------------------------------------------------- */
 /* Domain entities                                                             */
 /* -------------------------------------------------------------------------- */
+
+/* ------------------------------- Outline Bible ----------------------------- */
+
+export interface OutlineCharacterSummary {
+  name: string;
+  role: string;
+  motivation: string;
+  arc: string;
+  appearanceHint?: string;
+  voiceHint?: string;
+}
+
+export interface OutlineBeatHook {
+  episodeNumber: number;
+  timestampHint: string;
+  hookType: string;
+  summary: string;
+}
+
+export interface OutlineEpisodeSynopsis {
+  episodeNumber: number;
+  title: string;
+  summary: string;
+  cliffhanger: string;
+  keyLocations: string[];
+  keyCharacters: string[];
+}
+
+export interface OutlineAssetHint {
+  type: AssetType;
+  name: string;
+  note: string;
+  isNarrativeProp?: boolean;
+}
+
+export interface ProjectOutline {
+  sourceSummary: string;
+  adaptationNotes: string;
+  coreConflict: string;
+  targetEpisodeCount: number;
+  characters: OutlineCharacterSummary[];
+  hookTable: OutlineBeatHook[];
+  episodes: OutlineEpisodeSynopsis[];
+  assetHints: OutlineAssetHint[];
+  updatedAt: string;
+}
 
 export interface Project {
   id: string;
@@ -260,6 +414,7 @@ export interface Project {
   revision: number;
   createdAt: string;
   updatedAt: string;
+  outline?: ProjectOutline;
 }
 
 export interface Episode {
@@ -283,6 +438,31 @@ export interface DialogueLine {
   text: string;
 }
 
+/* ------------------------ 2D Scene Staging / Blocking ---------------------- */
+
+export interface StagingActorPlacement {
+  id: string;
+  assetId?: string;
+  name: string;
+  kind: StagingActorKind;
+  /** Horizontal top-down coordinate as a 0..100 percentage. */
+  x: number;
+  /** Vertical top-down coordinate as a 0..100 percentage. */
+  y: number;
+  facing: StagingFacing;
+  posture: StagingPosture;
+  anchorNote?: string;
+}
+
+export interface SceneStaging {
+  roomLabel?: string;
+  widthRatio?: number;
+  heightRatio?: number;
+  placements: StagingActorPlacement[];
+  blockingText: string;
+  updatedAt?: string;
+}
+
 export interface ScriptScene {
   id: string;
   episodeId: string;
@@ -296,6 +476,7 @@ export interface ScriptScene {
   notes: string;
   updatedBy: string;
   updatedAt: string;
+  staging?: SceneStaging;
 }
 
 export interface WardrobeItem {
@@ -303,6 +484,16 @@ export interface WardrobeItem {
   name: string;
   description: string;
   imageUrl?: string;
+}
+
+export interface AssetReferenceView {
+  id: string;
+  kind: ReferenceViewKind;
+  label: string;
+  imageUrl: string;
+  prompt?: string;
+  stale?: boolean;
+  updatedAt: string;
 }
 
 export interface Asset {
@@ -319,6 +510,12 @@ export interface Asset {
   tags: string[];
   updatedBy: string;
   updatedAt: string;
+  /** Verbatim cross-shot continuity lock (fixed outfit / features). */
+  lockPhrase?: string;
+  /** Multi-view reference anchors, e.g. front, close-up, side, back. */
+  referenceViews?: AssetReferenceView[];
+  /** Lighting / time-of-day variants for scene assets. */
+  lightingVariants?: string[];
 }
 
 export interface Shot {
@@ -349,6 +546,18 @@ export interface Shot {
   version: number;
   updatedBy: string;
   updatedAt: string;
+  /** Dynamic video motion / action / micro-expression / camera prompt. */
+  motionPrompt?: string;
+  /** Multi-shot join generation group id, e.g. `GROUP-01`. */
+  groupId?: string;
+  /** Video in-point trim in seconds. */
+  trimStartSec?: number;
+  /** Video out-point trim in seconds. */
+  trimEndSec?: number;
+  /** Infinite-canvas node x coordinate. */
+  canvasX?: number;
+  /** Infinite-canvas node y coordinate. */
+  canvasY?: number;
 }
 
 export interface ReviewPin {
@@ -430,6 +639,8 @@ export interface RenderJob {
   shotId?: string;
   totalItems?: number;
   completedItems?: number;
+  /** Failed shot/asset ids recorded for batch resume (retry only failed items). */
+  failedItemIds?: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -451,6 +662,8 @@ export interface ExportMp4Options {
   includeBgm?: boolean;
   bgmDucking?: boolean;
   audioOverflow?: AudioOverflowPolicy;
+  /** Normalize exported audio to -16 LUFS broadcast loudness. */
+  normalizeLoudness?: boolean;
 }
 
 export interface ProviderEndpointConfig {
@@ -469,12 +682,193 @@ export interface TtsProviderConfig extends ProviderEndpointConfig {
   defaultVoice: string;
 }
 
+export type AgentPromptOverrides = Partial<Record<AgentRoleKey, string>>;
+
 export interface ProviderSettings {
   mode: ProviderMode;
   llm: ProviderEndpointConfig;
   image: ProviderEndpointConfig;
   video: VideoProviderConfig;
   tts: TtsProviderConfig;
+  agentPrompts?: AgentPromptOverrides;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Provider presets & batch dry-run preview                                    */
+/* -------------------------------------------------------------------------- */
+
+export interface ProviderPreset {
+  id: ProviderPresetKind;
+  name: string;
+  description: string;
+  llm?: Partial<ProviderEndpointConfig>;
+  image?: Partial<ProviderEndpointConfig>;
+  video?: Partial<VideoProviderConfig>;
+  tts?: Partial<TtsProviderConfig>;
+  docsHint: string;
+}
+
+export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
+  {
+    id: 'openai',
+    name: 'OpenAI 兼容平台',
+    description: '通用 OpenAI 兼容接口，覆盖 LLM、图像与 TTS 生成。',
+    llm: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
+    image: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-image-1' },
+    tts: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini-tts', defaultVoice: 'alloy' },
+    docsHint: '填写 OpenAI 兼容的 baseUrl 与 apiKey；模型名可按账号权限调整。',
+  },
+  {
+    id: 'jimeng_seedance',
+    name: '即梦 / Seedance',
+    description: '火山引擎豆包系图像与 Seedance 视频模型。',
+    llm: { baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-1-5-pro-32k' },
+    image: { baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-seedream-3-0-t2i' },
+    video: { baseUrl: 'https://ark.cn-beijing.volces.com/api/v3', model: 'doubao-seedance-1-0-pro', asyncMode: 'async' },
+    docsHint: '火山方舟控制台开通模型后，填写推理接入点或模型 ID。',
+  },
+  {
+    id: 'minimax_h3',
+    name: 'MiniMax H3',
+    description: 'MiniMax 文本、图像与 Hailuo 视频生成接口。',
+    llm: { baseUrl: 'https://api.minimax.chat/v1', model: 'MiniMax-Text-01' },
+    video: { baseUrl: 'https://api.minimax.chat/v1', model: 'video-01', asyncMode: 'async' },
+    docsHint: 'MiniMax 开放平台获取 API Key，视频任务通常为异步轮询。',
+  },
+  {
+    id: 'bailian_wan',
+    name: '阿里云百炼 / 通义万相',
+    description: '通义千问 LLM 与通义万相图像 / 视频模型。',
+    llm: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'qwen-plus' },
+    image: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'wanx2.1-t2i-turbo' },
+    video: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1', model: 'wan2.1-t2v-turbo', asyncMode: 'async' },
+    docsHint: '阿里云百炼控制台创建 API Key，并确认模型地域与权限。',
+  },
+  {
+    id: 'kling',
+    name: '可灵 Kling',
+    description: '快手可灵视频生成接口，适合图生视频与文生视频。',
+    video: { baseUrl: 'https://api.klingai.com', model: 'kling-v1', asyncMode: 'async' },
+    docsHint: '可灵开放平台申请 AccessKey / SecretKey，并按官方文档签名调用。',
+  },
+  {
+    id: 'comfyui',
+    name: 'ComfyUI 本地工作流',
+    description: '连接本地或内网 ComfyUI 服务的图像 / 视频工作流。',
+    image: { baseUrl: 'http://127.0.0.1:8188', model: 'comfyui-workflow' },
+    video: { baseUrl: 'http://127.0.0.1:8188', model: 'comfyui-workflow', asyncMode: 'auto' },
+    docsHint: '在 ComfyUI 中开启 API 模式并导出工作流 JSON，baseUrl 指向本地服务。',
+  },
+];
+
+/* -------------------------------------------------------------------------- */
+/* Quality gates, batch dry-run & Wave 5 contracts                             */
+/* -------------------------------------------------------------------------- */
+
+export interface QualityIssue {
+  id: string;
+  ruleCode: string;
+  severity: QualitySeverity;
+  stage: QualityStage;
+  entityType?: EntityType | 'episode';
+  entityId?: string;
+  entityTitle?: string;
+  message: string;
+  suggestion: string;
+  autoFixable?: boolean;
+  autoFixAction?: string;
+}
+
+export interface QualityCheckReport {
+  projectId: string;
+  episodeId: string;
+  score: number;
+  passed: boolean;
+  errorCount: number;
+  warningCount: number;
+  infoCount: number;
+  checkedAt: string;
+  issues: QualityIssue[];
+}
+
+export interface BatchPreviewItem {
+  shotId?: string;
+  assetId?: string;
+  title: string;
+  target: string;
+  promptPreview: string;
+  referenceImages: string[];
+  model: string;
+  durationSec?: number;
+  alreadyHasMedia: boolean;
+  estimatedUnits: number;
+}
+
+export interface BatchDryRunPreview {
+  kind: 'shots' | 'assets';
+  target: string;
+  engineMode: ProviderMode;
+  providerEnabled: boolean;
+  model: string;
+  totalCount: number;
+  items: BatchPreviewItem[];
+  estimatedUnits: number;
+  estimatedNote: string;
+}
+
+export interface AgentCrewStep {
+  agent: AgentRoleKey;
+  label: string;
+  status: AgentCrewStepStatus;
+  summary: string;
+  changesPreview?: string[];
+}
+
+export interface AgentCrewOperation {
+  op: AgentCrewOperationKind;
+  targetId?: string;
+  summary: string;
+  payload: Record<string, unknown>;
+}
+
+export interface AgentCrewPlan {
+  runId: string;
+  instruction: string;
+  episodeId?: string;
+  engine: 'llm' | 'local_studio';
+  summary: string;
+  steps: AgentCrewStep[];
+  operations: AgentCrewOperation[];
+  createdAt: string;
+}
+
+export interface BenchmarkShotSegment {
+  index: number;
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  brightnessHint?: string;
+  pacingTag: BenchmarkPacingTag;
+}
+
+export interface BenchmarkAnalysisReport {
+  id: string;
+  filename: string;
+  durationSec: number;
+  width: number;
+  height: number;
+  fps: number;
+  shotCount: number;
+  avgShotDurationSec: number;
+  opening3sCuts: number;
+  pacingDistribution: { fast: number; medium: number; slow: number };
+  segments: BenchmarkShotSegment[];
+  comparison?: {
+    currentShotCount: number;
+    currentAvgShotDurationSec: number;
+    gapNotes: string[];
+  };
+  analyzedAt: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -554,6 +948,7 @@ export interface ProviderSettingsPublic {
   image: PublicProviderEndpointConfig;
   video: PublicVideoProviderConfig;
   tts: PublicTtsProviderConfig;
+  agentPrompts?: AgentPromptOverrides;
 }
 
 export interface HealthInfo {

@@ -1,7 +1,15 @@
 import { describe, expect, it } from 'vitest';
 import {
+  AGENT_ROLE_VALUES,
   AUDIO_OVERFLOW_POLICY_VALUES,
   BATCH_SHOT_TARGET_VALUES,
+  PROVIDER_PRESET_KINDS,
+  PROVIDER_PRESETS,
+  QUALITY_SEVERITY_VALUES,
+  REFERENCE_VIEW_KINDS,
+  REFERENCE_VIEW_KIND_VALUES,
+  STAGING_FACING_VALUES,
+  STAGING_POSTURE_VALUES,
   COLLAB_COLORS,
   EXPORT_FPS_VALUES,
   EXPORT_RESOLUTION_VALUES,
@@ -11,12 +19,22 @@ import {
   TRANSITIONS,
   TRANSITION_VALUES,
   VIDEO_ASYNC_MODE_VALUES,
+  agentCrewApplySchema,
+  agentCrewPlanSchema,
+  agentCrewRunSchema,
   aiBreakdownSchema,
   aiPolishScriptSchema,
+  assetReferenceViewSchema,
   audioOverflowPolicySchema,
+  batchDryRunPreviewSchema,
   batchGenerateAssetsSchema,
   batchGenerateShotsSchema,
+  batchPreviewAssetsSchema,
+  batchPreviewShotsSchema,
   batchShotTargetSchema,
+  benchmarkAnalysisReportSchema,
+  benchmarkShotSegmentSchema,
+  buildStagingBlockingText,
   claimShotSchema,
   compileShotPrompt,
   createAssetSchema,
@@ -29,15 +47,30 @@ import {
   exportFpsSchema,
   exportMp4Schema,
   exportResolutionSchema,
+  extractLastFrameSchema,
   formatSrtTimestamp,
   formatTimecode,
+  generateAssetViewSchema,
+  generateEpisodeScriptSchema,
   generateFrameSchema,
+  generateOutlineSchema,
   getStudioRoleMeta,
   parseClientWsMessage,
   parseServerWsMessage,
   presenceJoinMessageSchema,
+  projectOutlineSchema,
+  providerPresetKindSchema,
   providerSettingsInputSchema,
+  qualityAutoFixSchema,
+  qualityCheckReportSchema,
+  qualityIssueSchema,
+  referenceViewKindSchema,
+  renderJobSchema,
   reorderIdsSchema,
+  sceneStagingSchema,
+  stagingActorPlacementSchema,
+  stagingFacingSchema,
+  stagingPostureSchema,
   roomPinSchema,
   selectShotTakeSchema,
   shotMediaKindSchema,
@@ -53,6 +86,7 @@ import {
   wardrobeItemSchema,
   type Asset,
   type Project,
+  type ScriptScene,
   type Shot,
 } from '../index.js';
 
@@ -701,6 +735,7 @@ describe('Wave 1 domain contracts & schemas', () => {
       includeBgm: true,
       bgmDucking: true,
       audioOverflow: 'extend',
+      normalizeLoudness: true,
     });
     expect(
       exportMp4Schema.parse({
@@ -718,6 +753,7 @@ describe('Wave 1 domain contracts & schemas', () => {
       includeBgm: false,
       bgmDucking: false,
       audioOverflow: 'trim',
+      normalizeLoudness: true,
     });
     expect(exportResolutionSchema.safeParse('4k').success).toBe(false);
     expect(exportFpsSchema.safeParse(24).success).toBe(false);
@@ -1140,5 +1176,813 @@ describe('Wave 1 prompt compiler upgrades', () => {
     expect(fallbackA.numericSeed).toBeGreaterThanOrEqual(1);
     expect(fallbackA.numericSeed).toBeLessThanOrEqual(2147483647);
     expect(fallbackA.numericSeed).not.toBe(fallbackB.numericSeed);
+  });
+});
+
+describe('Wave 4 shared domain contracts & schemas', () => {
+  it('exposes Wave 4/5 enum constants with metadata', () => {
+    expect(REFERENCE_VIEW_KIND_VALUES).toEqual([
+      'front_anchor',
+      'closeup',
+      'side_90',
+      'back',
+      'detail',
+    ]);
+    expect(REFERENCE_VIEW_KINDS.map((kind) => kind.value)).toEqual([...REFERENCE_VIEW_KIND_VALUES]);
+    for (const kind of REFERENCE_VIEW_KINDS) {
+      expect(kind.label.length).toBeGreaterThan(0);
+      expect(kind.labelEn.length).toBeGreaterThan(0);
+      expect(referenceViewKindSchema.safeParse(kind.value).success).toBe(true);
+    }
+    expect(referenceViewKindSchema.safeParse('panorama').success).toBe(false);
+
+    expect(STAGING_FACING_VALUES).toEqual(['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW']);
+    expect(STAGING_POSTURE_VALUES).toEqual(['standing', 'sitting', 'lying', 'walking', 'crouching']);
+    for (const facing of STAGING_FACING_VALUES) {
+      expect(stagingFacingSchema.safeParse(facing).success).toBe(true);
+    }
+    for (const posture of STAGING_POSTURE_VALUES) {
+      expect(stagingPostureSchema.safeParse(posture).success).toBe(true);
+    }
+    expect(stagingFacingSchema.safeParse('UP').success).toBe(false);
+    expect(stagingPostureSchema.safeParse('floating').success).toBe(false);
+
+    expect(QUALITY_SEVERITY_VALUES).toEqual(['error', 'warning', 'info']);
+    expect(AGENT_ROLE_VALUES).toEqual([
+      'outline_architect',
+      'script_writer',
+      'art_director',
+      'storyboard_director',
+      'quality_reviewer',
+    ]);
+    expect(PROVIDER_PRESET_KINDS).toEqual([
+      'openai',
+      'jimeng_seedance',
+      'minimax_h3',
+      'bailian_wan',
+      'kling',
+      'comfyui',
+    ]);
+    expect(PROVIDER_PRESETS.map((preset) => preset.id)).toEqual([...PROVIDER_PRESET_KINDS]);
+    for (const preset of PROVIDER_PRESETS) {
+      expect(preset.name.length).toBeGreaterThan(0);
+      expect(preset.description.length).toBeGreaterThan(0);
+      expect(preset.docsHint.length).toBeGreaterThan(0);
+      expect(providerPresetKindSchema.safeParse(preset.id).success).toBe(true);
+    }
+  });
+
+  it('validates outline schemas and optional project outline updates', () => {
+    const defaults = projectOutlineSchema.parse({});
+    expect(defaults).toEqual({
+      sourceSummary: '',
+      adaptationNotes: '',
+      coreConflict: '',
+      targetEpisodeCount: 10,
+      characters: [],
+      hookTable: [],
+      episodes: [],
+      assetHints: [],
+      updatedAt: '',
+    });
+
+    const outline = projectOutlineSchema.parse({
+      sourceSummary: '一个律师与AI芯片的故事',
+      adaptationNotes: '加强反转',
+      coreConflict: '契约与自由',
+      targetEpisodeCount: 6,
+      characters: [
+        {
+          name: '林晚',
+          role: '女主',
+          motivation: '寻找真相',
+          arc: '从冷漠到信任',
+          appearanceHint: '黑色风衣',
+          voiceHint: '低沉冷静',
+        },
+        { name: '周沉', role: '男主', motivation: '赎罪', arc: '自我和解' },
+      ],
+      hookTable: [{ episodeNumber: 1, timestampHint: '00:03', hookType: '悬念', summary: '雨夜签约' }],
+      episodes: [
+        {
+          episodeNumber: 1,
+          title: '雨夜',
+          summary: '签约',
+          cliffhanger: '芯片亮起',
+          keyLocations: ['天台'],
+          keyCharacters: ['林晚'],
+        },
+      ],
+      assetHints: [
+        { type: 'character', name: '林晚', note: '女主' },
+        { type: 'prop', name: '契约芯片', note: '关键道具', isNarrativeProp: true },
+      ],
+      updatedAt: '2026-02-01T00:00:00.000Z',
+    });
+    expect(outline.characters[1]?.appearanceHint).toBeUndefined();
+    expect(outline.assetHints[1]?.isNarrativeProp).toBe(true);
+    expect(
+      projectOutlineSchema.safeParse({ episodes: [{ episodeNumber: 0 }] }).success,
+    ).toBe(false);
+    expect(
+      projectOutlineSchema.safeParse({ assetHints: [{ type: 'vehicle', name: '车' }] }).success,
+    ).toBe(false);
+
+    expect(updateProjectSchema.safeParse({ outline: null }).success).toBe(true);
+    const updated = updateProjectSchema.parse({ outline });
+    expect(updated.outline?.targetEpisodeCount).toBe(6);
+    expect(updateProjectSchema.safeParse({}).success).toBe(false);
+  });
+
+  it('validates scene staging schemas and SRT-like placement bounds', () => {
+    const empty = sceneStagingSchema.parse({ placements: [] });
+    expect(empty.blockingText).toBe('');
+    expect(empty.placements).toEqual([]);
+
+    const parsed = sceneStagingSchema.parse({
+      roomLabel: '天台',
+      widthRatio: 1.5,
+      heightRatio: 2,
+      placements: [
+        {
+          name: '林晚',
+          kind: 'character',
+          x: 20,
+          y: 80,
+          facing: 'SE',
+          posture: 'standing',
+          anchorNote: '靠近栏杆',
+        },
+        {
+          id: 'cam_1',
+          name: '主机位',
+          kind: 'camera',
+          x: 50,
+          y: 90,
+          facing: 'N',
+          posture: 'lying',
+        },
+      ],
+    });
+    expect(parsed.placements[0]).toMatchObject({ name: '林晚', x: 20, y: 80, facing: 'SE' });
+    expect(parsed.placements[0]?.id).toBeUndefined();
+    expect(stagingActorPlacementSchema.safeParse({ name: '林晚', kind: 'character', x: 101, y: 10, facing: 'S', posture: 'standing' }).success).toBe(false);
+    expect(stagingActorPlacementSchema.safeParse({ name: '林晚', kind: 'character', x: 10, y: -1, facing: 'S', posture: 'standing' }).success).toBe(false);
+    expect(sceneStagingSchema.safeParse({ placements: [{ name: 'x', kind: 'character', x: 10, y: 10, facing: 'S', posture: 'dancing' }] }).success).toBe(false);
+
+    expect(createSceneSchema.parse({ heading: '雨夜天台', staging: null }).staging).toBeNull();
+    expect(createSceneSchema.parse({ heading: '雨夜天台', staging: parsed }).staging?.roomLabel).toBe('天台');
+    expect(updateSceneSchema.safeParse({ staging: null }).success).toBe(true);
+    expect(updateSceneSchema.safeParse({ staging: parsed }).success).toBe(true);
+    expect(updateSceneSchema.safeParse({}).success).toBe(false);
+  });
+
+  it('validates asset lockPhrase, referenceViews and lightingVariants schemas', () => {
+    expect(assetReferenceViewSchema.parse({ kind: 'front_anchor' })).toEqual({
+      kind: 'front_anchor',
+      label: '',
+      imageUrl: '',
+    });
+    expect(
+      assetReferenceViewSchema.safeParse({ id: 'v1', kind: 'unknown', label: '', imageUrl: '', updatedAt: '' }).success,
+    ).toBe(false);
+
+    const created = createAssetSchema.parse({
+      type: 'character',
+      name: '林晚',
+      lockPhrase: '黑色长款风衣，齐肩黑发',
+      referenceViews: [
+        {
+          id: 'view_front',
+          kind: 'front_anchor',
+          label: '正面锚点',
+          imageUrl: '/media/lin-front.png',
+          stale: false,
+          updatedAt: '2026-02-01T00:00:00.000Z',
+        },
+      ],
+      lightingVariants: ['雨夜霓虹', '室内暖光'],
+    });
+    expect(created.lockPhrase).toBe('黑色长款风衣，齐肩黑发');
+    expect(created.referenceViews).toHaveLength(1);
+    expect(created.lightingVariants).toEqual(['雨夜霓虹', '室内暖光']);
+    expect(
+      createAssetSchema.safeParse({ type: 'character', name: '林晚', lightingVariants: [''] }).success,
+    ).toBe(false);
+    expect(
+      updateAssetSchema.safeParse({ lockPhrase: '白色连衣裙', referenceViews: [], lightingVariants: ['白天'] })
+        .success,
+    ).toBe(true);
+    expect(updateAssetSchema.safeParse({}).success).toBe(false);
+  });
+
+  it('validates shot motion, grouping, trim and canvas fields and loudness export', () => {
+    const created = createShotSchema.parse({
+      title: '雨夜签约',
+      shotSize: 'MS',
+      cameraMove: 'push_in',
+      durationSec: 4,
+      visualPrompt: '天台签约',
+      emotion: '紧张',
+      boundAssetIds: [],
+      motionPrompt: '镜头缓慢推近，林晚缓缓抬起下巴',
+      groupId: 'GROUP-01',
+      trimStartSec: 0.5,
+      trimEndSec: 3.5,
+      canvasX: 120,
+      canvasY: -40.5,
+    });
+    expect(created).toMatchObject({
+      motionPrompt: '镜头缓慢推近，林晚缓缓抬起下巴',
+      groupId: 'GROUP-01',
+      trimStartSec: 0.5,
+      trimEndSec: 3.5,
+      canvasX: 120,
+      canvasY: -40.5,
+    });
+
+    expect(createShotSchema.parse({ title: 'x', shotSize: 'WS', cameraMove: 'static', durationSec: 3, visualPrompt: '', emotion: '', boundAssetIds: [] }).groupId).toBeUndefined();
+    expect(createShotSchema.safeParse({ title: 'x', shotSize: 'WS', cameraMove: 'static', durationSec: 3, visualPrompt: '', emotion: '', boundAssetIds: [], trimStartSec: -0.1 }).success).toBe(false);
+    expect(createShotSchema.safeParse({ title: 'x', shotSize: 'WS', cameraMove: 'static', durationSec: 3, visualPrompt: '', emotion: '', boundAssetIds: [], trimEndSec: 121 }).success).toBe(false);
+    expect(createShotSchema.safeParse({ title: 'x', shotSize: 'WS', cameraMove: 'static', durationSec: 3, visualPrompt: '', emotion: '', boundAssetIds: [], canvasX: Number.POSITIVE_INFINITY }).success).toBe(false);
+    expect(updateShotSchema.safeParse({ groupId: null, trimStartSec: null, trimEndSec: null, canvasX: null }).success).toBe(true);
+    expect(updateShotSchema.safeParse({ motionPrompt: '推进并切换特写' }).success).toBe(true);
+    expect(updateShotSchema.safeParse({}).success).toBe(false);
+
+    expect(exportMp4Schema.parse({}).normalizeLoudness).toBe(true);
+    const noNormalize = exportMp4Schema.parse({ normalizeLoudness: false });
+    expect(noNormalize.normalizeLoudness).toBe(false);
+    expect(noNormalize.resolution).toBe('1080p');
+  });
+
+  it('validates render job failedItemIds through ws protocol schema', () => {
+    const baseJob = {
+      id: 'job_1',
+      projectId: 'proj_1',
+      episodeId: 'ep_1',
+      type: 'batch_videos',
+      status: 'running',
+      progress: 40,
+      stage: 'batch',
+      createdAt: '2026-02-01T00:00:00.000Z',
+      updatedAt: '2026-02-01T00:00:01.000Z',
+    };
+    expect(renderJobSchema.parse(baseJob).failedItemIds).toBeUndefined();
+    expect(renderJobSchema.parse({ ...baseJob, failedItemIds: ['shot_1', 'shot_2'] }).failedItemIds).toEqual([
+      'shot_1',
+      'shot_2',
+    ]);
+    expect(renderJobSchema.safeParse({ ...baseJob, failedItemIds: [''] }).success).toBe(false);
+    const message = parseServerWsMessage({
+      type: 'render:progress',
+      payload: { job: { ...baseJob, status: 'failed', failedItemIds: ['shot_2'] } },
+    });
+    expect(message).not.toBeNull();
+    if (message?.type === 'render:progress') {
+      expect(message.payload.job.failedItemIds).toEqual(['shot_2']);
+    }
+  });
+
+  it('validates provider agentPrompts overrides', () => {
+    const parsed = providerSettingsInputSchema.parse({
+      llm: { baseUrl: 'https://api.deepseek.com', apiKey: 'sk-test', model: 'deepseek-chat' },
+      image: {},
+      video: {},
+      tts: { defaultVoice: 'zh-CN-XiaoxiaoNeural' },
+      agentPrompts: {
+        outline_architect: '你是短剧大纲架构师',
+        script_writer: '你是分集编剧',
+      },
+    });
+    expect(parsed.agentPrompts).toEqual({
+      outline_architect: '你是短剧大纲架构师',
+      script_writer: '你是分集编剧',
+    });
+    expect(
+      providerSettingsInputSchema.safeParse({
+        llm: {},
+        image: {},
+        video: {},
+        tts: {},
+        agentPrompts: { storyboard_director: 'x'.repeat(8001) },
+      }).success,
+    ).toBe(false);
+  });
+
+  it('validates Wave 4 request schemas and defaults', () => {
+    const outlineInput = generateOutlineSchema.parse({ sourceText: '  都市悬疑故事  ' });
+    expect(outlineInput).toEqual({
+      sourceText: '都市悬疑故事',
+      targetEpisodes: 10,
+    });
+    expect(generateOutlineSchema.safeParse({ sourceText: '' }).success).toBe(false);
+    expect(generateOutlineSchema.safeParse({ sourceText: 'x', targetEpisodes: 121 }).success).toBe(false);
+    expect(generateOutlineSchema.safeParse({ sourceText: 'x', targetEpisodes: 0 }).success).toBe(false);
+
+    expect(generateEpisodeScriptSchema.parse({ episodeNumber: 2 })).toEqual({
+      episodeNumber: 2,
+      autoBreakdown: false,
+    });
+    expect(generateEpisodeScriptSchema.safeParse({ episodeNumber: 0 }).success).toBe(false);
+
+    expect(generateAssetViewSchema.parse({ kind: 'side_90' })).toEqual({ kind: 'side_90' });
+    expect(generateAssetViewSchema.safeParse({ kind: 'back' }).success).toBe(true);
+    expect(generateAssetViewSchema.safeParse({ kind: 'panorama' }).success).toBe(false);
+
+    expect(extractLastFrameSchema.parse({ targetShotId: '  shot_2  ' })).toEqual({
+      targetShotId: 'shot_2',
+    });
+    expect(extractLastFrameSchema.safeParse({ targetShotId: '' }).success).toBe(false);
+
+    expect(batchPreviewShotsSchema.parse({ target: 'video' })).toEqual({
+      target: 'video',
+      onlyMissing: true,
+    });
+    expect(batchPreviewAssetsSchema.parse({ assetIds: ['asset_1'] })).toEqual({
+      assetIds: ['asset_1'],
+      onlyMissing: true,
+    });
+    expect(batchPreviewShotsSchema.safeParse({ target: 'video', shotIds: [''] }).success).toBe(false);
+
+    expect(qualityAutoFixSchema.parse({})).toEqual({});
+    expect(qualityAutoFixSchema.parse({ ruleCodes: ['SCRIPT-001'] })).toEqual({
+      ruleCodes: ['SCRIPT-001'],
+    });
+    expect(qualityAutoFixSchema.safeParse({ ruleCodes: [''] }).success).toBe(false);
+
+    const crewRun = agentCrewRunSchema.parse({ instruction: '  重排第三集分镜  ' });
+    expect(crewRun).toEqual({
+      instruction: '重排第三集分镜',
+      applyImmediately: false,
+    });
+    expect(agentCrewRunSchema.safeParse({ instruction: 'x', episodeId: null }).success).toBe(true);
+    expect(agentCrewRunSchema.safeParse({ instruction: '' }).success).toBe(false);
+    expect(agentCrewRunSchema.safeParse({ instruction: 'x'.repeat(4001) }).success).toBe(false);
+
+    const allowedOps = [
+      'create_scene',
+      'update_scene',
+      'create_asset',
+      'update_asset',
+      'create_shot',
+      'update_shot',
+      'reorder_shots',
+      'update_outline',
+    ];
+    const crewApply = agentCrewApplySchema.parse({
+      operations: allowedOps.map((op) => ({ op, payload: { foo: 'bar' } })),
+      episodeId: 'ep_1',
+    });
+    expect(crewApply.operations).toHaveLength(8);
+    expect(crewApply.operations[0]?.summary).toBe('');
+    expect(
+      agentCrewApplySchema.safeParse({
+        operations: [{ op: 'update_outline', targetId: 'proj_1', summary: '更新大纲', payload: {} }],
+      }).success,
+    ).toBe(true);
+    expect(agentCrewApplySchema.safeParse({ operations: [] }).success).toBe(false);
+    expect(agentCrewApplySchema.safeParse({ operations: [{ op: 'delete_all', payload: {} }] }).success).toBe(false);
+    expect(
+      agentCrewApplySchema.safeParse({
+        operations: Array.from({ length: 101 }, () => ({ op: 'update_outline', payload: {} })),
+      }).success,
+    ).toBe(false);
+    expect(agentCrewApplySchema.safeParse({ operations: [{ op: 'update_outline' }] }).success).toBe(false);
+  });
+
+  it('validates quality gate, batch dry-run, agent crew and benchmark report schemas', () => {
+    const issue = qualityIssueSchema.parse({
+      id: 'issue_1',
+      ruleCode: 'SCRIPT_HOOK_MISSING',
+      severity: 'warning',
+      stage: 'script',
+      entityType: 'episode',
+      entityId: 'ep_1',
+      entityTitle: '第一集',
+      message: '缺少开场钩子',
+      suggestion: '在前 3 秒加入冲突',
+      autoFixable: true,
+      autoFixAction: 'add_hook',
+    });
+    const report = qualityCheckReportSchema.parse({
+      projectId: 'proj_1',
+      episodeId: 'ep_1',
+      score: 86,
+      passed: true,
+      errorCount: 0,
+      warningCount: 1,
+      infoCount: 0,
+      checkedAt: '2026-02-01T00:00:00.000Z',
+      issues: [issue],
+    });
+    expect(report.issues[0]?.ruleCode).toBe('SCRIPT_HOOK_MISSING');
+    expect(qualityIssueSchema.safeParse({ ...issue, severity: 'fatal' }).success).toBe(false);
+    expect(qualityCheckReportSchema.safeParse({ ...report, score: 101 }).success).toBe(false);
+
+    const preview = batchDryRunPreviewSchema.parse({
+      kind: 'shots',
+      target: 'video',
+      engineMode: 'hybrid',
+      providerEnabled: true,
+      model: 'seedance-1-0-pro',
+      totalCount: 1,
+      items: [
+        {
+          shotId: 'shot_1',
+          title: '雨夜签约',
+          target: 'video',
+          promptPreview: '镜头推近……',
+          referenceImages: ['/media/lin.png'],
+          model: 'seedance-1-0-pro',
+          durationSec: 4.5,
+          alreadyHasMedia: false,
+          estimatedUnits: 1,
+        },
+      ],
+      estimatedUnits: 1,
+      estimatedNote: '预计 1 个视频任务',
+    });
+    expect(preview.items[0]?.estimatedUnits).toBe(1);
+    expect(batchDryRunPreviewSchema.safeParse({ ...preview, kind: 'audio' }).success).toBe(false);
+
+    const crewPlan = agentCrewPlanSchema.parse({
+      runId: 'run_1',
+      instruction: '调整第一集节奏',
+      episodeId: 'ep_1',
+      engine: 'llm',
+      summary: '增加开场钩子并压缩对白',
+      steps: [
+        { agent: 'outline_architect', label: '大纲架构师', status: 'completed', summary: '梳理主线' },
+        {
+          agent: 'script_writer',
+          label: '分集编剧',
+          status: 'pending',
+          summary: '等待改写第 1 集',
+          changesPreview: ['第 1 集第 2 场加速'],
+        },
+      ],
+      operations: [
+        {
+          op: 'update_scene',
+          targetId: 'scene_1',
+          summary: '压缩第 2 场',
+          payload: { notes: '节奏加快' },
+        },
+      ],
+      createdAt: '2026-02-01T00:00:00.000Z',
+    });
+    expect(crewPlan.steps[1]?.changesPreview).toEqual(['第 1 集第 2 场加速']);
+    expect(agentCrewPlanSchema.safeParse({ ...crewPlan, engine: 'magic' }).success).toBe(false);
+    expect(
+      agentCrewPlanSchema.safeParse({
+        ...crewPlan,
+        steps: [{ agent: 'unknown_agent', label: 'x', status: 'pending', summary: '' }],
+      }).success,
+    ).toBe(false);
+
+    const segment = benchmarkShotSegmentSchema.parse({
+      index: 0,
+      startSec: 0,
+      endSec: 1.2,
+      durationSec: 1.2,
+      brightnessHint: '偏暗',
+      pacingTag: 'fast',
+    });
+    const benchmark = benchmarkAnalysisReportSchema.parse({
+      id: 'bench_1',
+      filename: 'benchmark.mp4',
+      durationSec: 30,
+      width: 1080,
+      height: 1920,
+      fps: 30,
+      shotCount: 1,
+      avgShotDurationSec: 1.2,
+      opening3sCuts: 2,
+      pacingDistribution: { fast: 1, medium: 0, slow: 0 },
+      segments: [segment],
+      comparison: {
+        currentShotCount: 1,
+        currentAvgShotDurationSec: 4.5,
+        gapNotes: ['当前镜头偏长'],
+      },
+      analyzedAt: '2026-02-01T00:00:00.000Z',
+    });
+    expect(benchmark.comparison?.gapNotes).toEqual(['当前镜头偏长']);
+    expect(benchmarkAnalysisReportSchema.safeParse({ ...benchmark, pacingDistribution: { fast: 1 } }).success).toBe(false);
+    expect(benchmarkShotSegmentSchema.safeParse({ ...segment, pacingTag: 'turbo' }).success).toBe(false);
+  });
+});
+
+describe('Wave 4 prompt compiler upgrades', () => {
+  const sceneFixture: ScriptScene = {
+    id: 'scene_1',
+    episodeId: 'ep_1',
+    orderIndex: 0,
+    heading: '雨夜天台',
+    location: '天台',
+    timeOfDay: '夜',
+    action: '林晚与周沉对峙',
+    dialogueLines: [],
+    notes: '',
+    updatedBy: '编剧·小夏',
+    updatedAt: '2026-01-01T01:00:00.000Z',
+  };
+
+  it('injects asset lockPhrase verbatim into all prompts and deduplicates lockPhrases', () => {
+    const lockPhrase = '黑色长款风衣，左腕银色手表，齐肩黑发';
+    const lockedAssets: Asset[] = assets.map((asset) => {
+      if (asset.id === 'asset_lin') return { ...asset, lockPhrase };
+      if (asset.id === 'asset_roof') return { ...asset, lockPhrase };
+      return asset;
+    });
+    const result = compileShotPrompt({ project, shot, boundAssets: lockedAssets });
+
+    expect(result.lockPhrases).toEqual([lockPhrase]);
+    expect(result.generationPrompt).toContain(lockPhrase);
+    expect(result.videoMotionPrompt).toContain(lockPhrase);
+    expect(result.fullPrompt).toContain(lockPhrase);
+    expect(result.fullPrompt).toContain('CONTINUITY LOCK PHRASES');
+    expect(result.continuityNotes.some((note) => note.includes('continuity lock active'))).toBe(
+      true,
+    );
+
+    const noLocks = compileShotPrompt({ project, shot, boundAssets: assets });
+    expect(noLocks.lockPhrases).toEqual([]);
+    expect(noLocks.fullPrompt).not.toContain('CONTINUITY LOCK PHRASES');
+  });
+
+  it('injects scene staging blocking text into all prompts', () => {
+    const blockingText = '开场走位：角色「林晚」位于天台前景左侧，站在栏杆边，朝向东南。';
+    const stagedScene: ScriptScene = {
+      ...sceneFixture,
+      staging: {
+        roomLabel: '天台',
+        placements: [
+          {
+            id: 'p1',
+            name: '林晚',
+            kind: 'character',
+            x: 18,
+            y: 80,
+            facing: 'SE',
+            posture: 'standing',
+          },
+        ],
+        blockingText,
+        updatedAt: '2026-01-01T01:00:00.000Z',
+      },
+    };
+    const result = compileShotPrompt({ project, shot, boundAssets: assets, scene: stagedScene });
+    expect(result.generationPrompt).toContain(blockingText);
+    expect(result.videoMotionPrompt).toContain(blockingText);
+    expect(result.fullPrompt).toContain(blockingText);
+    expect(result.fullPrompt).toContain('SCENE STAGING / BLOCKING');
+    expect(result.continuityNotes.some((note) => note.includes('Scene staging blocking applied'))).toBe(
+      true,
+    );
+
+    const derivedScene: ScriptScene = {
+      ...sceneFixture,
+      staging: {
+        placements: [
+          {
+            id: 'p1',
+            name: '林晚',
+            kind: 'character',
+            x: 18,
+            y: 80,
+            facing: 'SE',
+            posture: 'standing',
+            anchorNote: '手扶栏杆',
+          },
+        ],
+        blockingText: '',
+      },
+    };
+    const derived = compileShotPrompt({
+      project,
+      shot,
+      boundAssets: assets,
+      scene: derivedScene,
+    });
+    const expectedDerived = buildStagingBlockingText(derivedScene.staging!);
+    expect(expectedDerived).toContain('林晚');
+    expect(derived.generationPrompt).toContain(expectedDerived);
+    expect(derived.videoMotionPrompt).toContain(expectedDerived);
+    expect(derived.fullPrompt).toContain(expectedDerived);
+
+    const noStaging = compileShotPrompt({ project, shot, boundAssets: assets, scene: sceneFixture });
+    expect(noStaging.fullPrompt).not.toContain('SCENE STAGING / BLOCKING');
+  });
+
+  it('collects non-stale referenceViews by priority, deduplicates and caps at 8', () => {
+    const viewsAsset: Asset[] = assets.map((asset) =>
+      asset.id === 'asset_lin'
+        ? {
+            ...asset,
+            referenceViews: [
+              {
+                id: 'v_back',
+                kind: 'back',
+                label: '背面',
+                imageUrl: '/view/back.png',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+              {
+                id: 'v_detail',
+                kind: 'detail',
+                label: '细节',
+                imageUrl: '/view/detail.png',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+              {
+                id: 'v_side',
+                kind: 'side_90',
+                label: '侧 90°',
+                imageUrl: '/view/side.png',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+              {
+                id: 'v_close',
+                kind: 'closeup',
+                label: '特写',
+                imageUrl: '/view/close.png',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+              {
+                id: 'v_stale',
+                kind: 'front_anchor',
+                label: '过期正面',
+                imageUrl: '/view/stale-front.png',
+                stale: true,
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+              {
+                id: 'v_front',
+                kind: 'front_anchor',
+                label: '正面锚点',
+                imageUrl: '/view/front.png',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+              {
+                id: 'v_dup',
+                kind: 'closeup',
+                label: '重复特写',
+                imageUrl: '/view/close.png',
+                updatedAt: '2026-01-01T00:00:00.000Z',
+              },
+            ],
+          }
+        : asset,
+    );
+    const result = compileShotPrompt({
+      project,
+      shot: { ...shot, boundAssetIds: ['asset_lin'] },
+      boundAssets: viewsAsset,
+    });
+    expect(result.referenceImageUrls).toEqual([
+      '/media/lin.png',
+      '/view/front.png',
+      '/view/close.png',
+      '/view/side.png',
+      '/view/detail.png',
+      '/view/back.png',
+    ]);
+    expect(result.referenceImageUrls).not.toContain('/view/stale-front.png');
+
+    const manyViews: Asset[] = assets.map((asset) =>
+      asset.id === 'asset_lin'
+        ? {
+            ...asset,
+            referenceViews: Array.from({ length: 12 }, (_, index) => ({
+              id: `v_${index}`,
+              kind: 'detail' as const,
+              label: `细节 ${index}`,
+              imageUrl: `/view/extra-${index}.png`,
+              updatedAt: '2026-01-01T00:00:00.000Z',
+            })),
+          }
+        : asset,
+    );
+    const capped = compileShotPrompt({
+      project,
+      shot: { ...shot, boundAssetIds: ['asset_lin', 'asset_roof', 'asset_chip'] },
+      boundAssets: manyViews.map((asset) =>
+        asset.id === 'asset_roof' ? { ...asset, referenceImageUrl: '/media/roof.png' } : asset,
+      ),
+    });
+    expect(capped.referenceImageUrls).toHaveLength(8);
+    expect(capped.referenceImageUrls[0]).toBe('/media/lin.png');
+  });
+
+  it('generates an independent videoMotionPrompt from motionPrompt or derived fields', () => {
+    const explicitMotion = '镜头缓慢推近，林晚缓缓抬起下巴，雨滴掠过霓虹灯牌，微表情从犹豫转为决绝';
+    const explicitResult = compileShotPrompt({
+      project,
+      shot: { ...shot, motionPrompt: explicitMotion },
+      boundAssets: assets.map((asset) =>
+        asset.id === 'asset_lin' ? { ...asset, lockPhrase: '黑色风衣，齐肩黑发' } : asset,
+      ),
+    });
+    expect(explicitResult.videoMotionPrompt).toContain(explicitMotion);
+    expect(explicitResult.videoMotionPrompt).toContain('pan_left');
+    expect(explicitResult.videoMotionPrompt).toContain('measured');
+    expect(explicitResult.videoMotionPrompt).toContain('4.5s');
+    expect(explicitResult.videoMotionPrompt).toContain('黑色风衣，齐肩黑发');
+    expect(explicitResult.videoMotionPrompt).not.toBe(explicitResult.generationPrompt);
+    expect(explicitResult.videoMotionPrompt).not.toContain('single cinematic keyframe');
+
+    const derivedResult = compileShotPrompt({ project, shot, boundAssets: assets });
+    expect(derivedResult.videoMotionPrompt).toContain(shot.visualPrompt);
+    expect(derivedResult.videoMotionPrompt).toContain(shot.dialogue);
+    expect(derivedResult.videoMotionPrompt).toContain(shot.emotion);
+    expect(derivedResult.videoMotionPrompt).toContain('pan_left');
+    expect(derivedResult.videoMotionPrompt).toContain('measured');
+    expect(derivedResult.videoMotionPrompt).not.toContain('Motion & action: 镜头缓慢推近');
+
+    const fastResult = compileShotPrompt({
+      project,
+      shot: { ...shot, durationSec: 2, motionPrompt: '' },
+      boundAssets: assets,
+    });
+    expect(fastResult.videoMotionPrompt).toContain('fast');
+
+    const slowResult = compileShotPrompt({
+      project,
+      shot: { ...shot, durationSec: 12, motionPrompt: '' },
+      boundAssets: assets,
+    });
+    expect(slowResult.videoMotionPrompt).toContain('slow');
+  });
+
+  it('builds deterministic Chinese blocking text from staging coordinates', () => {
+    expect(buildStagingBlockingText({ placements: [], blockingText: '' })).toBe('');
+
+    const staging = {
+      roomLabel: '客厅',
+      placements: [
+        {
+          id: 'p1',
+          name: '林晚',
+          kind: 'character' as const,
+          x: 10,
+          y: 10,
+          facing: 'N' as const,
+          posture: 'standing' as const,
+          anchorNote: '靠窗',
+        },
+        {
+          id: 'p2',
+          name: '周沉',
+          kind: 'character' as const,
+          x: 50,
+          y: 50,
+          facing: 'E' as const,
+          posture: 'sitting' as const,
+        },
+        {
+          id: 'p3',
+          name: '契约芯片',
+          kind: 'prop' as const,
+          x: 90,
+          y: 90,
+          facing: 'SW' as const,
+          posture: 'lying' as const,
+        },
+        {
+          id: 'p4',
+          name: '主机位',
+          kind: 'camera' as const,
+          x: 35,
+          y: 70,
+          facing: 'NW' as const,
+          posture: 'crouching' as const,
+        },
+      ],
+      blockingText: '',
+    };
+    const sentence = buildStagingBlockingText(staging);
+    expect(buildStagingBlockingText(staging)).toBe(sentence);
+    expect(sentence).toBe(
+      '开场走位（客厅）：角色「林晚」位于背景左侧（横 10%、纵 10%），站立，朝北，靠窗；角色「周沉」位于中景中央（横 50%、纵 50%），坐着，朝东；道具「契约芯片」位于前景右侧（横 90%、纵 90%），躺着，朝西南；机位「主机位」位于前景中央（横 35%、纵 70%），蹲伏，朝西北。',
+    );
+
+    const walking = buildStagingBlockingText({
+      placements: [
+        {
+          id: 'p5',
+          name: '林晚',
+          kind: 'character',
+          x: 34,
+          y: 66,
+          facing: 'W',
+          posture: 'walking',
+        },
+      ],
+      blockingText: '',
+    });
+    expect(walking).toBe(
+      '开场走位：角色「林晚」位于中景中央（横 34%、纵 66%），行走，朝西。',
+    );
   });
 });

@@ -126,6 +126,7 @@ export default function TimelineStudio() {
     includeBgm: true,
     bgmDucking: true,
     audioOverflow: 'extend',
+    normalizeLoudness: true,
   });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);

@@ -114,6 +114,7 @@ export const renderJobSchema = z.object({
   shotId: z.string().min(1).optional(),
   totalItems: z.number().int().min(0).optional(),
   completedItems: z.number().int().min(0).optional(),
+  failedItemIds: z.array(z.string().min(1)).optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
