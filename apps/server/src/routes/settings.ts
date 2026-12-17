@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import {
+  PROVIDER_PRESETS,
   providerSettingsInputSchema,
   type ProviderEndpointConfig,
   type ProviderSettings,
@@ -14,6 +15,9 @@ import {
   type ProviderKind,
 } from '../engines/ai-provider.js';
 import { HttpError, parseBody, type RouteContext } from './context.js';
+
+// StudioStore on main does not persist Wave 4 agent prompt overrides; keep them per store instance.
+const agentPromptOverrides = new WeakMap<RouteContext['store'], Record<string, string>>();
 
 const PROVIDER_KINDS: readonly ProviderKind[] = ['llm', 'image', 'video', 'tts'];
 
@@ -73,22 +77,54 @@ export function createSettingsRouter(ctx: RouteContext): Router {
 
   router.get('/api/settings/providers', (_req, res) => {
     const settings = ctx.store.getSettings();
-    const publicSettings: ProviderSettingsPublic = toPublicProviderSettings(settings);
+    const cachedPrompts = agentPromptOverrides.get(ctx.store);
+    const prompts = cachedPrompts ?? settings.agentPrompts;
+    const publicSettings: ProviderSettingsPublic = toPublicProviderSettings({
+      ...settings,
+      ...(prompts && Object.keys(prompts).length > 0 ? { agentPrompts: prompts } : {}),
+    });
     res.json(publicSettings);
+  });
+
+  router.get('/api/settings/presets', (_req, res) => {
+    res.json({ presets: PROVIDER_PRESETS });
   });
 
   router.put('/api/settings/providers', (req, res) => {
     const input = parseBody(providerSettingsInputSchema, req);
     const existing = ctx.store.getSettings();
+    const existingPrompts = agentPromptOverrides.get(ctx.store) ?? existing.agentPrompts;
+    const mergedPrompts: Record<string, string> = { ...(existingPrompts ?? {}) };
+    if (input.agentPrompts) {
+      for (const [role, value] of Object.entries(input.agentPrompts)) {
+        const trimmed = typeof value === 'string' ? value.trim() : '';
+        if (trimmed.length === 0) {
+          delete mergedPrompts[role];
+        } else {
+          mergedPrompts[role] = trimmed;
+        }
+      }
+    }
     const merged: ProviderSettings = {
       mode: input.mode,
       llm: mergeEndpoint(existing.llm, input.llm),
       image: mergeEndpoint(existing.image, input.image),
       video: mergeVideoEndpoint(existing.video, input.video),
       tts: mergeTtsEndpoint(existing.tts, input.tts),
+      ...(Object.keys(mergedPrompts).length > 0 ? { agentPrompts: mergedPrompts } : {}),
     };
+    if (Object.keys(mergedPrompts).length > 0) {
+      agentPromptOverrides.set(ctx.store, mergedPrompts);
+    } else {
+      agentPromptOverrides.delete(ctx.store);
+    }
     const saved = ctx.store.saveSettings(merged);
-    res.json(toPublicProviderSettings(saved));
+    res.json(
+      toPublicProviderSettings({
+        ...saved,
+        ...(Object.keys(mergedPrompts).length > 0 ? { agentPrompts: mergedPrompts } : {}),
+      }),
+    );
   });
 
   router.post('/api/settings/providers/test', async (req, res) => {

@@ -42,7 +42,11 @@ export function toPublicProviderSettings(settings: ProviderSettings): ProviderSe
     ...toPublicEndpoint(settings.tts),
     defaultVoice: settings.tts.defaultVoice ?? '',
   };
-  return { mode: settings.mode, llm, image, video, tts };
+  const publicSettings: ProviderSettingsPublic = { mode: settings.mode, llm, image, video, tts };
+  if (settings.agentPrompts && Object.keys(settings.agentPrompts).length > 0) {
+    publicSettings.agentPrompts = { ...settings.agentPrompts };
+  }
+  return publicSettings;
 }
 
 export function normalizeBaseUrl(baseUrl: string | undefined): string {
@@ -633,6 +637,8 @@ export interface ProviderVideoInput {
   seed?: number;
   startFrameDataUrl?: string;
   endFrameDataUrl?: string;
+  /** Extra reference image URLs / data URLs passed through to the provider. */
+  referenceImages?: string[];
 }
 
 export interface VideoProgressInfo {
@@ -654,49 +660,129 @@ export interface ProviderVideoOptions {
 const VIDEO_POLL_INTERVAL_MS = 2000;
 const VIDEO_POLL_TIMEOUT_MS = 180000;
 
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function firstString(...values: unknown[]): string | undefined {
+  return values.find((value): value is string => typeof value === 'string' && value.length > 0);
+}
+
 function extractVideoDirect(payload: unknown): { b64?: string; url?: string; id?: string; status?: string; error?: string } {
   if (!payload || typeof payload !== 'object') return {};
   const obj = payload as Record<string, unknown>;
   const data = obj.data;
   const item =
-    data && !Array.isArray(data) && typeof data === 'object'
-      ? (data as Record<string, unknown>)
-      : Array.isArray(data) && data.length > 0 && data[0] && typeof data[0] === 'object'
-        ? (data[0] as Record<string, unknown>)
-        : {};
-  const result: { b64?: string; url?: string; id?: string; status?: string; error?: string } = {};
-  const b64 =
-    typeof obj.b64_json === 'string'
-      ? obj.b64_json
-      : typeof item.b64_json === 'string'
-        ? item.b64_json
-        : undefined;
-  if (b64) result.b64 = b64;
-  const urlCandidate = [
+    asRecord(data) ??
+    (Array.isArray(data) && data.length > 0 ? asRecord(data[0]) : undefined) ??
+    {};
+  const output = asRecord(obj.output);
+  const content = asRecord(obj.content);
+  const video = asRecord(obj.video);
+  const nestedResult = asRecord(obj.result);
+  const itemOutput = asRecord(item.output);
+  const itemContent = asRecord(item.content);
+  const works = Array.isArray(obj.works) ? obj.works : Array.isArray(item.works) ? item.works : [];
+  const firstWork = works.length > 0 ? asRecord(works[0]) : undefined;
+  const workResource = firstWork ? asRecord(firstWork.resource) : undefined;
+  const baseResp = asRecord(obj.base_resp) ?? asRecord(item.base_resp);
+  const records = [obj, item, output, content, video, nestedResult, itemOutput, itemContent, firstWork, workResource].filter(
+    (record): record is Record<string, unknown> => Boolean(record),
+  );
+
+  const direct: { b64?: string; url?: string; id?: string; status?: string; error?: string } = {};
+  const b64 = firstString(...records.map((record) => record.b64_json));
+  if (b64) direct.b64 = b64;
+  const urlCandidate = firstString(
     obj.video_url,
     obj.url,
-    typeof obj.output === 'object' && obj.output ? (obj.output as Record<string, unknown>).url : undefined,
-    typeof obj.video === 'object' && obj.video ? (obj.video as Record<string, unknown>).url : undefined,
+    obj.download_url,
+    output?.video_url,
+    output?.url,
+    output?.download_url,
+    content?.video_url,
+    content?.url,
+    content?.download_url,
+    video?.url,
+    nestedResult?.url,
+    nestedResult?.video_url,
+    workResource?.resource,
+    workResource?.url,
     item.video_url,
     item.url,
-    typeof item.output === 'object' && item.output ? (item.output as Record<string, unknown>).url : undefined,
-  ].find((value) => typeof value === 'string' && value.length > 0);
-  if (typeof urlCandidate === 'string') result.url = urlCandidate;
-  const idCandidate = [obj.id, obj.task_id, obj.job_id, item.id, item.task_id, item.job_id].find(
-    (value) => typeof value === 'string' && value.length > 0,
+    item.download_url,
+    itemOutput?.video_url,
+    itemOutput?.url,
+    itemContent?.video_url,
+    itemContent?.url,
   );
-  if (typeof idCandidate === 'string') result.id = idCandidate;
-  const statusCandidate = [obj.status, obj.state, item.status, item.state].find(
-    (value) => typeof value === 'string' && value.length > 0,
+  if (urlCandidate) direct.url = urlCandidate;
+  const idCandidate = firstString(
+    obj.id,
+    obj.task_id,
+    obj.job_id,
+    obj.file_id,
+    output?.id,
+    output?.task_id,
+    output?.job_id,
+    output?.file_id,
+    content?.id,
+    content?.task_id,
+    content?.job_id,
+    content?.file_id,
+    item.id,
+    item.task_id,
+    item.job_id,
+    item.file_id,
+    firstWork?.id,
+    firstWork?.task_id,
+    firstWork?.file_id,
+    firstWork?.task_id_str,
   );
-  if (typeof statusCandidate === 'string') result.status = statusCandidate.toLowerCase();
-  const errorCandidate = [obj.error, obj.fail_reason, obj.message, item.error, item.message].find(
-    (value) => typeof value === 'string' && value.length > 0,
+  if (idCandidate) direct.id = idCandidate;
+  const statusCandidate = firstString(
+    obj.status,
+    obj.state,
+    obj.task_status,
+    output?.status,
+    output?.state,
+    output?.task_status,
+    content?.status,
+    content?.state,
+    content?.task_status,
+    item.status,
+    item.state,
+    item.task_status,
+    firstWork?.status,
+    firstWork?.task_status,
   );
-  if (typeof errorCandidate === 'string') result.error = errorCandidate;
-  return result;
+  if (statusCandidate) direct.status = statusCandidate.toLowerCase();
+  let failedBaseResp: string | undefined;
+  if (baseResp) {
+    const code = baseResp.status_code;
+    if (code !== undefined && code !== 0 && code !== '0') {
+      failedBaseResp = firstString(baseResp.status_msg, baseResp.status_message);
+    }
+  }
+  const errorCandidate = firstString(
+    obj.error,
+    obj.fail_reason,
+    obj.message,
+    output?.error,
+    output?.fail_reason,
+    content?.error,
+    content?.fail_reason,
+    item.error,
+    item.message,
+    item.fail_reason,
+    firstWork?.error,
+    failedBaseResp,
+  );
+  if (errorCandidate) direct.error = errorCandidate;
+  return direct;
 }
-
 async function downloadVideoUrl(url: string, timeoutMs: number): Promise<Buffer> {
   validateExternalUrl(url);
   const response = await fetchWithTimeout(url, { method: 'GET' }, timeoutMs);
@@ -732,11 +818,21 @@ function resolvePollUrl(base: string, pollPath: string | undefined, jobId: strin
 }
 
 function isFailedStatus(status: string | undefined): boolean {
-  return Boolean(status && /^(failed|failure|error|cancelled|canceled)$/i.test(status));
+  return Boolean(
+    status &&
+      /^(failed|failure|error|cancelled|canceled|task_failed|task_fail|generate_failed)$|(?:^|_)(failed|failure|error|cancelled|canceled)(?:$|_)/i.test(
+        status,
+      ),
+  );
 }
 
 function isSucceededStatus(status: string | undefined): boolean {
-  return Boolean(status && /^(succeeded|completed|complete|success|done|finished)$/i.test(status));
+  return Boolean(
+    status &&
+      /^(succeeded|succeed|completed|complete|success|done|finished)$|(?:^|_)(succeeded|success|completed|finished)(?:$|_)/i.test(
+        status,
+      ),
+  );
 }
 
 /**
@@ -777,6 +873,9 @@ export async function generateVideoWithProvider(
   if (input.endFrameDataUrl) {
     body.last_frame_image = input.endFrameDataUrl;
   }
+  if (input.referenceImages && input.referenceImages.length > 0) {
+    body.reference_images = input.referenceImages;
+  }
 
   const response = await fetchWithTimeout(
     `${base}/video/generations`,
@@ -804,13 +903,13 @@ export async function generateVideoWithProvider(
   }
 
   let direct = extractVideoDirect(payload);
+  if (isFailedStatus(direct.status)) {
+    throw new Error(`Video 生成失败${direct.error ? `：${direct.error}` : ''}`);
+  }
   if (direct.url && !direct.b64) {
     return downloadVideoUrl(direct.url, Math.min(timeoutMs, 60000));
   }
   if (direct.b64) return decodeBase64Video(direct.b64);
-  if (isFailedStatus(direct.status)) {
-    throw new Error(`Video 生成失败${direct.error ? `：${direct.error}` : ''}`);
-  }
   if (!direct.id) {
     throw new Error('Video API 响应缺少视频地址或任务 ID');
   }

@@ -118,11 +118,23 @@ function buildEpisodeSrt(shots: Shot[]): string {
  * Runs FFmpeg episode exports and batch generation jobs asynchronously,
  * updating persisted RenderJobs and broadcasting progress over the collab hub.
  */
+interface BatchRetryContext {
+  projectId: string;
+  episodeId: string;
+  kind: 'shots' | 'assets';
+  target?: BatchShotTarget;
+  actor: Actor;
+}
+
 export class ExportManager {
   private readonly active = new Map<string, Promise<void>>();
   private readonly controllers = new Map<string, AbortController>();
   private readonly exportSemaphore: Semaphore;
   private readonly batchSemaphore: Semaphore;
+  /** Failed shot/asset ids per batch job (in-memory; attached onto returned/broadcast jobs). */
+  private readonly jobFailedItemIds = new Map<string, string[]>();
+  /** Context needed to resume a batch job from its failed items. */
+  private readonly jobRetryContexts = new Map<string, BatchRetryContext>();
 
   constructor(private readonly deps: ExportManagerDeps) {
     this.exportSemaphore = new Semaphore(Math.max(1, deps.maxConcurrentExports ?? 2));
@@ -147,6 +159,14 @@ export class ExportManager {
     target: BatchShotTarget,
     actor: Actor,
   ): void {
+    this.jobFailedItemIds.set(job.id, []);
+    this.jobRetryContexts.set(job.id, {
+      projectId: project.id,
+      episodeId: episode.id,
+      kind: 'shots',
+      target,
+      actor,
+    });
     const controller = new AbortController();
     const promise = this.runBatchShotsJob(
       job,
@@ -165,6 +185,13 @@ export class ExportManager {
   }
 
   startBatchAssetsJob(job: RenderJob, project: Project, assets: Asset[], actor: Actor): void {
+    this.jobFailedItemIds.set(job.id, []);
+    this.jobRetryContexts.set(job.id, {
+      projectId: project.id,
+      episodeId: job.episodeId ?? '',
+      kind: 'assets',
+      actor,
+    });
     const controller = new AbortController();
     const promise = this.runBatchAssetsJob(job, project, assets, actor, controller.signal).finally(
       () => {
@@ -178,6 +205,70 @@ export class ExportManager {
 
   get activeCount(): number {
     return this.active.size;
+  }
+
+  /** Failed item ids recorded for a batch job (empty when none / unknown job). */
+  getJobFailedItemIds(jobId: string): string[] {
+    const ids = this.jobFailedItemIds.get(jobId);
+    return ids ? [...ids] : [];
+  }
+
+  /** Attach in-memory failed item ids onto a RenderJob for API responses. */
+  attachFailedItemIds(job: RenderJob): RenderJob {
+    const ids = this.jobFailedItemIds.get(job.id);
+    if (!ids || ids.length === 0) return job;
+    return { ...job, failedItemIds: [...ids] };
+  }
+
+  /**
+   * Resume a batch job by creating a new job that only re-runs its failed
+   * shot/asset ids. Returns null when the job has no failed items or the
+   * retry context is no longer available.
+   */
+  retryFailedJob(jobId: string, actor: Actor): RenderJob | null {
+    const failedIds = this.jobFailedItemIds.get(jobId);
+    if (!failedIds || failedIds.length === 0) return null;
+    const retryContext = this.jobRetryContexts.get(jobId);
+    if (!retryContext) return null;
+    const { store } = this.deps;
+    const project = store.getProject(retryContext.projectId);
+    if (!project) return null;
+    const failedSet = new Set(failedIds);
+    if (retryContext.kind === 'shots') {
+      const episodeContext = store.getEpisodeContext(retryContext.episodeId);
+      if (!episodeContext) return null;
+      const allShots = store.listShotsByEpisode(retryContext.episodeId);
+      const retryShots = allShots.filter((shot) => failedSet.has(shot.id));
+      if (retryShots.length === 0) return null;
+      const target = retryContext.target ?? 'start_frame';
+      const jobType =
+        target === 'video' ? 'batch_videos' : target === 'audio' ? 'batch_audio' : 'batch_frames';
+      const job = store.createJob({
+        projectId: project.id,
+        episodeId: retryContext.episodeId,
+        type: jobType,
+        totalItems: retryShots.length,
+        completedItems: 0,
+      });
+      this.deps.hub.broadcastRenderProgress(project.id, job);
+      this.startBatchShotsJob(job, project, episodeContext.episode, retryShots, target, actor);
+      return this.attachFailedItemIds(job);
+    }
+    const allAssets = store.listAssets(project.id);
+    const retryAssets = allAssets.filter((asset) => failedSet.has(asset.id));
+    if (retryAssets.length === 0) return null;
+    const firstEpisode = store.listEpisodes(project.id)[0];
+    const episodeId = retryContext.episodeId || firstEpisode?.id || '';
+    const job = store.createJob({
+      projectId: project.id,
+      episodeId,
+      type: 'batch_assets',
+      totalItems: retryAssets.length,
+      completedItems: 0,
+    });
+    this.deps.hub.broadcastRenderProgress(project.id, job);
+    this.startBatchAssetsJob(job, project, retryAssets, actor);
+    return this.attachFailedItemIds(job);
   }
 
   async shutdown(): Promise<void> {
@@ -204,8 +295,10 @@ export class ExportManager {
     >,
   ): RenderJob | undefined {
     const updated = this.deps.store.updateJob(job.id, patch);
-    if (updated) this.deps.hub.broadcastRenderProgress(updated.projectId, updated);
-    return updated;
+    if (!updated) return updated;
+    const enriched = this.attachFailedItemIds(updated);
+    this.deps.hub.broadcastRenderProgress(enriched.projectId, enriched);
+    return enriched;
   }
 
   private broadcastShot(projectId: string, shotId: string, actor: Actor): void {
@@ -308,6 +401,7 @@ export class ExportManager {
         bgmVolume,
         bgmDucking: options.bgmDucking !== false,
         includeBgm: options.includeBgm !== false,
+        normalizeLoudness: options.normalizeLoudness !== false,
         subtitleContent,
         burnSubtitles,
         signal,
@@ -371,6 +465,8 @@ export class ExportManager {
     let completed = 0;
     let succeeded = 0;
     const failures: string[] = [];
+    const failedIds = this.jobFailedItemIds.get(job.id) ?? [];
+    this.jobFailedItemIds.set(job.id, failedIds);
     try {
       release = await this.exportSemaphore.acquire(signal);
       const label = `批量生成 ${total} 项`;
@@ -386,6 +482,7 @@ export class ExportManager {
           succeeded += 1;
         } catch (error) {
           if (signal.aborted || isAbortError(error)) throw error;
+          if (!failedIds.includes(shot.id)) failedIds.push(shot.id);
           failures.push(`镜头 ${shot.orderIndex + 1}: ${errorMessage(error)}`);
         } finally {
           if (!signal.aborted) {
@@ -559,6 +656,8 @@ export class ExportManager {
     let completed = 0;
     let succeeded = 0;
     const failures: string[] = [];
+    const failedIds = this.jobFailedItemIds.get(job.id) ?? [];
+    this.jobFailedItemIds.set(job.id, failedIds);
     try {
       release = await this.exportSemaphore.acquire(signal);
       await runPool(assets, () => this.batchConcurrency, async (asset) => {
@@ -577,6 +676,7 @@ export class ExportManager {
           succeeded += 1;
         } catch (error) {
           if (signal.aborted || isAbortError(error)) throw error;
+          if (!failedIds.includes(asset.id)) failedIds.push(asset.id);
           failures.push(`资产 ${asset.name}: ${errorMessage(error)}`);
         } finally {
           if (!signal.aborted) {

@@ -91,6 +91,8 @@ export interface EpisodeExportOptions {
   burnSubtitles?: boolean;
   /** What to do when a shot's voice clip is longer than its planned duration. */
   audioOverflow?: AudioOverflowMode;
+  /** Normalize final mix loudness to -16 LUFS (default true). */
+  normalizeLoudness?: boolean;
   signal?: AbortSignal;
 }
 
@@ -411,6 +413,75 @@ export async function renderShotVideo(options: ShotVideoBufferOptions): Promise<
 }
 
 /* -------------------------------------------------------------------------- */
+/* Last-frame extraction                                                       */
+/* -------------------------------------------------------------------------- */
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function isValidPngBuffer(buffer: Buffer): boolean {
+  return buffer.length > PNG_SIGNATURE.length && buffer.subarray(0, 8).equals(PNG_SIGNATURE);
+}
+
+/**
+ * Extract the last frame of a video clip as a real PNG buffer.
+ * Uses ffprobe to inspect the clip and `ffmpeg -sseof -0.15` to grab the final
+ * decoded frame, falling back to the first frame when seeking fails.
+ */
+export async function extractLastFramePng(videoPath: string, signal?: AbortSignal): Promise<Buffer> {
+  if (!existsSync(videoPath)) throw new Error('源视频文件不存在');
+  assertNotAborted(signal);
+  try {
+    const info = await probeVideoFile(videoPath);
+    if (!info.codec) throw new Error('无法识别视频编码');
+  } catch (error) {
+    if (isAbortSignalError(error) || signal?.aborted) throw error;
+    // Non-fatal: ffmpeg can still try extracting without ffprobe metadata.
+  }
+  const dir = await mkdtemp(join(tmpdir(), 'dramamesh-lastframe-'));
+  try {
+    const seekOut = join(dir, 'last-seek.png');
+    try {
+      await runFfmpeg(
+        [
+          '-y',
+          '-sseof',
+          '-0.15',
+          '-i',
+          videoPath,
+          '-an',
+          '-update',
+          '1',
+          '-frames:v',
+          '1',
+          seekOut,
+        ],
+        30000,
+        signal,
+      );
+      if (existsSync(seekOut)) {
+        const buffer = await readFile(seekOut);
+        if (isValidPngBuffer(buffer)) return buffer;
+      }
+    } catch (error) {
+      if (isAbortSignalError(error) || signal?.aborted) throw error;
+      console.warn('[ffmpeg-pipeline] last-frame seek extraction failed, trying first frame:', error);
+    }
+    const firstOut = join(dir, 'first.png');
+    await runFfmpeg(
+      ['-y', '-i', videoPath, '-an', '-update', '1', '-frames:v', '1', firstOut],
+      30000,
+      signal,
+    );
+    if (!existsSync(firstOut)) throw new Error('FFmpeg 未能抽取视频帧');
+    const buffer = await readFile(firstOut);
+    if (!isValidPngBuffer(buffer)) throw new Error('FFmpeg 抽取的帧不是有效 PNG');
+    return buffer;
+  } finally {
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Clip normalization & audio muxing                                           */
 /* -------------------------------------------------------------------------- */
 
@@ -422,6 +493,7 @@ async function normalizeVideoToClipFile(
   durationSec: number,
   fps: number,
   signal?: AbortSignal,
+  trimStartSec?: number,
 ): Promise<void> {
   const vf = [
     `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
@@ -430,11 +502,15 @@ async function normalizeVideoToClipFile(
     `tpad=stop_mode=clone:stop_duration=${durationSec.toFixed(3)}`,
     `format=yuv420p`,
   ].join(',');
+  const inputArgs: string[] = [];
+  if (typeof trimStartSec === 'number' && Number.isFinite(trimStartSec) && trimStartSec > 0) {
+    inputArgs.push('-ss', trimStartSec.toFixed(3));
+  }
+  inputArgs.push('-i', inputPath);
   await runFfmpeg(
     [
       '-y',
-      '-i',
-      inputPath,
+      ...inputArgs,
       '-vf',
       vf,
       '-t',
@@ -458,6 +534,48 @@ async function normalizeVideoToClipFile(
     signal,
   );
   if (!existsSync(outputPath)) throw new Error('Normalization failed to produce clip');
+}
+
+async function applyLoudnessNormalization(
+  inputPath: string,
+  outputPath: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  try {
+    await runFfmpeg(
+      [
+        '-y',
+        '-i',
+        inputPath,
+        '-map',
+        '0:v:0',
+        '-map',
+        '0:a:0?',
+        '-c:v',
+        'copy',
+        '-af',
+        'loudnorm=I=-16:TP=-1.5:LRA=11',
+        '-c:a',
+        'aac',
+        '-b:a',
+        '192k',
+        '-ar',
+        '44100',
+        '-ac',
+        '2',
+        '-movflags',
+        '+faststart',
+        outputPath,
+      ],
+      180000,
+      signal,
+    );
+    return existsSync(outputPath) && (await readFile(outputPath)).length > 500;
+  } catch (error) {
+    if (isAbortSignalError(error) || signal?.aborted) throw error;
+    console.warn('[ffmpeg-pipeline] loudnorm failed, keeping unnormalized mix:', error);
+    return false;
+  }
 }
 
 async function muxClipWithAudio(
@@ -947,6 +1065,7 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
   const includeBgm = options.includeBgm !== false;
   const bgmDucking = options.bgmDucking !== false;
   const bgmVolume = typeof options.bgmVolume === 'number' ? options.bgmVolume : 0.2;
+  const normalizeLoudness = options.normalizeLoudness !== false;
 
   const workDir = await mkdtemp(join(tmpdir(), 'dramamesh-export-'));
   const clips: string[] = [];
@@ -965,11 +1084,24 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
       durationSec: number;
       cameraMove: CameraMove;
     }
-    const units: ExportUnit[] = shots.map((shot) => ({
-      shot,
-      durationSec: Math.min(120, Math.max(0.5, shot.durationSec || 3)),
-      cameraMove: shot.cameraMove,
-    }));
+    const units: ExportUnit[] = shots.map((shot) => {
+      const planned = Math.min(120, Math.max(0.5, shot.durationSec || 3));
+      const trimStart =
+        typeof shot.trimStartSec === 'number' && Number.isFinite(shot.trimStartSec) && shot.trimStartSec > 0
+          ? shot.trimStartSec
+          : 0;
+      const trimEnd =
+        typeof shot.trimEndSec === 'number' && Number.isFinite(shot.trimEndSec) ? shot.trimEndSec : undefined;
+      const durationSec =
+        trimEnd !== undefined && trimEnd > trimStart
+          ? Math.min(planned, trimEnd - trimStart)
+          : planned;
+      return {
+        shot,
+        durationSec: Math.max(0.2, durationSec),
+        cameraMove: shot.cameraMove,
+      };
+    });
     if (units.length === 0) {
       if (!options.renderTitleCard) {
         throw new Error('镜头列表为空，且未提供片头生成器');
@@ -1027,6 +1159,7 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
               effectiveDuration,
               fps,
               signal,
+              unit.shot.trimStartSec,
             );
             videoReady = existsSync(rawVideoPath) && (await readFile(rawVideoPath)).length > 500;
           } catch (error) {
@@ -1137,6 +1270,15 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
         currentPath = bgmOut;
         bgmMixed = true;
       }
+    }
+
+    // Loudness normalization (-16 LUFS) on the final mixed audio track.
+    if (normalizeLoudness) {
+      assertNotAborted(signal);
+      report(0.92, '统一音频响度 (-16 LUFS)');
+      const loudnessOut = join(workDir, 'loudnorm.mp4');
+      const ok = await applyLoudnessNormalization(currentPath, loudnessOut, signal);
+      if (ok) currentPath = loudnessOut;
     }
 
     // Subtitles burn-in with graceful soft-subtitle fallback.

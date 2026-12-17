@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { exportMp4Schema, formatSrtTimestamp, type Asset, type Episode, type Project, type RenderJob, type ScriptScene, type Shot } from '@drama-mesh/shared';
-import { HttpError, parseBody, queryString, type RouteContext } from './context.js';
+import { HttpError, getActor, parseBody, queryString, type RouteContext } from './context.js';
+import { buildEpisodeProductionPack, installStoreOverlays } from '../services/production-pack.js';
 
 function resolveEpisodeBundle(
   ctx: RouteContext,
@@ -77,6 +78,7 @@ function cameraMoveText(value: string): string {
 }
 
 export function createExportsRouter(ctx: RouteContext): Router {
+  installStoreOverlays(ctx.store);
   const router = Router();
 
   router.post('/api/episodes/:episodeId/export/mp4', (req, res) => {
@@ -97,14 +99,30 @@ export function createExportsRouter(ctx: RouteContext): Router {
     const episodeId = req.params.episodeId ?? '';
     const context = ctx.store.getEpisodeContext(episodeId);
     if (!context) throw new HttpError(404, '剧集不存在', 'EPISODE_NOT_FOUND');
-    res.json({ jobs: ctx.store.listJobsByEpisode(episodeId) });
+    res.json({
+      jobs: ctx.store
+        .listJobsByEpisode(episodeId)
+        .map((job) => ctx.exportManager.attachFailedItemIds(job)),
+    });
   });
 
   router.get('/api/jobs/:jobId', (req, res) => {
     const jobId = req.params.jobId ?? '';
     const job = ctx.store.getJob(jobId);
     if (!job) throw new HttpError(404, '渲染任务不存在', 'JOB_NOT_FOUND');
-    res.json({ job });
+    res.json({ job: ctx.exportManager.attachFailedItemIds(job) });
+  });
+
+  router.post('/api/jobs/:jobId/retry-failed', (req, res) => {
+    const jobId = req.params.jobId ?? '';
+    const existing = ctx.store.getJob(jobId);
+    if (!existing) throw new HttpError(404, '渲染任务不存在', 'JOB_NOT_FOUND');
+    const actor = getActor(req);
+    const job = ctx.exportManager.retryFailedJob(jobId, actor);
+    if (!job) {
+      throw new HttpError(400, '该任务没有可重试的失败项', 'NO_FAILED_ITEMS');
+    }
+    res.status(202).json({ job });
   });
 
   router.get('/api/episodes/:episodeId/export/srt', (req, res) => {
@@ -262,6 +280,25 @@ export function createExportsRouter(ctx: RouteContext): Router {
       `attachment; filename="shotlist-${bundle.episode.id}.csv"; filename*=UTF-8''${encodeURIComponent(`${slug}-shotlist.csv`)}`,
     );
     res.send(csv);
+  });
+
+  router.get('/api/episodes/:episodeId/export/production-pack', (req, res) => {
+    const episodeId = req.params.episodeId ?? '';
+    const bundle = resolveEpisodeBundle(ctx, episodeId);
+    const pack = buildEpisodeProductionPack(bundle);
+    const format = (queryString(req.query.format) ?? '').toLowerCase();
+    if (format === 'json') {
+      res.json({ ...pack.manifest, manifest: pack.manifest });
+      return;
+    }
+    const slug = safeFileSlug(bundle.episode.title);
+    res.status(200);
+    res.setHeader('Content-Type', 'text/markdown; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="production-pack-${bundle.episode.id}.md"; filename*=UTF-8''${encodeURIComponent(`${slug}-production-pack.md`)}`,
+    );
+    res.send(pack.markdown);
   });
 
   router.get('/api/episodes/:episodeId/export/storyboard-html', (req, res) => {
