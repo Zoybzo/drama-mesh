@@ -19,6 +19,7 @@ import {
   Search,
   Shirt,
   Sparkles,
+  Sun,
   Trash2,
   Upload,
   UserRound,
@@ -28,12 +29,16 @@ import {
 } from 'lucide-react';
 import {
   ASSET_TYPES,
+  REFERENCE_VIEW_KINDS,
   type Asset,
+  type AssetReferenceView,
   type AssetType,
+  type ReferenceViewKind,
   type UpdateAssetInput,
   type WardrobeItemInput,
 } from '@drama-mesh/shared';
 import { mediaUrl } from '../lib/api';
+import { generateAssetView } from '../lib/api-preprod';
 import { useStudioStore } from '../store/useStudioStore';
 import {
   assetTypeLabel,
@@ -43,7 +48,55 @@ import {
   generateConsistencySeed,
   initialsOf,
   makeId,
+  messageOf,
 } from '../lib/ui';
+
+const REFERENCE_VIEW_META: Record<
+  ReferenceViewKind,
+  { label: string; hint: string }
+> = {
+  front_anchor: { label: '正面锚点', hint: '正面全身，锁定体型、轮廓与主服装' },
+  closeup: { label: '大头特写', hint: '面部五官、妆容与发型特写' },
+  side_90: { label: '90°侧面', hint: '纯侧面轮廓、头身比与侧面服装' },
+  back: { label: '背面', hint: '背面发型、服装背部结构与配饰' },
+  detail: { label: '服装细节', hint: '材质、纹样、配饰与手部细节' },
+};
+
+const SCENE_LIGHTING_PRESETS = [
+  '清晨',
+  '正午',
+  '黄昏',
+  '夜景',
+  '雨夜',
+  '室内暖光',
+  '室内冷光',
+];
+
+function serializeReferenceViews(views: AssetReferenceView[]): string {
+  // stale / updatedAt are server-driven metadata; only user-editable fields
+  // should mark the draft dirty.
+  return JSON.stringify(
+    views.map((view) => ({
+      kind: view.kind,
+      label: view.label,
+      imageUrl: view.imageUrl.trim(),
+      prompt: view.prompt ?? '',
+    })),
+  );
+}
+
+function deriveLockPhraseFromAppearance(text: string): string {
+  const cleaned = text.trim();
+  if (!cleaned) return '';
+  const ignored =
+    /(镜头|机位|光线|打光|背景|氛围|电影感|景深|构图|画质|高清|超清|写实|4k|8k|渲染|插画|风格)/i;
+  const parts = cleaned
+    .split(/[，,。.；;、\n]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0 && !ignored.test(part));
+  const picked = parts.slice(0, 4).join('，');
+  return (picked || cleaned).slice(0, 80);
+}
 
 const TYPE_STYLE: Record<
   AssetType,
@@ -85,6 +138,9 @@ interface AssetDraft {
   consistencySeed: string;
   voiceProfile: string;
   referenceImageUrl: string;
+  lockPhrase: string;
+  lightingVariants: string[];
+  referenceViews: AssetReferenceView[];
   wardrobes: WardrobeDraft[];
   tagsText: string;
 }
@@ -98,6 +154,12 @@ function makeDraft(asset: Asset): AssetDraft {
     consistencySeed: asset.consistencySeed,
     voiceProfile: asset.voiceProfile,
     referenceImageUrl: asset.referenceImageUrl,
+    lockPhrase: asset.lockPhrase ?? '',
+    lightingVariants: [...(asset.lightingVariants ?? [])],
+    referenceViews: (asset.referenceViews ?? []).map((view) => ({
+      ...view,
+      stale: view.stale === true,
+    })),
     wardrobes: asset.wardrobes.map((item) => ({
       key: item.id,
       id: item.id,
@@ -380,6 +442,9 @@ export default function AssetBible() {
                   '';
                 const missingReference = !asset.referenceImageUrl;
                 const refCount = referenceCounts.get(asset.id) ?? 0;
+                const staleViewCount = (asset.referenceViews ?? []).filter(
+                  (view) => view.stale,
+                ).length;
                 return (
                   <button
                     key={asset.id}
@@ -507,6 +572,30 @@ export default function AssetBible() {
                           <span className="chip !py-0.5 !text-[10px]">
                             <Mic className="h-2.5 w-2.5 text-cyan-300" />
                             音色已设
+                          </span>
+                        ) : null}
+                        {asset.lockPhrase ? (
+                          <span
+                            className="chip !py-0.5 !text-[10px] !border-amber-400/40 !text-amber-200"
+                            title={`连戏锁定词：${asset.lockPhrase}`}
+                          >
+                            <Lock className="h-2.5 w-2.5 text-amber-300" />
+                            连戏锁定
+                          </span>
+                        ) : null}
+                        {asset.type === 'scene' && (asset.lightingVariants?.length ?? 0) > 0 ? (
+                          <span className="chip !py-0.5 !text-[10px]">
+                            <Sun className="h-2.5 w-2.5 text-cyan-300" />
+                            {asset.lightingVariants?.length} 光照变体
+                          </span>
+                        ) : null}
+                        {staleViewCount > 0 ? (
+                          <span
+                            className="inline-flex items-center gap-1 rounded-full border border-amber-400/55 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200"
+                            title="有衍生多视图已过期，建议重新生成"
+                          >
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            {staleViewCount} 视图过期
                           </span>
                         ) : null}
                         {asset.tags.slice(0, 2).map((tag) => (
@@ -851,6 +940,7 @@ function AssetEditorDrawer({
   const deleteAsset = useStudioStore((state) => state.deleteAsset);
   const generateAssetImage = useStudioStore((state) => state.generateAssetImage);
   const uploadFile = useStudioStore((state) => state.uploadFile);
+  const refreshBundle = useStudioStore((state) => state.refreshBundle);
   const pushToast = useStudioStore((state) => state.pushToast);
 
   const [draft, setDraft] = useState<AssetDraft>(() => makeDraft(asset));
@@ -858,6 +948,9 @@ function AssetEditorDrawer({
   const [generating, setGenerating] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadingWardrobeKey, setUploadingWardrobeKey] = useState<string | null>(null);
+  const [generatingViewKind, setGeneratingViewKind] = useState<ReferenceViewKind | null>(null);
+  const [uploadingViewKind, setUploadingViewKind] = useState<ReferenceViewKind | null>(null);
+  const [variantInput, setVariantInput] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [formError, setFormError] = useState('');
@@ -915,7 +1008,11 @@ function AssetEditorDrawer({
       base.consistencySeed !== draft.consistencySeed ||
       base.voiceProfile !== draft.voiceProfile ||
       base.referenceImageUrl !== draft.referenceImageUrl ||
+      base.lockPhrase !== draft.lockPhrase ||
       base.tagsText !== draft.tagsText ||
+      JSON.stringify(base.lightingVariants) !== JSON.stringify(draft.lightingVariants) ||
+      serializeReferenceViews(base.referenceViews) !==
+        serializeReferenceViews(draft.referenceViews) ||
       base.wardrobes.length !== draft.wardrobes.length ||
       base.wardrobes.some((item, index) => {
         const next = draft.wardrobes[index];
@@ -950,6 +1047,9 @@ function AssetEditorDrawer({
       asset.consistencySeed,
       asset.voiceProfile,
       asset.referenceImageUrl,
+      asset.lockPhrase ?? '',
+      asset.lightingVariants ?? [],
+      asset.referenceViews ?? [],
       asset.tags,
       asset.wardrobes,
     ]);
@@ -1034,6 +1134,148 @@ function AssetEditorDrawer({
     }
   };
 
+  const handleGenerateView = async (kind: ReferenceViewKind) => {
+    if (lockedByOther) {
+      pushToast({ tone: 'warning', message: '资产正被其他成员编辑，无法生成多视图锚点' });
+      return;
+    }
+    if (generatingViewKind || uploadingViewKind) return;
+    const meta = REFERENCE_VIEW_META[kind];
+    setGeneratingViewKind(kind);
+    try {
+      if (dirty) {
+        const saved = await persistDraft();
+        if (!saved) return;
+        pushToast({ tone: 'info', message: '已先自动保存资产草稿，正在生成多视图锚点…' });
+      }
+      const response = await generateAssetView(asset.id, {
+        kind,
+        label: meta.label,
+        ...(draft.appearancePrompt.trim() ? { prompt: draft.appearancePrompt.trim() } : {}),
+      });
+      const nextView: AssetReferenceView = {
+        ...response.view,
+        label: response.view.label || meta.label,
+        imageUrl: response.imageUrl || response.view.imageUrl,
+        stale: response.view.stale ?? false,
+      };
+      setDraft((current) => {
+        const exists = current.referenceViews.some((view) => view.kind === kind);
+        return {
+          ...current,
+          referenceViews: exists
+            ? current.referenceViews.map((view) => (view.kind === kind ? nextView : view))
+            : [...current.referenceViews, nextView],
+        };
+      });
+      await refreshBundle();
+      if (response.fallbackReason) {
+        pushToast({
+          tone: 'warning',
+          title: `${meta.label}已生成（降级引擎）`,
+          message: response.fallbackReason,
+        });
+      } else {
+        pushToast({
+          tone: 'success',
+          title: `${meta.label}已生成`,
+          message: '多视图锚点已写入资产，并会参与后续镜头一致性参考。',
+        });
+      }
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: '多视图锚点生成失败',
+        message: messageOf(err, '请稍后重试'),
+      });
+    } finally {
+      setGeneratingViewKind(null);
+    }
+  };
+
+  const handleViewUpload = async (kind: ReferenceViewKind, file: File | undefined) => {
+    if (!file) return;
+    if (lockedByOther) {
+      pushToast({ tone: 'warning', message: '资产正被其他成员编辑，无法上传多视图锚点' });
+      return;
+    }
+    if (generatingViewKind || uploadingViewKind) return;
+    const meta = REFERENCE_VIEW_META[kind];
+    setUploadingViewKind(kind);
+    try {
+      const uploaded = await uploadFile(file);
+      if (!uploaded) return;
+      const existing = draft.referenceViews.find((view) => view.kind === kind);
+      const nextView: AssetReferenceView = {
+        id: existing?.id ?? makeId('view'),
+        kind,
+        label: existing?.label || meta.label,
+        imageUrl: uploaded.url,
+        ...(existing?.prompt ? { prompt: existing.prompt } : {}),
+        stale: false,
+        updatedAt: new Date().toISOString(),
+      };
+      const nextViews = existing
+        ? draft.referenceViews.map((view) => (view.kind === kind ? nextView : view))
+        : [...draft.referenceViews, nextView];
+      const updated = await updateAsset(
+        asset.id,
+        { referenceViews: nextViews },
+        { silent: true },
+      );
+      if (updated) {
+        patchDraft({ referenceViews: nextViews });
+        pushToast({
+          tone: 'success',
+          message: `${meta.label}已上传并保存到多视图锚点`,
+        });
+      }
+    } catch (err) {
+      pushToast({
+        tone: 'error',
+        title: '视图上传失败',
+        message: messageOf(err, '请稍后重试'),
+      });
+    } finally {
+      setUploadingViewKind(null);
+    }
+  };
+
+  const handleDeriveLockPhrase = () => {
+    const source = draft.appearancePrompt.trim() || draft.summary.trim();
+    if (!source) {
+      pushToast({
+        tone: 'info',
+        message: '请先填写外观一致性提示词或简介，再一键提炼连戏锁定词。',
+      });
+      return;
+    }
+    const phrase = deriveLockPhraseFromAppearance(source);
+    patchDraft({ lockPhrase: phrase });
+    pushToast({
+      tone: 'success',
+      message: '已从外貌描述提炼连戏锁定词，可继续手动精简。',
+    });
+  };
+
+  const addLightingVariant = (raw: string) => {
+    const value = raw.trim();
+    if (!value) return;
+    setDraft((current) =>
+      current.lightingVariants.includes(value)
+        ? current
+        : { ...current, lightingVariants: [...current.lightingVariants, value] },
+    );
+    setVariantInput('');
+  };
+
+  const removeLightingVariant = (value: string) => {
+    setDraft((current) => ({
+      ...current,
+      lightingVariants: current.lightingVariants.filter((item) => item !== value),
+    }));
+  };
+
   const handleTakeover = () => {
     if (identity.role !== 'director') {
       pushToast({ tone: 'warning', message: '仅导演角色可强制接管资产编辑权。' });
@@ -1115,6 +1357,19 @@ function AssetEditorDrawer({
       consistencySeed: draft.consistencySeed.trim(),
       voiceProfile: draft.type === 'character' ? draft.voiceProfile.trim() : '',
       referenceImageUrl: draft.referenceImageUrl.trim(),
+      lockPhrase: draft.lockPhrase.trim(),
+      lightingVariants: draft.lightingVariants.map((item) => item.trim()).filter(Boolean),
+      referenceViews: draft.referenceViews
+        .filter((view) => Boolean(view.imageUrl.trim()))
+        .map((view) => ({
+          ...(view.id ? { id: view.id } : {}),
+          kind: view.kind,
+          label: view.label || REFERENCE_VIEW_META[view.kind].label,
+          imageUrl: view.imageUrl.trim(),
+          ...(view.prompt ? { prompt: view.prompt } : {}),
+          ...(typeof view.stale === 'boolean' ? { stale: view.stale } : {}),
+          updatedAt: view.updatedAt || new Date().toISOString(),
+        })),
       wardrobes,
       tags,
     };
@@ -1133,6 +1388,9 @@ function AssetEditorDrawer({
         updated.consistencySeed,
         updated.voiceProfile,
         updated.referenceImageUrl,
+        updated.lockPhrase ?? '',
+        updated.lightingVariants ?? [],
+        updated.referenceViews ?? [],
         updated.tags,
         updated.wardrobes,
       ]);
@@ -1473,6 +1731,234 @@ function AssetEditorDrawer({
               </label>
             ) : null}
           </section>
+
+          {/* 跨镜连戏锁定词 */}
+          <section className="panel-inset space-y-3 border-amber-400/30 p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="section-heading">
+                <Lock className="h-3.5 w-3.5 text-amber-300" />
+                跨镜连戏锁定词 lockPhrase
+              </h3>
+              <button
+                type="button"
+                onClick={handleDeriveLockPhrase}
+                disabled={lockedByOther}
+                className="btn btn-secondary btn-xs"
+                title="从外观一致性提示词中提炼稳定的外貌与服装特征"
+              >
+                <Sparkles className="h-3 w-3 text-amber-300" />
+                从外貌描述提炼
+              </button>
+            </div>
+            <input
+              type="text"
+              value={draft.lockPhrase}
+              onChange={(event) => patchDraft({ lockPhrase: event.target.value })}
+              disabled={lockedByOther}
+              placeholder="例：黑色高马尾、左眉断眉、深蓝立领风衣、银色锁骨链"
+              className="studio-input border-amber-400/35 text-xs"
+            />
+            <p className="text-[10px] leading-4 text-amber-200/70">
+              原样锁入所有首帧 / 视频提示词，防止换衣、换脸与发型漂移。建议只写稳定可复现的外貌与服装特征，用顿号或逗号分隔。
+            </p>
+          </section>
+
+          {/* 场景光照变体 */}
+          {draft.type === 'scene' ? (
+            <section className="panel-inset space-y-3 p-3.5">
+              <h3 className="section-heading">
+                <Sun className="h-3.5 w-3.5 text-cyan-300" />
+                光照 / 时间变体 lightingVariants
+                <span className="timecode rounded bg-black/30 px-1.5 text-[10px] font-normal text-slate-400">
+                  {draft.lightingVariants.length}
+                </span>
+              </h3>
+              <div className="flex flex-wrap items-center gap-1.5">
+                {draft.lightingVariants.length === 0 ? (
+                  <span className="text-[11px] text-slate-600">
+                    还没有光照变体，可点击下方快捷标签，或输入自定义变体。
+                  </span>
+                ) : (
+                  draft.lightingVariants.map((variant) => (
+                    <span
+                      key={variant}
+                      className="inline-flex items-center gap-1 rounded-full border border-cyan-400/35 bg-cyan-400/10 px-2 py-0.5 text-[10px] font-semibold text-cyan-200"
+                    >
+                      {variant}
+                      <button
+                        type="button"
+                        onClick={() => removeLightingVariant(variant)}
+                        disabled={lockedByOther}
+                        className="text-cyan-300/70 transition hover:text-white disabled:opacity-40"
+                        aria-label={`移除光照变体 ${variant}`}
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </span>
+                  ))
+                )}
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {SCENE_LIGHTING_PRESETS.filter(
+                  (preset) => !draft.lightingVariants.includes(preset),
+                ).map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => addLightingVariant(preset)}
+                    disabled={lockedByOther}
+                    className="inline-flex items-center gap-1 rounded-full border border-studio-border bg-black/25 px-2 py-1 text-[10px] text-slate-300 transition hover:border-cyan-400/40 hover:text-cyan-200 disabled:opacity-40"
+                  >
+                    <Plus className="h-2.5 w-2.5" />
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="text"
+                  value={variantInput}
+                  onChange={(event) => setVariantInput(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter') {
+                      event.preventDefault();
+                      addLightingVariant(variantInput);
+                    }
+                  }}
+                  disabled={lockedByOther}
+                  placeholder="自定义变体，如：暴雨夜霓虹 / 停电烛光"
+                  className="studio-input !h-8 min-w-0 flex-1 !py-1 text-[11px]"
+                />
+                <button
+                  type="button"
+                  onClick={() => addLightingVariant(variantInput)}
+                  disabled={lockedByOther || !variantInput.trim()}
+                  className="btn btn-secondary btn-xs shrink-0"
+                >
+                  <Plus className="h-3 w-3" />
+                  添加
+                </button>
+              </div>
+            </section>
+          ) : null}
+
+          {/* 角色多视图锚点 */}
+          {draft.type === 'character' ? (
+            <section className="panel-inset space-y-3 p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="section-heading">
+                  <Camera className="h-3.5 w-3.5 text-amber-300" />
+                  多视图锚点（5 视角）
+                  <span className="timecode rounded bg-black/30 px-1.5 text-[10px] font-normal text-slate-400">
+                    {draft.referenceViews.filter((view) => Boolean(view.imageUrl)).length}/5 已就绪
+                  </span>
+                </h3>
+              </div>
+              <p className="text-[10px] leading-4 text-slate-500">
+                每张视图可单独一键生成或上传本地图；主锚点更新后，未同步的衍生视图会显示橙色「已过期·建议重出」提醒。
+              </p>
+              <div className="grid gap-2.5 sm:grid-cols-2">
+                {REFERENCE_VIEW_KINDS.map(({ value: kind }) => {
+                  const meta = REFERENCE_VIEW_META[kind];
+                  const view = draft.referenceViews.find((item) => item.kind === kind);
+                  const viewUrl = view?.imageUrl?.trim() ?? '';
+                  const isGenerating = generatingViewKind === kind;
+                  const isUploading = uploadingViewKind === kind;
+                  const busy = Boolean(generatingViewKind || uploadingViewKind);
+                  return (
+                    <div
+                      key={kind}
+                      className={cn(
+                        'rounded-xl border bg-black/25 p-2.5',
+                        view?.stale
+                          ? 'border-amber-400/60 shadow-[0_0_24px_-12px_rgba(251,191,36,0.75)]'
+                          : viewUrl
+                            ? 'border-studio-border-soft'
+                            : 'border-dashed border-studio-border',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="text-[11px] font-bold text-slate-200">
+                          {meta.label}
+                        </span>
+                        {view?.stale ? (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/65 bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-bold text-amber-200">
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            已过期·建议重出
+                          </span>
+                        ) : viewUrl ? (
+                          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/35 bg-emerald-400/10 px-1.5 py-0.5 text-[9px] font-bold text-emerald-200">
+                            <CheckCircle2 className="h-2.5 w-2.5" />
+                            已就绪
+                          </span>
+                        ) : null}
+                      </div>
+                      <p className="mt-0.5 text-[9px] leading-3.5 text-slate-600">
+                        {meta.hint}
+                      </p>
+                      <div className="relative mt-2 flex h-28 items-center justify-center overflow-hidden rounded-lg border border-studio-border-soft bg-black/40">
+                        {viewUrl ? (
+                          <img
+                            src={mediaUrl(viewUrl)}
+                            alt={`${draft.name || asset.name} - ${meta.label}`}
+                            loading="lazy"
+                            className={cn(
+                              'h-full w-full object-cover object-top',
+                              view?.stale && 'opacity-65 saturate-50',
+                            )}
+                          />
+                        ) : (
+                          <div className="flex flex-col items-center gap-1 text-slate-600">
+                            <Camera className="h-5 w-5" />
+                            <span className="text-[10px]">尚未生成</span>
+                          </div>
+                        )}
+                      </div>
+                      <div className="mt-2 grid grid-cols-2 gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => void handleGenerateView(kind)}
+                          disabled={lockedByOther || busy}
+                          className="btn btn-primary btn-xs"
+                        >
+                          {isGenerating ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Wand2 className="h-3 w-3" />
+                          )}
+                          {isGenerating ? '生成中…' : viewUrl ? '重新生成' : '一键生成'}
+                        </button>
+                        <label
+                          className={cn(
+                            'btn btn-secondary btn-xs cursor-pointer',
+                            (lockedByOther || busy) && 'pointer-events-none opacity-50',
+                          )}
+                        >
+                          {isUploading ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Upload className="h-3 w-3" />
+                          )}
+                          {isUploading ? '上传中…' : '本地上传'}
+                          <input
+                            type="file"
+                            accept="image/*"
+                            className="hidden"
+                            disabled={lockedByOther || busy}
+                            onChange={(event) => {
+                              const file = event.target.files?.[0];
+                              event.target.value = '';
+                              void handleViewUpload(kind, file);
+                            }}
+                          />
+                        </label>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
 
           {/* Wardrobes（仅角色展示衣橱） */}
           {draft.type === 'character' ? (

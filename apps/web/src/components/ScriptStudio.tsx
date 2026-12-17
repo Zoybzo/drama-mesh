@@ -14,10 +14,12 @@ import {
   Loader2,
   Lock,
   LockOpen,
+  MapPin,
   MessageSquareText,
   Pencil,
   Plus,
   Save,
+  ShieldCheck,
   Sparkles,
   StickyNote,
   Trash2,
@@ -34,6 +36,9 @@ import type {
   UpdateSceneInput,
 } from '@drama-mesh/shared';
 import { useStudioStore } from '../store/useStudioStore';
+import OutlineWorkshopModal from './OutlineWorkshopModal';
+import QualityGateDrawer from './QualityGateDrawer';
+import StagingCanvasModal from './StagingCanvasModal';
 import {
   cn,
   formatMemberTag,
@@ -105,6 +110,7 @@ export default function ScriptStudio() {
   const releaseLock = useStudioStore((state) => state.releaseLock);
   const setActiveEntity = useStudioStore((state) => state.setActiveEntity);
   const clearActiveEntity = useStudioStore((state) => state.clearActiveEntity);
+  const activeEntity = useStudioStore((state) => state.activeEntity);
   const identity = useStudioStore((state) => state.identity);
   const locks = useStudioStore((state) => state.locks);
   const peers = useStudioStore((state) => state.peers);
@@ -117,9 +123,13 @@ export default function ScriptStudio() {
   const [deleteEpisodeTarget, setDeleteEpisodeTarget] = useState<Episode | null>(null);
   const [deletingEpisode, setDeletingEpisode] = useState(false);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const [qualityOpen, setQualityOpen] = useState(false);
+  const [stagingSceneId, setStagingSceneId] = useState<string | null>(null);
   const [creatingScene, setCreatingScene] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
   const editingRef = useRef<string | null>(null);
+  const projectOutline = bundle?.project?.outline ?? null;
 
   useEffect(() => {
     editingRef.current = editingSceneId;
@@ -226,6 +236,18 @@ export default function ScriptStudio() {
     setEditingSceneId(scene.id);
     setActiveEntity('scene', scene.id);
   };
+
+  // External locate requests (e.g. Quality Gate drawer) select a scene via the
+  // store's activeEntity; open that scene in the editor so it is truly focused.
+  useEffect(() => {
+    if (!activeEntity || activeEntity.type !== 'scene') return;
+    if (editingSceneId === activeEntity.id) return;
+    const target = scenes.find((scene) => scene.id === activeEntity.id);
+    if (!target) return;
+    if (otherLockForScene(target.id)) return;
+    handleStartEdit(target);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeEntity?.id, activeEntity?.type, scenes]);
 
   const handleReleaseEditing = (sceneId: string) => {
     releaseLock('scene', sceneId);
@@ -506,6 +528,17 @@ export default function ScriptStudio() {
                       </span>
                     </>
                   ) : null}
+                  {projectOutline ? (
+                    <button
+                      type="button"
+                      onClick={() => setOutlineOpen(true)}
+                      className="inline-flex items-center gap-1 rounded-full border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-400/20"
+                      title="查看项目短剧大纲五件套"
+                    >
+                      <BookOpenText className="h-3 w-3" />
+                      大纲已就绪 · {projectOutline.episodes.length} 集
+                    </button>
+                  ) : null}
                 </div>
                 {activeEpisode?.synopsis ? (
                   <p className="mt-1 max-w-2xl text-[11px] leading-5 text-slate-400">
@@ -514,6 +547,28 @@ export default function ScriptStudio() {
                 ) : null}
               </div>
               <div className="flex shrink-0 flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setOutlineOpen(true)}
+                  className="btn btn-secondary btn-sm !border-amber-400/40 !text-amber-200"
+                  title="输入一句话灵感或粘贴小说原文，一键生成短剧大纲五件套与分集梗概"
+                >
+                  <BookOpenText className="h-3.5 w-3.5" />
+                  小说/创意大纲
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setQualityOpen(true)}
+                  disabled={!activeEpisode}
+                  className={cn(
+                    'btn btn-secondary btn-sm !border-emerald-400/40 !text-emerald-200',
+                    !activeEpisode && 'opacity-40',
+                  )}
+                  title={activeEpisode ? '运行 15 道短剧质量门体检并支持一键自动修复' : '先创建或选择一集后再体检'}
+                >
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                  质量门体检
+                </button>
                 <button
                   type="button"
                   onClick={() => setActiveTab('assets')}
@@ -689,6 +744,7 @@ export default function ScriptStudio() {
                   onMove={(delta) => void handleMoveScene(index, delta)}
                   reorderDisabled={Boolean(editingSceneId)}
                   onDirtyChange={setEditorDirty}
+                  onOpenStaging={() => setStagingSceneId(scene.id)}
                 />
               ))
             )}
@@ -800,6 +856,18 @@ export default function ScriptStudio() {
           onClose={() => setBreakdownOpen(false)}
         />
       ) : null}
+
+      <OutlineWorkshopModal open={outlineOpen} onClose={() => setOutlineOpen(false)} />
+      <QualityGateDrawer
+        open={qualityOpen}
+        episodeId={activeEpisode?.id ?? null}
+        onClose={() => setQualityOpen(false)}
+      />
+      <StagingCanvasModal
+        open={Boolean(stagingSceneId)}
+        scene={scenes.find((item) => item.id === stagingSceneId) ?? null}
+        onClose={() => setStagingSceneId(null)}
+      />
     </div>
   );
 }
@@ -875,6 +943,7 @@ function SceneCard({
   onMove,
   reorderDisabled,
   onDirtyChange,
+  onOpenStaging,
 }: {
   scene: ScriptScene;
   index: number;
@@ -887,6 +956,7 @@ function SceneCard({
   onMove: (delta: number) => void;
   reorderDisabled: boolean;
   onDirtyChange: (dirty: boolean) => void;
+  onOpenStaging: () => void;
 }) {
   const identity = useStudioStore((state) => state.identity);
   const locks = useStudioStore((state) => state.locks);
@@ -984,6 +1054,7 @@ function SceneCard({
           onCancel={onCancelEdit}
           onSaved={onSaved}
           onDirtyChange={onDirtyChange}
+          onOpenStaging={onOpenStaging}
         />
       ) : (
         <div className="p-4 sm:p-5">
@@ -1047,7 +1118,7 @@ function SceneCard({
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="flex shrink-0 flex-wrap items-center justify-end gap-1">
               {!isEditing ? (
                 <>
                   <button
@@ -1067,6 +1138,15 @@ function SceneCard({
                     title="下移场次"
                   >
                     <ArrowDown className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={onOpenStaging}
+                    className="btn btn-secondary btn-xs !border-cyan-400/35 !text-cyan-200"
+                    title="打开 2D 俯视舞台画布，调度本场开场站位与走位句"
+                  >
+                    <MapPin className="h-3 w-3" />
+                    2D 开场站位
                   </button>
                   {confirmDelete ? (
                     <div className="ml-1 flex items-center gap-1 rounded-lg border border-rose-400/35 bg-rose-500/10 px-1.5 py-0.5">
@@ -1143,6 +1223,26 @@ function SceneCard({
             </div>
           ) : null}
 
+          {/* Opening staging blocking */}
+          {scene.staging?.blockingText ? (
+            <div className="mt-3 flex items-start gap-2 rounded-xl border border-emerald-400/25 bg-emerald-400/[0.05] px-3 py-2">
+              <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-semibold tracking-wide text-emerald-300/90">
+                  <span>开场站位调度</span>
+                  {scene.staging.placements?.length ? (
+                    <span className="rounded-full border border-emerald-400/25 bg-black/20 px-1.5 py-0 text-[9px] font-normal text-emerald-200/80">
+                      {scene.staging.placements.length} 个节点
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 text-xs leading-5 text-slate-300 whitespace-pre-wrap">
+                  {scene.staging.blockingText}
+                </p>
+              </div>
+            </div>
+          ) : null}
+
           {/* Notes */}
           {scene.notes ? (
             <div className="mt-3 flex items-start gap-2 rounded-xl border border-cyan-400/20 bg-cyan-400/[0.05] px-3 py-2">
@@ -1182,12 +1282,14 @@ function SceneEditor({
   onCancel,
   onSaved,
   onDirtyChange,
+  onOpenStaging,
 }: {
   scene: ScriptScene;
   lockedByOther: boolean;
   onCancel: () => void;
   onSaved: () => void;
   onDirtyChange: (dirty: boolean) => void;
+  onOpenStaging: () => void;
 }) {
   const updateScene = useStudioStore((state) => state.updateScene);
   const pushToast = useStudioStore((state) => state.pushToast);
@@ -1392,7 +1494,17 @@ function SceneEditor({
             已向全剧组广播编辑锁
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onOpenStaging}
+            disabled={saving || lockedByOther}
+            className="btn btn-secondary btn-xs !border-cyan-400/35 !text-cyan-200"
+            title="打开 2D 俯视舞台画布，调度本场开场站位与走位句"
+          >
+            <MapPin className="h-3 w-3" />
+            2D 开场站位
+          </button>
           <button
             type="button"
             onClick={handleCancel}
@@ -1411,6 +1523,20 @@ function SceneEditor({
           </button>
         </div>
       </div>
+
+      {scene.staging?.blockingText ? (
+        <div className="mt-3 flex items-start gap-2 rounded-xl border border-emerald-400/25 bg-emerald-400/[0.05] px-3 py-2">
+          <MapPin className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />
+          <div className="min-w-0">
+            <div className="text-[10px] font-semibold tracking-wide text-emerald-300/90">
+              已保存的开场走位句（保存场次后同步进分镜提示词）
+            </div>
+            <p className="mt-0.5 text-xs leading-5 text-slate-300 whitespace-pre-wrap">
+              {scene.staging.blockingText}
+            </p>
+          </div>
+        </div>
+      ) : null}
 
       <div className="mt-4 space-y-4">
         <label className="block">
