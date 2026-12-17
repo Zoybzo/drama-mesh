@@ -20,7 +20,7 @@ import {
 } from '@drama-mesh/shared';
 import { nowIso } from '../lib/common.js';
 import type { StudioStore } from '../db/store.js';
-import { isAllowedLanOrigin } from '../routes/context.js';
+import { PinRateLimiter, isAllowedLanOrigin, requestSourceIp } from '../routes/context.js';
 
 export interface CollabHubOptions {
   /** Lock TTL: locks expire automatically if not refreshed (default 30s). */
@@ -29,6 +29,8 @@ export interface CollabHubOptions {
   heartbeatMs?: number;
   /** How often expired locks are swept. */
   sweepIntervalMs?: number;
+  /** Shared per-IP PIN failure limiter (defaults to an instance-local limiter). */
+  pinRateLimiter?: PinRateLimiter;
 }
 
 interface HubClient {
@@ -53,17 +55,7 @@ interface InternalLock {
 interface AttachOptions {
   pinProvider?: () => string | null;
   pinVerifier?: (candidate: string) => boolean;
-}
-
-function clientIp(req: IncomingMessage): string {
-  let raw: string | undefined;
-  if (process.env.DRAMA_MESH_TRUST_PROXY === '1') {
-    const forwarded = req.headers['x-forwarded-for'];
-    const header = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-    raw = header?.split(',')[0];
-  }
-  const value = (raw ?? req.socket.remoteAddress ?? '').trim();
-  return value.replace(/^::ffff:/, '') || '127.0.0.1';
+  pinRateLimiter?: PinRateLimiter;
 }
 
 function pinsEqual(expected: string, supplied: string): boolean {
@@ -91,6 +83,7 @@ export class CollabHub {
   private readonly lockTtlMs: number;
   private readonly heartbeatMs: number;
   private readonly sweepIntervalMs: number;
+  private readonly pinRateLimiter: PinRateLimiter;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private sweepTimer: NodeJS.Timeout | null = null;
   private upgradeHandler: ((req: IncomingMessage, socket: Duplex, head: Buffer) => void) | null = null;
@@ -107,6 +100,7 @@ export class CollabHub {
       25,
       options.sweepIntervalMs ?? Math.min(5_000, Math.max(100, Math.floor(this.lockTtlMs / 2))),
     );
+    this.pinRateLimiter = options.pinRateLimiter ?? new PinRateLimiter();
     this.wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
     this.wss.on('connection', (ws, req) => this.handleConnection(ws, req));
   }
@@ -123,7 +117,11 @@ export class CollabHub {
       } catch {
         pathname = '';
       }
-      if (pathname !== '/ws' && pathname !== '/ws/') return; // let other handlers answer
+      if (pathname !== '/ws' && pathname !== '/ws/') {
+        socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       if (!isAllowedLanOrigin(req.headers.origin)) {
         socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
         socket.destroy();
@@ -131,6 +129,13 @@ export class CollabHub {
       }
       const pin = options.pinProvider?.() ?? null;
       if (pin) {
+        const limiter = options.pinRateLimiter ?? this.pinRateLimiter;
+        const sourceIp = requestSourceIp(req);
+        if (!limiter.check(sourceIp)) {
+          socket.write('HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+          socket.destroy();
+          return;
+        }
         const query = parseQuery(req.url);
         const headerPin = req.headers['x-room-pin'];
         const headerValue = (Array.isArray(headerPin) ? headerPin[0] : headerPin) ?? '';
@@ -138,10 +143,12 @@ export class CollabHub {
         const supplied = (queryValue || headerValue).trim();
         const valid = options.pinVerifier ? options.pinVerifier(supplied) : pinsEqual(pin, supplied);
         if (!valid) {
+          limiter.recordFailure(sourceIp);
           socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
           socket.destroy();
           return;
         }
+        limiter.reset(sourceIp);
       }
       this.wss.handleUpgrade(req, socket, head, (ws) => {
         this.wss.emit('connection', ws, req);
@@ -192,7 +199,7 @@ export class CollabHub {
   /* ----------------------------- Connection ------------------------------- */
 
   private handleConnection(ws: WebSocket, req: IncomingMessage): void {
-    const client: HubClient = { ws, ip: clientIp(req), alive: true };
+    const client: HubClient = { ws, ip: requestSourceIp(req), alive: true };
     this.clients.set(ws, client);
     ws.on('pong', () => {
       client.alive = true;
@@ -270,6 +277,13 @@ export class CollabHub {
 
   private handleJoin(client: HubClient, message: Extract<ClientWsMessage, { type: 'presence:join' }>): void {
     const { payload } = message;
+    if (!this.store.getProject(payload.projectId)) {
+      this.sendToClient(client, {
+        type: 'error',
+        payload: { code: 'PROJECT_NOT_FOUND', message: `Project not found: ${payload.projectId}` },
+      });
+      return;
+    }
     // Leaving a previous project room on the same socket.
     if (client.projectId && client.clientId && (client.projectId !== payload.projectId || client.clientId !== payload.clientId)) {
       this.removePresence(client);
@@ -404,8 +418,7 @@ export class CollabHub {
         holderFailure(existing.lock);
         return;
       }
-      // Director force takeover: notify the previous holder and replace.
-      const previousHolderWs = this.findClientWs(projectId, existing.lock.clientId);
+      // Director force takeover: notify all previous holder sockets and replace.
       const takeover: EntityLock = {
         entityType,
         entityId,
@@ -417,12 +430,10 @@ export class CollabHub {
         expiresAt: new Date(now + this.lockTtlMs).toISOString(),
       };
       this.locks.set(key, { lock: takeover, projectId });
-      if (previousHolderWs && previousHolderWs !== client.ws) {
-        this.send(previousHolderWs, {
-          type: 'lock:result',
-          payload: { ok: false, entityType, entityId, holder: takeover },
-        });
-      }
+      this.notifyLockLost(projectId, existing.lock.clientId, entityType, entityId, {
+        holder: takeover,
+        exclude: client.ws,
+      });
       this.sendToClient(client, { type: 'lock:result', payload: { ok: true, entityType, entityId, holder: takeover } });
       this.sendPresenceState(projectId);
       return;
@@ -468,17 +479,41 @@ export class CollabHub {
     }
     this.locks.delete(key);
     this.sendToClient(client, { type: 'lock:result', payload: { ok: true, entityType, entityId } });
+    if (!isOwner && isDirector) {
+      this.notifyLockLost(existing.projectId, existing.lock.clientId, entityType, entityId);
+    }
     this.sendPresenceState(existing.projectId);
   }
 
-  private findClientWs(projectId: string, clientId: string): WebSocket | null {
+  private findClientSockets(projectId: string, clientId: string): WebSocket[] {
+    const result = new Set<WebSocket>();
     for (const [ws, client] of this.clients) {
       if (client.projectId === projectId && client.clientId === clientId && ws.readyState === WebSocket.OPEN) {
-        return ws;
+        result.add(ws);
       }
     }
-    const entry = this.presence.get(this.presenceKey(projectId, clientId));
-    return entry?.ws ?? null;
+    const sockets = this.presenceSockets.get(this.presenceKey(projectId, clientId));
+    if (sockets) {
+      for (const ws of sockets) {
+        if (ws.readyState === WebSocket.OPEN && this.clients.has(ws)) result.add(ws);
+      }
+    }
+    return [...result];
+  }
+
+  private notifyLockLost(
+    projectId: string,
+    clientId: string,
+    entityType: EntityType,
+    entityId: string,
+    options: { holder?: EntityLock; exclude?: WebSocket } = {},
+  ): void {
+    for (const ws of this.findClientSockets(projectId, clientId)) {
+      if (ws === options.exclude) continue;
+      const payload: Record<string, unknown> = { ok: false, entityType, entityId };
+      if (options.holder) payload.holder = options.holder;
+      this.send(ws, { type: 'lock:result', payload });
+    }
   }
 
   /* -------------------------------- Chat ---------------------------------- */
@@ -700,7 +735,30 @@ export class CollabHub {
     const existing = this.locks.get(key);
     if (!existing) return;
     this.locks.delete(key);
+    this.notifyLockLost(existing.projectId, existing.lock.clientId, entityType, entityId);
     this.sendPresenceState(existing.projectId);
+  }
+
+  /** Close every active WebSocket so clients must re-authenticate with the new PIN. */
+  disconnectAllForPinChange(): void {
+    const sockets = new Set<WebSocket>();
+    for (const ws of this.clients.keys()) sockets.add(ws);
+    for (const ws of this.wss.clients) sockets.add(ws);
+    for (const ws of sockets) {
+      try {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close(4401, 'PIN_UPDATED');
+        } else if (ws.readyState !== WebSocket.CLOSED) {
+          ws.terminate();
+        }
+      } catch {
+        try {
+          ws.terminate();
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
 
   /* -------------------------------- Shutdown ------------------------------ */

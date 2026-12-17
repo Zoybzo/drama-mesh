@@ -529,10 +529,21 @@ describe('LAN realtime collaboration hub (WebSocket) + HTTP event broadcasting',
   });
 
   it('enforces the room PIN on WebSocket upgrades and allows authenticated peers', async () => {
+    const waitForClose = (client: TestWsClient): Promise<{ code: number; reason: string }> =>
+      new Promise((resolve) => {
+        client.ws.once('close', (code, reason) => resolve({ code, reason: reason.toString() }));
+      });
+    const directorClosed = waitForClose(director);
+    const artistClosed = waitForClose(artist);
     const setPin = await api<any>(t.baseUrl, 'POST', '/api/network/pin', {
       body: { pin: '2580' },
     });
     expect(setPin.body).toEqual({ ok: true, roomPinEnabled: true });
+    expect(await directorClosed).toEqual({ code: 4401, reason: 'PIN_UPDATED' });
+    expect(await artistClosed).toEqual({ code: 4401, reason: 'PIN_UPDATED' });
+    for (let attempt = 0; attempt < 50 && t.instance.hub.getPeers(projectId).length > 0; attempt += 1) {
+      await sleep(10);
+    }
 
     await expect(
       connectWs(t.wsUrl, {
@@ -556,7 +567,7 @@ describe('LAN realtime collaboration hub (WebSocket) + HTTP event broadcasting',
       const state = await auth.waitFor(
         (m) => m.type === 'presence:state' && m.payload.peers.some((p: any) => p.clientId === 'ws-with-pin'),
       );
-      expect(state.payload.peers.length).toBeGreaterThanOrEqual(3);
+      expect(state.payload.peers).toHaveLength(1);
     } finally {
       await auth.close();
     }
@@ -567,7 +578,34 @@ describe('LAN realtime collaboration hub (WebSocket) + HTTP event broadcasting',
     });
     expect(disabled.body).toEqual({ ok: true, roomPinEnabled: false });
 
-    // Restore presence count by confirming the two long-lived clients are still connected.
+    // PIN change closed the long-lived sockets; reconnect them for the remaining suite.
+    director = await connectWs(t.wsUrl, {
+      projectId,
+      name: '总导演·林',
+      role: 'director',
+      color: '#F59E0B',
+      clientId: DIRECTOR_ID,
+    });
+    artist = await connectWs(t.wsUrl, {
+      projectId,
+      name: '美术·阿青',
+      role: 'artist',
+      color: '#F472B6',
+      clientId: ARTIST_ID,
+    });
+    await director.waitFor(
+      (m) =>
+        m.type === 'presence:state' &&
+        m.payload.peers.length === 2 &&
+        m.payload.peers.some((p: any) => p.clientId === ARTIST_ID),
+    );
+    await artist.waitFor(
+      (m) =>
+        m.type === 'presence:state' &&
+        m.payload.peers.length === 2 &&
+        m.payload.peers.some((p: any) => p.clientId === DIRECTOR_ID),
+    );
+
     director.clearMessages();
     director.send({ type: 'sync:ping', payload: { ts: 42 } });
     const pong = await director.waitFor((m) => m.type === 'sync:pong');
