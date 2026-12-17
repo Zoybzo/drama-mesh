@@ -421,6 +421,14 @@ export default function BenchmarkModal() {
         aria-modal="true"
         aria-label="对标爆款拉片拆解"
       >
+        <input
+          ref={inputRef}
+          type="file"
+          accept={ACCEPT_INPUT}
+          className="hidden"
+          onChange={onFileChange}
+          tabIndex={-1}
+        />
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-studio-border px-5 py-4">
           <div className="flex min-w-0 items-start gap-3">
@@ -490,14 +498,6 @@ export default function BenchmarkModal() {
                     : 'border-studio-border hover:border-cyan-400/50 hover:bg-cyan-400/[0.04] focus-visible:border-cyan-400/60',
                 )}
               >
-                <input
-                  ref={inputRef}
-                  type="file"
-                  accept={ACCEPT_INPUT}
-                  className="hidden"
-                  onChange={onFileChange}
-                  tabIndex={-1}
-                />
                 <div
                   className={cn(
                     'flex h-14 w-14 items-center justify-center rounded-2xl border transition',

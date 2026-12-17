@@ -829,9 +829,22 @@ export default function InfiniteCanvasView({
       },
     }));
     // Persist once on pointerup only — never during the drag move stream.
-    void Promise.resolve(
-      onUpdateShotPosition(drag.shotId, drag.lastX, drag.lastY),
-    ).catch(() => undefined);
+    void (async () => {
+      let updated: unknown = null;
+      try {
+        updated = await onUpdateShotPosition(drag.shotId, drag.lastX, drag.lastY);
+      } catch {
+        updated = null;
+      }
+      if (updated === null) {
+        setDraftPositions((prev) => {
+          if (!(drag.shotId in prev)) return prev;
+          const next = { ...prev };
+          delete next[drag.shotId];
+          return next;
+        });
+      }
+    })();
   };
 
   const handleShotClick = (
@@ -878,14 +891,36 @@ export default function InfiniteCanvasView({
       return next;
     });
     try {
+      let succeeded = 0;
+      const failedIds = new Set<string>();
       for (const { shot, target } of changed) {
         try {
-          await onUpdateShotPosition(shot.id, target.x, target.y);
+          const updated = await onUpdateShotPosition(shot.id, target.x, target.y);
+          if (updated === null) {
+            failedIds.add(shot.id);
+          } else {
+            succeeded += 1;
+          }
         } catch {
-          /* store reports errors via toast; keep local layout and continue */
+          failedIds.add(shot.id);
         }
       }
-      onArrangeComplete?.(changed.length);
+      if (failedIds.size > 0) {
+        setDraftPositions((prev) => {
+          let changedDraft = false;
+          const next = { ...prev };
+          for (const shotId of failedIds) {
+            if (shotId in next) {
+              delete next[shotId];
+              changedDraft = true;
+            }
+          }
+          return changedDraft ? next : prev;
+        });
+      }
+      if (succeeded > 0) {
+        onArrangeComplete?.(succeeded);
+      }
       // Wait a frame so the latest auto-layout bounds are reflected before fit.
       window.requestAnimationFrame(() => fitViewRef.current());
     } finally {

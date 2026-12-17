@@ -200,12 +200,13 @@ export default function AgentCrewDrawer() {
   const projectId = bundle?.project.id ?? null;
 
   const handleClose = useCallback(() => {
+    if (applying) return;
     runSeqRef.current += 1;
     applySeqRef.current += 1;
     setRunning(false);
     setApplying(false);
     setOpen(false);
-  }, []);
+  }, [applying]);
 
   /* Listen for external open requests (TopBar / BenchmarkModal handoff). */
   useEffect(() => {
@@ -254,6 +255,7 @@ export default function AgentCrewDrawer() {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         event.preventDefault();
+        if (applying) return;
         handleClose();
       }
     };
@@ -264,7 +266,7 @@ export default function AgentCrewDrawer() {
       document.removeEventListener('keydown', onKey);
       document.body.style.overflow = previousOverflow;
     };
-  }, [open, handleClose]);
+  }, [open, handleClose, applying]);
 
   /* Focus the instruction box once the drawer is visible. */
   useEffect(() => {
@@ -377,7 +379,10 @@ export default function AgentCrewDrawer() {
         operations: keptOperations,
         episodeId: plan.episodeId ?? activeEpisodeId ?? null,
       });
-      if (seq !== applySeqRef.current) return;
+      if (seq !== applySeqRef.current) {
+        void refreshBundle();
+        return;
+      }
       const requestSnapshot: AppliedSnapshot = {
         appliedCount: result.appliedCount,
         revision: result.revision,
@@ -412,6 +417,7 @@ export default function AgentCrewDrawer() {
   };
 
   const openBenchmark = () => {
+    if (applying) return;
     handleClose();
     window.dispatchEvent(new CustomEvent('drama:open-benchmark'));
   };
@@ -428,7 +434,7 @@ export default function AgentCrewDrawer() {
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[3px] animate-fade-in"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget) handleClose();
+        if (event.target === event.currentTarget && !applying) handleClose();
       }}
     >
       <aside
@@ -469,6 +475,7 @@ export default function AgentCrewDrawer() {
             <button
               type="button"
               onClick={handleClose}
+              disabled={applying}
               className="btn btn-ghost !p-2"
               aria-label="关闭 AI 剧组指挥台"
               title="关闭 (Esc)"

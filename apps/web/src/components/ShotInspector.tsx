@@ -197,6 +197,17 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   const [generatingAudio, setGeneratingAudio] = useState(false);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const isBusy = Boolean(
+    saving ||
+      deleting ||
+      generatingVideo ||
+      generatingAudio ||
+      frameBusy ||
+      uploadingFrame ||
+      uploadingVideo ||
+      uploadingAudio ||
+      extractingFrame,
+  );
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [formError, setFormError] = useState('');
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
@@ -241,7 +252,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   /* Escape to close */
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && !saving && !deleting) {
+      if (event.key === 'Escape' && !isBusy) {
         if (dirtyRef.current && !window.confirm('镜头有未保存的修改，确定关闭并放弃修改吗？')) {
           return;
         }
@@ -250,7 +261,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose, saving, deleting]);
+  }, [onClose, isBusy]);
 
   /* Poll active shot-video render job as fallback, and refresh bundle on completion */
   useEffect(() => {
@@ -297,7 +308,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   dirtyRef.current = dirty;
 
   const requestClose = () => {
-    if (saving || deleting || generatingVideo || generatingAudio || frameBusy) return;
+    if (isBusy) return;
     if (dirty && !window.confirm('镜头有未保存的修改，确定关闭并放弃修改吗？')) return;
     onClose();
   };
@@ -728,7 +739,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[3px]"
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !saving && !deleting) {
+        if (event.target === event.currentTarget && !isBusy) {
           requestClose();
         }
       }}

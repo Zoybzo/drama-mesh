@@ -37,6 +37,7 @@ import {
 } from 'lucide-react';
 import {
   formatTimecode,
+  type Episode,
   type ExportMp4Options,
   type Shot,
 } from '@drama-mesh/shared';
@@ -69,6 +70,25 @@ function clampDuration(value: number): number {
   return Math.round(Math.min(120, Math.max(0.5, safe)) * 10) / 10;
 }
 
+function shotEffectiveDuration(shot: Shot): number {
+  const planned = Math.max(0.1, Number.isFinite(shot.durationSec) ? shot.durationSec : 0.5);
+  const trimStart =
+    typeof shot.trimStartSec === 'number' &&
+    Number.isFinite(shot.trimStartSec) &&
+    shot.trimStartSec > 0
+      ? shot.trimStartSec
+      : 0;
+  const trimEnd =
+    typeof shot.trimEndSec === 'number' && Number.isFinite(shot.trimEndSec)
+      ? shot.trimEndSec
+      : undefined;
+  const trimmed =
+    trimEnd !== undefined && trimEnd > trimStart
+      ? Math.min(planned, trimEnd - trimStart)
+      : planned;
+  return Math.max(0.1, trimmed);
+}
+
 /** Deterministic decorative waveform heights (percent) for a given seed. */
 function waveformBars(seed: string, count: number): number[] {
   let hash = 2166136261;
@@ -99,6 +119,7 @@ export default function TimelineStudio() {
   const setActiveTab = useStudioStore((state) => state.setActiveTab);
   const updateShot = useStudioStore((state) => state.updateShot);
   const updateEpisode = useStudioStore((state) => state.updateEpisode);
+  const loadEpisodeJobs = useStudioStore((state) => state.loadEpisodeJobs);
   const uploadFile = useStudioStore((state) => state.uploadFile);
   const startEpisodeMp4Export = useStudioStore(
     (state) => state.startEpisodeMp4Export,
@@ -140,6 +161,7 @@ export default function TimelineStudio() {
   const timelineContentRef = useRef<HTMLDivElement | null>(null);
   const scrubActiveRef = useRef(false);
   const heldShotLockRef = useRef<string | null>(null);
+  const lastCommittedVolumeRef = useRef<number | null>(null);
 
   const episode = useMemo(() => {
     if (!bundle) return null;
@@ -171,7 +193,7 @@ export default function TimelineStudio() {
     const list: number[] = [];
     for (const shot of shots) {
       list.push(cursor);
-      cursor += Math.max(0.1, shot.durationSec);
+      cursor += shotEffectiveDuration(shot);
     }
     return { starts: list, totalDuration: cursor };
   }, [shots]);
@@ -288,9 +310,26 @@ export default function TimelineStudio() {
     setSeekNonce((value) => value + 1);
   }, [episode?.id]);
 
+  /* Load active episode render jobs on mount and episode switch */
+  useEffect(() => {
+    if (episode?.id) void loadEpisodeJobs(episode.id);
+  }, [episode?.id, loadEpisodeJobs]);
+
+  /* Reset pending BGM commit when switching episodes */
+  useEffect(() => {
+    lastCommittedVolumeRef.current = null;
+  }, [episode?.id]);
+
   /* Sync BGM volume from episode */
   useEffect(() => {
-    if (episode) setBgmVolume(episode.bgmVolume);
+    if (!episode) return;
+    setBgmVolume(episode.bgmVolume);
+    if (
+      lastCommittedVolumeRef.current !== null &&
+      Math.abs(lastCommittedVolumeRef.current - episode.bgmVolume) > 0.005
+    ) {
+      lastCommittedVolumeRef.current = null;
+    }
   }, [episode?.id, episode?.bgmVolume]);
 
   /* Keep active shot index in sync with shots / duration changes */
@@ -372,15 +411,27 @@ export default function TimelineStudio() {
 
   /* Sync HTMLMediaElement playback to playhead / current shot */
   useEffect(() => {
+    const trimStart = Math.max(0, currentShot?.trimStartSec ?? 0);
+    const rawTrimEnd = currentShot?.trimEndSec;
+    const trimEnd =
+      typeof rawTrimEnd === 'number' &&
+      Number.isFinite(rawTrimEnd) &&
+      rawTrimEnd > trimStart
+        ? rawTrimEnd
+        : undefined;
     const offset = Math.max(0, getPlayhead() - currentStart);
+    let mediaTarget = trimStart + offset;
+    if (trimEnd !== undefined) {
+      mediaTarget = Math.min(mediaTarget, Math.max(trimStart, trimEnd - 0.05));
+    }
     const applyMedia = (element: HTMLMediaElement | null) => {
       if (!element) return;
       try {
         const mediaDuration = Number.isFinite(element.duration) ? element.duration : null;
         const target =
           mediaDuration && mediaDuration > 0
-            ? Math.min(offset, Math.max(0, mediaDuration - 0.05))
-            : offset;
+            ? Math.min(mediaTarget, Math.max(0, mediaDuration - 0.05))
+            : mediaTarget;
         if (Math.abs(element.currentTime - target) > 0.08) {
           element.currentTime = target;
         }
@@ -404,6 +455,8 @@ export default function TimelineStudio() {
     currentShot?.id,
     currentShot?.videoUrl,
     currentShot?.audioUrl,
+    currentShot?.trimStartSec,
+    currentShot?.trimEndSec,
     currentStart,
     seekNonce,
   ]);
@@ -589,11 +642,25 @@ export default function TimelineStudio() {
     if (!episode) return;
     const rounded = Math.round(Math.min(1, Math.max(0, value)) * 100) / 100;
     if (Math.abs(rounded - episode.bgmVolume) < 0.005) return;
-    await updateEpisode(
-      episode.id,
-      { bgmVolume: rounded },
-      { silent: true },
-    );
+    if (lastCommittedVolumeRef.current === rounded) return;
+    lastCommittedVolumeRef.current = rounded;
+    let updated: Episode | null = null;
+    try {
+      updated = await updateEpisode(
+        episode.id,
+        { bgmVolume: rounded },
+        { silent: true },
+      );
+    } catch {
+      updated = null;
+    }
+    if (!updated) {
+      if (lastCommittedVolumeRef.current === rounded) {
+        lastCommittedVolumeRef.current = null;
+      }
+      return;
+    }
+    lastCommittedVolumeRef.current = updated.bgmVolume;
     pushToast({
       tone: 'success',
       message: `本集氛围音乐音量已调整为 ${Math.round(rounded * 100)}%`,
@@ -1298,7 +1365,7 @@ export default function TimelineStudio() {
                         totalDuration > 0 ? (start / totalDuration) * 100 : 0;
                       const width =
                         totalDuration > 0
-                          ? (shot.durationSec / totalDuration) * 100
+                          ? (shotEffectiveDuration(shot) / totalDuration) * 100
                           : 0;
                       const active = currentShot?.id === shot.id;
                       const lockColor = locksByShotId.get(shot.id);
@@ -1326,7 +1393,7 @@ export default function TimelineStudio() {
                                 }
                               : {}),
                           }}
-                          title={`#${pad2(index + 1)} ${shot.title} · ${shotSizeLabel(shot.shotSize)} · ${shot.durationSec.toFixed(1)}s`}
+                          title={`#${pad2(index + 1)} ${shot.title} · ${shotSizeLabel(shot.shotSize)} · ${shotEffectiveDuration(shot).toFixed(1)}s`}
                         >
                           {shot.startFrameUrl ? (
                             <img
@@ -1364,7 +1431,7 @@ export default function TimelineStudio() {
                               </div>
                               <div className="mt-0.5 flex items-center gap-1 text-[8px] text-slate-300">
                                 <span className="timecode shrink-0">
-                                  {formatShortDuration(shot.durationSec)}
+                                  {formatShortDuration(shotEffectiveDuration(shot))}
                                 </span>
                                 <span className="truncate">
                                   {shotSizeLabel(shot.shotSize)}
@@ -1397,7 +1464,7 @@ export default function TimelineStudio() {
                         totalDuration > 0 ? (start / totalDuration) * 100 : 0;
                       const width =
                         totalDuration > 0
-                          ? (shot.durationSec / totalDuration) * 100
+                          ? (shotEffectiveDuration(shot) / totalDuration) * 100
                           : 0;
                       const bars = waveforms.get(shot.id) ?? [];
                       const speaker = shot.speakerAssetId
@@ -1562,7 +1629,7 @@ export default function TimelineStudio() {
                         totalDuration > 0 ? (start / totalDuration) * 100 : 0;
                       const width =
                         totalDuration > 0
-                          ? (shot.durationSec / totalDuration) * 100
+                          ? (shotEffectiveDuration(shot) / totalDuration) * 100
                           : 0;
                       const speaker = shot.speakerAssetId
                         ? assetMap.get(shot.speakerAssetId) ?? ''
@@ -1585,7 +1652,7 @@ export default function TimelineStudio() {
                           </span>
                           <span className="timecode block text-[8px] text-cyan-300/65">
                             {formatTimecode(start)} →{' '}
-                            {formatTimecode(start + shot.durationSec)}
+                            {formatTimecode(start + shotEffectiveDuration(shot))}
                           </span>
                         </button>
                       );
@@ -1651,7 +1718,7 @@ export default function TimelineStudio() {
                     <span>{formatTimecode(currentStart)}</span>
                     <span className="text-slate-600">→</span>
                     <span>
-                      {formatTimecode(currentStart + currentShot.durationSec)}
+                      {formatTimecode(currentStart + shotEffectiveDuration(currentShot))}
                     </span>
                   </div>
                   {currentShot.dialogue ? (
