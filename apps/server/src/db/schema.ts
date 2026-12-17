@@ -205,7 +205,8 @@ function addColumnIfMissing(db: SqliteDatabase, table: string, column: string, d
  */
 function migrateRenderJobsLegacyFk(db: SqliteDatabase): void {
   const fks = db.all<Record<string, unknown>>('PRAGMA foreign_key_list(render_jobs)');
-  if (fks.length === 0) return;
+  const hasLegacyEpisodeFk = fks.some((fk) => String(fk.from) === 'episode_id');
+  if (!hasLegacyEpisodeFk) return;
   db.transaction(() => {
     db.exec('ALTER TABLE render_jobs RENAME TO render_jobs_legacy');
     db.exec(`
@@ -222,6 +223,7 @@ function migrateRenderJobsLegacyFk(db: SqliteDatabase): void {
         completed_items INTEGER,
         output_url TEXT,
         error TEXT,
+        failed_item_ids TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
@@ -229,9 +231,9 @@ function migrateRenderJobsLegacyFk(db: SqliteDatabase): void {
     const legacyCols = tableColumns(db, 'render_jobs_legacy');
     const pick = (name: string, fallback: string) => (legacyCols.has(name) ? name : fallback);
     db.exec(`
-      INSERT INTO render_jobs (id, project_id, episode_id, shot_id, type, status, progress, stage, total_items, completed_items, output_url, error, created_at, updated_at)
+      INSERT INTO render_jobs (id, project_id, episode_id, shot_id, type, status, progress, stage, total_items, completed_items, output_url, error, failed_item_ids, created_at, updated_at)
       SELECT id, project_id, ${pick('episode_id', "''")}, ${pick('shot_id', 'NULL')}, type, status, progress, stage,
-             ${pick('total_items', 'NULL')}, ${pick('completed_items', 'NULL')}, output_url, error, created_at, updated_at
+             ${pick('total_items', 'NULL')}, ${pick('completed_items', 'NULL')}, output_url, error, ${pick('failed_item_ids', 'NULL')}, created_at, updated_at
       FROM render_jobs_legacy;
     `);
     db.exec('DROP TABLE render_jobs_legacy');

@@ -94,9 +94,11 @@ export function createProjectsRouter(ctx: RouteContext): Router {
     }
     const deleted = ctx.store.deleteProject(projectId);
     if (!deleted) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    const stillReferencedMediaUrls = ctx.store.findReferencedMediaUrls(mediaUrls);
     ctx.hub.closeProjectRoom(projectId, actorPayload(actor));
     void Promise.resolve().then(() => {
       for (const url of mediaUrls) {
+        if (stillReferencedMediaUrls.has(url)) continue;
         try {
           ctx.media.deleteByUrl(url);
         } catch {
