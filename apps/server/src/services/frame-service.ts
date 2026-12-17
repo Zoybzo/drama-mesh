@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   compileShotPrompt,
@@ -389,6 +389,7 @@ export async function produceShotVideo(
           asyncMode: settings.video.asyncMode,
           pollPath: settings.video.pollPath,
           timeoutMs: 90000,
+          ...(options.signal ? { signal: options.signal } : {}),
           onProgress: (info) => {
             const base = 40 + Math.min(35, Math.round(info.progress ?? 0));
             options.onProgress?.(base, `远程视频生成中（${info.status}）`);
@@ -439,8 +440,7 @@ export async function produceShotVideo(
 
 function pathExists(filePath: string): boolean {
   try {
-    readFileSync(filePath);
-    return true;
+    return existsSync(filePath);
   } catch {
     return false;
   }

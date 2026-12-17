@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import {
+  AGENT_ROLE_VALUES,
   PROVIDER_PRESETS,
   providerSettingsInputSchema,
   type ProviderEndpointConfig,
@@ -17,6 +18,7 @@ import {
 import { HttpError, parseBody, type RouteContext } from './context.js';
 
 const PROVIDER_KINDS: readonly ProviderKind[] = ['llm', 'image', 'video', 'tts'];
+const AGENT_ROLE_KEY_SET: ReadonlySet<string> = new Set(AGENT_ROLE_VALUES);
 
 function isProviderKind(value: unknown): value is ProviderKind {
   return typeof value === 'string' && (PROVIDER_KINDS as readonly string[]).includes(value);
@@ -87,6 +89,13 @@ export function createSettingsRouter(ctx: RouteContext): Router {
     const mergedPrompts: Record<string, string> = { ...(existing.agentPrompts ?? {}) };
     if (input.agentPrompts) {
       for (const [role, value] of Object.entries(input.agentPrompts)) {
+        if (!AGENT_ROLE_KEY_SET.has(role)) {
+          throw new HttpError(
+            400,
+            `不支持的智能体角色：${role}，允许的角色为 ${AGENT_ROLE_VALUES.join(' / ')}`,
+            'VALIDATION_ERROR',
+          );
+        }
         const trimmed = typeof value === 'string' ? value.trim() : '';
         if (trimmed.length === 0) {
           delete mergedPrompts[role];

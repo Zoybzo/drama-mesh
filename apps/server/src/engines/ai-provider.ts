@@ -1,3 +1,4 @@
+import { lookup as dnsLookup } from 'node:dns/promises';
 import type {
   ProviderEndpointConfig,
   ProviderSettings,
@@ -74,9 +75,22 @@ function authHeaders(apiKey: string): Record<string, string> {
 /* SSRF protection                                                             */
 /* -------------------------------------------------------------------------- */
 
+export interface ExternalUrlLookupResult {
+  address: string;
+  family?: number;
+}
+
+export type ExternalUrlLookup = (
+  hostname: string,
+) => Promise<ReadonlyArray<ExternalUrlLookupResult>>;
+
 export interface ExternalUrlOptions {
   /** Explicitly allow loopback hosts (used by tests / local model integrations). */
   allowLoopback?: boolean;
+  /** Allow loopback and private/reserved hosts for local model integrations. */
+  allowLocal?: boolean;
+  /** Optional DNS resolver override (mainly for tests). */
+  lookup?: ExternalUrlLookup;
 }
 
 const LOCAL_MODEL_PORTS = new Set(['11434', '8188', '7860']);
@@ -90,12 +104,48 @@ function isTestEnv(): boolean {
   return process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
 }
 
+function normalizeHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+}
+
 function ipv4Parts(host: string): number[] | null {
   const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
   if (!match) return null;
   const parts = match.slice(1).map(Number);
   if (parts.some((part) => part < 0 || part > 255)) return null;
   return parts;
+}
+
+/**
+ * Parses IPv4-mapped IPv6 hosts in both dotted-decimal form
+ * (`::ffff:127.0.0.1`) and the canonical hex form Node's URL parser emits
+ * (`::ffff:7f00:1` for `http://[::ffff:127.0.0.1]/`).
+ */
+function hexMappedIpv4Parts(host: string): number[] | null {
+  const match = host.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+  if (!match) return null;
+  const high = Number.parseInt(match[1]!, 16);
+  const low = Number.parseInt(match[2]!, 16);
+  if (!Number.isFinite(high) || !Number.isFinite(low)) return null;
+  return [(high >> 8) & 0xff, high & 0xff, (low >> 8) & 0xff, low & 0xff];
+}
+
+function mappedIpv4Parts(host: string): number[] | null {
+  if (!host.startsWith('::ffff:')) return null;
+  const decimal = ipv4Parts(host.slice(7));
+  if (decimal) return decimal;
+  return hexMappedIpv4Parts(host);
+}
+
+function isPrivateOrReservedIpv4(v4: number[]): boolean {
+  const [a, b] = v4;
+  if (a === 10) return true;
+  if (a === 172 && b! >= 16 && b! <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 100 && b! >= 64 && b! <= 127) return true;
+  if (a === 127) return true;
+  return false;
 }
 
 function isMetadataHost(host: string): boolean {
@@ -113,11 +163,8 @@ function isLoopbackHost(host: string): boolean {
   if (host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
   const v4 = ipv4Parts(host);
   if (v4 && v4[0] === 127) return true;
-  if (host.startsWith('::ffff:')) {
-    const mapped = host.slice(7);
-    const mappedV4 = ipv4Parts(mapped);
-    if (mappedV4 && mappedV4[0] === 127) return true;
-  }
+  const mapped = mappedIpv4Parts(host);
+  if (mapped && mapped[0] === 127) return true;
   return false;
 }
 
@@ -125,25 +172,23 @@ function isPrivateOrReservedHost(host: string): boolean {
   if (isMetadataHost(host) || isLoopbackHost(host)) return true;
   if (host === '0.0.0.0' || host === '::' || host === '[::]') return true;
   const v4 = ipv4Parts(host);
-  if (v4) {
-    const [a, b] = v4;
-    if (a === 10) return true;
-    if (a === 172 && b! >= 16 && b! <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 100 && b! >= 64 && b! <= 127) return true;
-    if (a === 127) return true;
-    return false;
-  }
-  if (host.startsWith('::ffff:')) {
-    const mapped = ipv4Parts(host.slice(7));
-    if (mapped) return isPrivateOrReservedHost(host.slice(7));
-  }
-  if (host.startsWith('fc') || host.startsWith('fd')) return true;
-  if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
-    return true;
+  if (v4) return isPrivateOrReservedIpv4(v4);
+  const mapped = mappedIpv4Parts(host);
+  if (mapped) return isPrivateOrReservedIpv4(mapped);
+  // Only inspect IPv6 ULA / link-local prefixes for actual IPv6 literals so
+  // public domains such as `fd.example.com` or `fc-api.example.com` are not
+  // falsely rejected.
+  if (host.includes(':')) {
+    if (host.startsWith('fc') || host.startsWith('fd')) return true;
+    if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
+      return true;
+    }
   }
   return false;
+}
+
+function allowsAllLocal(options: ExternalUrlOptions): boolean {
+  return envAllowsLocalAi() || options.allowLocal === true;
 }
 
 /**
@@ -165,14 +210,22 @@ export function validateExternalUrl(rawUrl: string, options: ExternalUrlOptions 
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`外部 URL 仅允许 http/https 协议：${parsed.protocol}`);
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  const host = normalizeHostname(parsed.hostname);
   if (!host) throw new Error('外部 URL 缺少主机名');
-  if (isMetadataHost(host)) {
+  const mappedV4 = mappedIpv4Parts(host);
+  if (isMetadataHost(host) || (mappedV4 && isMetadataHost(mappedV4.join('.')))) {
     throw new Error('已阻止访问云元数据地址');
   }
-  const allowAllLocal = envAllowsLocalAi();
+  const allowAllLocal = allowsAllLocal(options);
+  const explicitLocalDenied = options.allowLoopback === false || options.allowLocal === false;
+  const mappedLoopback = Boolean(mappedV4 && mappedV4[0] === 127);
   const allowLoopback =
-    allowAllLocal || options.allowLoopback === true || isTestEnv();
+    allowAllLocal ||
+    options.allowLoopback === true ||
+    // Implicit test-environment loopback allowance covers plain local test
+    // servers (127.0.0.1 / localhost / ::1) only; obfuscated mapped forms stay
+    // blocked unless explicitly opted in.
+    (!explicitLocalDenied && !mappedLoopback && isTestEnv());
 
   if (isLoopbackHost(host)) {
     if (allowLoopback) return rawUrl.trim();
@@ -188,6 +241,60 @@ export function validateExternalUrl(rawUrl: string, options: ExternalUrlOptions 
   }
 
   return rawUrl.trim();
+}
+
+function isDnsNotFoundError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return (
+    typeof code === 'string' &&
+    ['ENOTFOUND', 'EAI_NONAME', 'ENODATA', 'NXDOMAIN', 'EAI_AGAIN', 'EAI_FAIL'].includes(
+      code.toUpperCase(),
+    )
+  );
+}
+
+/**
+ * Async companion to {@link validateExternalUrl}: also resolves non-IP
+ * hostnames and rejects any that resolve to private/loopback/reserved ranges
+ * (DNS rebinding / internal service SSRF). Lookup failures such as ENOTFOUND
+ * are passed through so mocked fetch / offline tests behave like a normal
+ * fetch failure, while real network fetches will fail on their own.
+ */
+export async function assertSafeExternalUrl(
+  rawUrl: string,
+  options: ExternalUrlOptions = {},
+): Promise<string> {
+  const safeUrl = validateExternalUrl(rawUrl, options);
+  const parsed = new URL(safeUrl);
+  const host = normalizeHostname(parsed.hostname);
+  if (ipv4Parts(host) || host.includes(':')) return safeUrl;
+  if (allowsAllLocal(options)) return safeUrl;
+  // Literal loopback hostnames (`localhost`, `*.localhost`) already passed the
+  // loopback policy check above; no DNS lookup is needed for them.
+  if (isLoopbackHost(host)) return safeUrl;
+  const lookup: ExternalUrlLookup =
+    options.lookup ?? ((hostname) => dnsLookup(hostname, { all: true }));
+  let records: ReadonlyArray<ExternalUrlLookupResult>;
+  try {
+    records = await lookup(host);
+  } catch (error) {
+    if (isDnsNotFoundError(error)) return safeUrl;
+    throw new Error(`外部 URL 域名解析失败（${host}）：${describeFetchError(error)}`);
+  }
+  for (const record of records ?? []) {
+    if (!record || typeof record.address !== 'string') continue;
+    const address = normalizeHostname(record.address);
+    if (
+      isLoopbackHost(address) &&
+      (options.allowLoopback === true || allowsAllLocal(options))
+    ) {
+      continue;
+    }
+    if (isMetadataHost(address) || isPrivateOrReservedHost(address)) {
+      throw new Error(`已阻止访问解析到内网/保留网段地址的域名（${host} → ${address}）`);
+    }
+  }
+  return safeUrl;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -245,17 +352,181 @@ export function extractJsonFromText(text: string): unknown {
 /* HTTP helpers                                                                */
 /* -------------------------------------------------------------------------- */
 
-async function fetchWithTimeout(
-  url: string,
-  init: RequestInit,
+const MAX_REDIRECTS = 5;
+const SENSITIVE_HEADER_NAMES = ['authorization', 'proxy-authorization', 'cookie', 'x-api-key'];
+const MAX_IMAGE_BYTES = 30 * 1024 * 1024;
+const MAX_AUDIO_BYTES = 30 * 1024 * 1024;
+const MAX_VIDEO_BYTES = 250 * 1024 * 1024;
+
+function headerEntries(headers: RequestInit['headers']): Array<[string, string]> {
+  if (!headers) return [];
+  if (typeof Headers !== 'undefined' && headers instanceof Headers) {
+    return [...headers.entries()];
+  }
+  if (Array.isArray(headers)) {
+    return headers.map(([name, value]) => [String(name), String(value)] as [string, string]);
+  }
+  return Object.entries(headers as Record<string, string>).map(([name, value]) => [name, String(value)]);
+}
+
+function toMutableHeaders(headers: RequestInit['headers']): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [name, value] of headerEntries(headers)) result[name] = value;
+  return result;
+}
+
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin;
+  } catch {
+    return '';
+  }
+}
+
+function stripSensitiveHeaders(headers: RequestInit['headers']): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const [name, value] of headerEntries(headers)) {
+    if (SENSITIVE_HEADER_NAMES.includes(name.toLowerCase())) continue;
+    result[name] = value;
+  }
+  return result;
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+function combineSignals(
   timeoutMs: number,
-): Promise<Response> {
+  external?: AbortSignal | null,
+): { signal: AbortSignal; cleanup: () => void } {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error('timeout')), timeoutMs);
+  const onExternalAbort = (): void => {
+    controller.abort(external?.reason ?? abortError());
+  };
+  if (external) {
+    if (external.aborted) {
+      controller.abort(external.reason ?? abortError());
+    } else {
+      external.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
+function abortError(): Error {
+  const error = new Error('请求已取消');
+  error.name = 'AbortError';
+  return error;
+}
+
+function throwIfAborted(signal?: AbortSignal | null): void {
+  if (signal?.aborted) throw abortError();
+}
+
+interface FetchWithTimeoutOptions extends RequestInit {
+  /** Optional DNS resolver override forwarded to assertSafeExternalUrl. */
+  lookup?: ExternalUrlLookup;
+}
+
+/**
+ * fetch() wrapper with manual redirect handling: every hop is re-validated
+ * (http/https, metadata, private/reserved IP, DNS resolution), redirects are
+ * capped at {@link MAX_REDIRECTS}, and cross-origin hops strip sensitive
+ * headers such as Authorization / Cookie / X-Api-Key. The caller-provided
+ * AbortSignal is combined with the per-request timeout.
+ */
+export async function fetchWithTimeout(
+  url: string,
+  init: FetchWithTimeoutOptions = {},
+  timeoutMs = 45000,
+): Promise<Response> {
+  const { signal: externalSignal, lookup, body: initialBody, ...requestInit } = init;
+  const { signal, cleanup } = combineSignals(timeoutMs, externalSignal);
+  let currentUrl = url;
+  let method = (requestInit.method ?? 'GET').toUpperCase();
+  let headers = toMutableHeaders(requestInit.headers);
+  let body = initialBody;
+  let redirects = 0;
+  let initialHost = '';
+  let initialOrigin = '';
   try {
-    return await fetch(url, { ...init, signal: controller.signal });
+    const parsedInitial = new URL(currentUrl);
+    initialHost = normalizeHostname(parsedInitial.hostname);
+    initialOrigin = parsedInitial.origin;
+  } catch {
+    // validateExternalUrl below will surface the malformed URL error.
+  }
+  try {
+    while (true) {
+      throwIfAborted(externalSignal);
+      if (redirects === 0) {
+        await assertSafeExternalUrl(currentUrl, { lookup });
+      } else {
+        const nextHost = normalizeHostname(new URL(currentUrl).hostname);
+        // Redirects from a non-loopback origin to loopback are never allowed,
+        // even in test/allowLoopback environments where direct loopback calls
+        // are used for local mock servers.
+        if (
+          isLoopbackHost(nextHost) &&
+          (!isLoopbackHost(initialHost) || originOf(currentUrl) !== initialOrigin)
+        ) {
+          throw new Error('已阻止重定向到本机回环地址');
+        }
+        await assertSafeExternalUrl(currentUrl, { lookup });
+      }
+      const response = await fetch(currentUrl, {
+        ...requestInit,
+        method,
+        headers,
+        ...(body !== undefined ? { body } : {}),
+        redirect: 'manual',
+        signal,
+      });
+      if (!isRedirectStatus(response.status)) return response;
+      const location = response.headers.get('location');
+      if (!location) return response;
+      // Drain the redirect body to free the underlying socket.
+      try {
+        await response.arrayBuffer();
+      } catch {
+        // Ignore body drain failures.
+      }
+      if (redirects >= MAX_REDIRECTS) {
+        throw new Error(`外部请求重定向次数过多（超过 ${MAX_REDIRECTS} 次）`);
+      }
+      let nextUrl: string;
+      try {
+        nextUrl = new URL(location, currentUrl).toString();
+      } catch {
+        throw new Error(`外部请求重定向地址无效：${location.slice(0, 80)}`);
+      }
+      const crossOrigin = originOf(nextUrl) !== originOf(currentUrl);
+      if (
+        response.status === 303 ||
+        ((response.status === 301 || response.status === 302) && method === 'POST')
+      ) {
+        method = 'GET';
+        body = undefined;
+        headers = Object.fromEntries(
+          Object.entries(headers).filter(([name]) => name.toLowerCase() !== 'content-type'),
+        );
+      }
+      if (crossOrigin) {
+        headers = stripSensitiveHeaders(headers);
+      }
+      currentUrl = nextUrl;
+      redirects += 1;
+    }
   } finally {
-    clearTimeout(timer);
+    cleanup();
   }
 }
 
@@ -268,6 +539,65 @@ async function readErrorSnippet(response: Response): Promise<string> {
   }
 }
 
+/**
+ * Reads a Response body as a Buffer while enforcing a hard byte ceiling.
+ * Both the Content-Length header and the streamed byte count are checked;
+ * exceeding either immediately cancels the reader and throws a clear error.
+ */
+export async function readResponseBytesWithLimit(
+  response: Response,
+  maxBytes: number,
+  label: string,
+): Promise<Buffer> {
+  const rawDeclared = response.headers.get('content-length');
+  const declared = rawDeclared !== null && rawDeclared.trim() !== '' ? Number(rawDeclared) : NaN;
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try {
+      await response.body?.cancel();
+    } catch {
+      // Ignore cancel failures.
+    }
+    throw new Error(
+      `${label} 响应体积超过上限（Content-Length ${declared} 字节 > ${maxBytes} 字节）`,
+    );
+  }
+  const stream = response.body;
+  if (!stream) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > maxBytes) {
+      throw new Error(`${label} 响应体积超过上限（${buffer.length} 字节 > ${maxBytes} 字节）`);
+    }
+    return buffer;
+  }
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try {
+          await reader.cancel();
+        } catch {
+          // Ignore cancel failures.
+        }
+        throw new Error(`${label} 响应体积超过上限（已读取 ${total} 字节 > ${maxBytes} 字节）`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try {
+      reader.releaseLock();
+    } catch {
+      // Ignore release failures.
+    }
+  }
+  return Buffer.concat(chunks, total);
+}
+
 function describeFetchError(error: unknown): string {
   if (error instanceof Error) {
     if (error.name === 'AbortError' || /abort|timeout/i.test(error.message)) {
@@ -278,8 +608,19 @@ function describeFetchError(error: unknown): string {
   return String(error).slice(0, 200);
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError());
+  return new Promise((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      reject(abortError());
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 /* -------------------------------------------------------------------------- */
@@ -415,6 +756,7 @@ export interface ProviderImageOptions {
   seed?: number;
   referenceImageBuffers?: ProviderImageReference[];
   timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 interface ImageSizePair {
@@ -480,21 +822,33 @@ function decodeBase64Image(value: string): Buffer | null {
   return buffer.length > 64 ? buffer : null;
 }
 
-async function downloadImageUrl(url: string, timeoutMs: number): Promise<Buffer | null> {
+async function downloadImageUrl(
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Buffer | null> {
   validateExternalUrl(url);
-  const response = await fetchWithTimeout(url, { method: 'GET' }, timeoutMs);
+  const response = await fetchWithTimeout(
+    url,
+    { method: 'GET', ...(signal ? { signal } : {}) },
+    timeoutMs,
+  );
   if (!response.ok) return null;
-  const buffer = Buffer.from(await response.arrayBuffer());
+  const buffer = await readResponseBytesWithLimit(response, MAX_IMAGE_BYTES, '图片下载');
   if (buffer.length <= 64) return null;
   const format = detectImageFormat(buffer);
   if (!format && /text\/html/i.test(response.headers.get('content-type') ?? '')) return null;
   return buffer;
 }
 
-async function parseImageResponse(response: Response, timeoutMs: number): Promise<Buffer | null> {
+async function parseImageResponse(
+  response: Response,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Buffer | null> {
   const contentType = response.headers.get('content-type') ?? '';
   if (/^image\//i.test(contentType) || /application\/octet-stream/i.test(contentType)) {
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const buffer = await readResponseBytesWithLimit(response, MAX_IMAGE_BYTES, '图片响应');
     return buffer.length > 64 ? buffer : null;
   }
   let payload: unknown;
@@ -506,7 +860,7 @@ async function parseImageResponse(response: Response, timeoutMs: number): Promis
   const candidate = extractImageCandidate(payload);
   if (!candidate) return null;
   if (candidate.b64) return decodeBase64Image(candidate.b64);
-  if (candidate.url) return downloadImageUrl(candidate.url, timeoutMs);
+  if (candidate.url) return downloadImageUrl(candidate.url, timeoutMs, signal);
   return null;
 }
 
@@ -552,6 +906,7 @@ export async function generateImageWithProvider(
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...headers },
         body: JSON.stringify(body),
+        ...(options.signal ? { signal: options.signal } : {}),
       },
       timeoutMs,
     );
@@ -572,22 +927,32 @@ export async function generateImageWithProvider(
       }
       return fetchWithTimeout(
         `${base}/images/edits`,
-        { method: 'POST', headers, body: form },
+        {
+          method: 'POST',
+          headers,
+          body: form,
+          ...(options.signal ? { signal: options.signal } : {}),
+        },
         timeoutMs,
       );
     };
     let editsResponse = await tryEdits(sizes.primary);
+    let editsErrorSnippet = '';
     if (editsResponse.status === 400) {
-      const snippet = await readErrorSnippet(editsResponse);
-      if (/size|尺寸|resolution|分辨/i.test(snippet) || sizes.primary !== sizes.fallback) {
+      // Read the body once: a Response body can only be consumed once, so keep
+      // the snippet if we do not retry; if we retry, the new response owns a
+      // fresh body and the old snippet is discarded.
+      editsErrorSnippet = await readErrorSnippet(editsResponse);
+      if (/size|尺寸|resolution|分辨/i.test(editsErrorSnippet) || sizes.primary !== sizes.fallback) {
         editsResponse = await tryEdits(sizes.fallback);
+        editsErrorSnippet = '';
       }
     }
     if (editsResponse.ok) {
-      return parseImageResponse(editsResponse, Math.min(timeoutMs, 30000));
+      return parseImageResponse(editsResponse, Math.min(timeoutMs, 30000), options.signal);
     }
     if (![404, 405, 501].includes(editsResponse.status)) {
-      const snippet = await readErrorSnippet(editsResponse);
+      const snippet = editsErrorSnippet || (await readErrorSnippet(editsResponse));
       throw new Error(
         `Image API 请求失败（HTTP ${editsResponse.status}）${snippet ? `：${snippet}` : ''}`,
       );
@@ -603,16 +968,38 @@ export async function generateImageWithProvider(
     const retryBody: Record<string, unknown> = { ...generationBody };
     // gpt-image-1 rejects response_format on some deployments — drop it and decode b64/url.
     delete retryBody.response_format;
+    const genericParamError =
+      /unknown|unsupported|unrecognized|unexpected|extra|not allowed|additional|无效|不支持|未知/i.test(lower);
+    const mentions = (pattern: RegExp): boolean => pattern.test(lower);
+    const mentionsSize = mentions(/size|尺寸|resolution|分辨|1024x|1024×/);
+    const mentionsSeed = mentions(/seed/);
+    const mentionsNegativePrompt = mentions(/negative_prompt|negative prompt/);
+    const mentionsReferenceImages = mentions(/reference_images|reference images/);
+    // OpenAI gpt-image-1 rejects non-standard fields (seed, negative_prompt,
+    // reference_images). On a generic parameter error drop all compatibility
+    // fields in a single retry; otherwise drop only the offending field.
+    if ('seed' in retryBody && (mentionsSeed || (genericParamError && !mentionsSize))) {
+      delete retryBody.seed;
+    }
     if (
-      /size|尺寸|resolution|分辨|1024x|1024×/.test(lower) ||
+      'negative_prompt' in retryBody &&
+      (mentionsNegativePrompt || (genericParamError && !mentionsSize))
+    ) {
+      delete retryBody.negative_prompt;
+    }
+    if (
+      'reference_images' in retryBody &&
+      (mentionsReferenceImages || (genericParamError && !mentionsSize))
+    ) {
+      delete retryBody.reference_images;
+    }
+    if (
+      mentionsSize ||
       (generationBody.size !== sizes.fallback &&
         /invalid|unsupported|不支持|must be|allowed/i.test(lower) &&
-        !/response_format|seed|negative/i.test(lower))
+        !/response_format|seed|negative|reference_images/i.test(lower))
     ) {
       retryBody.size = sizes.fallback;
-    }
-    if (/reference_images|reference images/i.test(lower)) {
-      delete retryBody.reference_images;
     }
     response = await postGeneration(retryBody);
   }
@@ -620,7 +1007,7 @@ export async function generateImageWithProvider(
     const snippet = await readErrorSnippet(response);
     throw new Error(`Image API 请求失败（HTTP ${response.status}）${snippet ? `：${snippet}` : ''}`);
   }
-  return parseImageResponse(response, Math.min(timeoutMs, 30000));
+  return parseImageResponse(response, Math.min(timeoutMs, 30000), options.signal);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -654,6 +1041,7 @@ export interface ProviderVideoOptions {
   pollPath?: string;
   pollIntervalMs?: number;
   pollTimeoutMs?: number;
+  signal?: AbortSignal;
   onProgress?: (info: VideoProgressInfo) => void;
 }
 
@@ -670,7 +1058,18 @@ function firstString(...values: unknown[]): string | undefined {
   return values.find((value): value is string => typeof value === 'string' && value.length > 0);
 }
 
-function extractVideoDirect(payload: unknown): { b64?: string; url?: string; id?: string; status?: string; error?: string } {
+function extractObjectError(value: unknown): string | undefined {
+  if (typeof value === 'string') return value.length > 0 ? value : undefined;
+  const record = asRecord(value);
+  if (!record) return undefined;
+  return firstString(record.message, record.msg, record.error, record.detail, record.reason);
+}
+
+function isSuccessMessage(message: string | undefined): boolean {
+  return Boolean(message && /^(success|succeeded|ok|completed|done|finished)\b/i.test(message.trim()));
+}
+
+export function extractVideoDirect(payload: unknown): { b64?: string; url?: string; id?: string; status?: string; error?: string } {
   if (!payload || typeof payload !== 'object') return {};
   const obj = payload as Record<string, unknown>;
   const data = obj.data;
@@ -767,30 +1166,38 @@ function extractVideoDirect(payload: unknown): { b64?: string; url?: string; id?
     }
   }
   const errorCandidate = firstString(
-    obj.error,
+    extractObjectError(obj.error),
     obj.fail_reason,
-    obj.message,
-    output?.error,
+    isSuccessMessage(firstString(obj.message)) ? undefined : firstString(obj.message),
+    extractObjectError(output?.error),
     output?.fail_reason,
-    content?.error,
+    extractObjectError(content?.error),
     content?.fail_reason,
-    item.error,
-    item.message,
+    extractObjectError(item.error),
+    isSuccessMessage(firstString(item.message)) ? undefined : firstString(item.message),
     item.fail_reason,
-    firstWork?.error,
+    extractObjectError(firstWork?.error),
     failedBaseResp,
   );
   if (errorCandidate) direct.error = errorCandidate;
   return direct;
 }
-async function downloadVideoUrl(url: string, timeoutMs: number): Promise<Buffer> {
+async function downloadVideoUrl(
+  url: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
   validateExternalUrl(url);
-  const response = await fetchWithTimeout(url, { method: 'GET' }, timeoutMs);
+  const response = await fetchWithTimeout(
+    url,
+    { method: 'GET', ...(signal ? { signal } : {}) },
+    timeoutMs,
+  );
   if (!response.ok) {
     const snippet = await readErrorSnippet(response);
     throw new Error(`视频下载失败（HTTP ${response.status}）${snippet ? `：${snippet}` : ''}`);
   }
-  const buffer = Buffer.from(await response.arrayBuffer());
+  const buffer = await readResponseBytesWithLimit(response, MAX_VIDEO_BYTES, '视频下载');
   if (buffer.length === 0) throw new Error('视频下载失败：返回空内容');
   return buffer;
 }
@@ -802,12 +1209,25 @@ function decodeBase64Video(value: string): Buffer {
   return buffer;
 }
 
-function resolvePollUrl(base: string, pollPath: string | undefined, jobId: string): string {
+export function resolvePollUrl(base: string, pollPath: string | undefined, jobId: string): string {
   const template = (pollPath ?? '').trim() || '/video/generations/{id}';
   const encoded = encodeURIComponent(jobId);
   if (template.includes('{id}')) {
     const path = template.replace(/\{id\}/g, encoded);
     return /^https?:\/\//i.test(path) ? path : `${base}${path.startsWith('/') ? '' : '/'}${path}`;
+  }
+  if (/^https?:\/\//i.test(template)) {
+    // Full absolute poll URL without a {id} placeholder: keep it as-is when the
+    // job id is already present in the query/path; otherwise append id=.
+    const endsWithId =
+      new RegExp(`(?:[?&]id=|[?&]task_id=|[?&]job_id=|\\/${encoded}(?:\\?|$))`).test(template) ||
+      new URL(template).searchParams.has('id') ||
+      new URL(template).searchParams.has('task_id') ||
+      new URL(template).searchParams.has('job_id');
+    if (endsWithId) return template;
+    const url = new URL(template);
+    url.searchParams.set('id', jobId);
+    return url.toString();
   }
   const path = `${template.startsWith('/') ? '' : '/'}${template}`;
   if (path.includes('?')) {
@@ -851,6 +1271,8 @@ export async function generateVideoWithProvider(
   validateExternalUrl(base);
   const model = endpoint.model.trim() || 'sora-2';
   const timeoutMs = options.timeoutMs ?? 90000;
+  const signal = options.signal;
+  throwIfAborted(signal);
   const asyncMode: VideoAsyncModeOption =
     (options.asyncMode as VideoAsyncModeOption | undefined) ??
     (endpoint.asyncMode as VideoAsyncModeOption | undefined) ??
@@ -879,7 +1301,7 @@ export async function generateVideoWithProvider(
 
   const response = await fetchWithTimeout(
     `${base}/video/generations`,
-    { method: 'POST', headers, body: JSON.stringify(body) },
+    { method: 'POST', headers, body: JSON.stringify(body), ...(signal ? { signal } : {}) },
     timeoutMs,
   );
   if (!response.ok) {
@@ -889,7 +1311,7 @@ export async function generateVideoWithProvider(
 
   const contentType = response.headers.get('content-type') ?? '';
   if (/^video\//i.test(contentType) || /application\/octet-stream/i.test(contentType)) {
-    const buffer = Buffer.from(await response.arrayBuffer());
+    const buffer = await readResponseBytesWithLimit(response, MAX_VIDEO_BYTES, '视频响应');
     if (buffer.length < 128) throw new Error('Video API 返回了无效的视频内容');
     return buffer;
   }
@@ -907,7 +1329,7 @@ export async function generateVideoWithProvider(
     throw new Error(`Video 生成失败${direct.error ? `：${direct.error}` : ''}`);
   }
   if (direct.url && !direct.b64) {
-    return downloadVideoUrl(direct.url, Math.min(timeoutMs, 60000));
+    return downloadVideoUrl(direct.url, Math.min(timeoutMs, 60000), signal);
   }
   if (direct.b64) return decodeBase64Video(direct.b64);
   if (!direct.id) {
@@ -927,13 +1349,20 @@ export async function generateVideoWithProvider(
   options.onProgress?.({ status: lastStatus, attempt, jobId });
 
   while (Date.now() < deadline) {
-    await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
+    throwIfAborted(signal);
+    await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())), signal);
+    throwIfAborted(signal);
     attempt += 1;
     const pollUrl = resolvePollUrl(base, pollPath, jobId);
     validateExternalUrl(pollUrl);
+    const crossOriginPoll = originOf(pollUrl) !== originOf(base);
     const pollResponse = await fetchWithTimeout(
       pollUrl,
-      { method: 'GET', headers: authHeaders(endpoint.apiKey) },
+      {
+        method: 'GET',
+        headers: crossOriginPoll ? {} : authHeaders(endpoint.apiKey),
+        ...(signal ? { signal } : {}),
+      },
       timeoutMs,
     );
     if (!pollResponse.ok) {
@@ -942,11 +1371,16 @@ export async function generateVideoWithProvider(
     }
     const pollContentType = pollResponse.headers.get('content-type') ?? '';
     if (/^video\//i.test(pollContentType)) {
-      const buffer = Buffer.from(await pollResponse.arrayBuffer());
+      const buffer = await readResponseBytesWithLimit(pollResponse, MAX_VIDEO_BYTES, '视频轮询');
       if (buffer.length < 128) throw new Error('Video 轮询返回了无效的视频内容');
       return buffer;
     }
-    const pollPayload = (await pollResponse.json()) as unknown;
+    let pollPayload: unknown;
+    try {
+      pollPayload = (await pollResponse.json()) as unknown;
+    } catch {
+      throw new Error('Video 轮询响应解析失败');
+    }
     direct = extractVideoDirect(pollPayload);
     lastStatus = direct.status ?? lastStatus;
     const pollProgress =
@@ -958,7 +1392,7 @@ export async function generateVideoWithProvider(
       throw new Error(`Video 生成失败${direct.error ? `：${direct.error}` : ''}`);
     }
     if (direct.url) {
-      return downloadVideoUrl(direct.url, Math.min(timeoutMs, 60000));
+      return downloadVideoUrl(direct.url, Math.min(timeoutMs, 60000), signal);
     }
     if (direct.b64) return decodeBase64Video(direct.b64);
     if (isSucceededStatus(lastStatus)) {
@@ -977,7 +1411,7 @@ export async function synthesizeRemoteSpeech(
   settings: ProviderSettings,
   text: string,
   voice?: string,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<Buffer | null> {
   const endpoint = settings.tts;
   if (!endpointReady(endpoint)) return null;
@@ -996,6 +1430,7 @@ export async function synthesizeRemoteSpeech(
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders(endpoint.apiKey) },
       body: JSON.stringify(body),
+      ...(options.signal ? { signal: options.signal } : {}),
     },
     options.timeoutMs ?? 45000,
   );
@@ -1013,7 +1448,7 @@ export async function synthesizeRemoteSpeech(
     }
     return null;
   }
-  const buffer = Buffer.from(await response.arrayBuffer());
+  const buffer = await readResponseBytesWithLimit(response, MAX_AUDIO_BYTES, '音频响应');
   return buffer.length > 200 ? buffer : null;
 }
 
@@ -1164,7 +1599,7 @@ export async function testProviderEndpoint(
     }
     // Consume body to avoid dangling sockets, and validate image/tts/video payloads lightly.
     if (kind === 'tts') {
-      const buffer = Buffer.from(await response.arrayBuffer());
+      const buffer = await readResponseBytesWithLimit(response, MAX_AUDIO_BYTES, '音频响应');
       if (buffer.length < 64) {
         return { ok: false, message: `${KIND_LABEL[kind]} 返回内容为空，未检测到有效音频`, latencyMs };
       }
@@ -1176,12 +1611,12 @@ export async function testProviderEndpoint(
           return { ok: false, message: `${KIND_LABEL[kind]} 返回 JSON 但缺少 data[0]，请确认兼容 OpenAI Images API`, latencyMs };
         }
       } else if (/^image\//i.test(contentType)) {
-        const buffer = Buffer.from(await response.arrayBuffer());
+        const buffer = await readResponseBytesWithLimit(response, MAX_IMAGE_BYTES, '图片响应');
         if (buffer.length < 64) {
           return { ok: false, message: `${KIND_LABEL[kind]} 返回内容为空，未检测到有效图片`, latencyMs };
         }
       } else {
-        const buffer = Buffer.from(await response.arrayBuffer());
+        const buffer = await readResponseBytesWithLimit(response, MAX_IMAGE_BYTES, '图片响应');
         if (buffer.length < 64) {
           return { ok: false, message: `${KIND_LABEL[kind]} 返回内容为空`, latencyMs };
         }
@@ -1189,7 +1624,7 @@ export async function testProviderEndpoint(
     } else if (kind === 'video') {
       const contentType = response.headers.get('content-type') ?? '';
       if (/^video\//i.test(contentType) || /application\/octet-stream/i.test(contentType)) {
-        const buffer = Buffer.from(await response.arrayBuffer());
+        const buffer = await readResponseBytesWithLimit(response, MAX_VIDEO_BYTES, '视频响应');
         if (buffer.length < 128) {
           return { ok: false, message: `${KIND_LABEL[kind]} 返回视频内容为空`, latencyMs };
         }
@@ -1211,7 +1646,7 @@ export async function testProviderEndpoint(
           };
         }
       } else {
-        const buffer = Buffer.from(await response.arrayBuffer());
+        const buffer = await readResponseBytesWithLimit(response, MAX_VIDEO_BYTES, '视频响应');
         if (buffer.length < 32) {
           return { ok: false, message: `${KIND_LABEL[kind]} 返回内容为空`, latencyMs };
         }
