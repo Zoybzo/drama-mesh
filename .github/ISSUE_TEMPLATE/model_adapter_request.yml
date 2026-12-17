@@ -1,0 +1,96 @@
+name: 🎬 模型平台适配请求 / Model Adapter Request
+description: 希望原生支持某个生图 / 生视频 / TTS / LLM 平台，请在这里提交需求 / Request native support for an image, video, TTS or LLM provider
+title: '[Adapter] '
+labels:
+  - enhancement
+  - adapter-request
+body:
+  - type: markdown
+    attributes:
+      value: |
+        正在使用某个短剧创作常用的生图、生视频、TTS 或 LLM 平台？告诉我们平台名称与接口文档，
+        我们会评估接入原生预设与适配器。也欢迎直接贡献 PR，见 [CONTRIBUTING.md](https://github.com/Zoybzo/drama-mesh/blob/main/CONTRIBUTING.md)。
+        Want native support for a provider? Share the platform details and API docs; PRs are very welcome.
+
+  - type: input
+    id: platform
+    attributes:
+      label: 平台名称 / Platform name
+      description: 例如：即梦、可灵、海螺、通义万相、Suno、ElevenLabs、本地 ComfyUI 等。
+      placeholder: 平台名称 + 官网链接
+    validations:
+      required: true
+
+  - type: dropdown
+    id: modality
+    attributes:
+      label: 需要接入的能力 / Capability needed
+      multiple: true
+      options:
+        - 文本 / LLM (剧本、大纲、Agent)
+        - 图像 / Image (角色、场景、道具定妆)
+        - 视频 / Video (分镜图生视频、运镜)
+        - 语音 / TTS (配音、旁白)
+        - 其他 / Other
+    validations:
+      required: true
+
+  - type: input
+    id: docs
+    attributes:
+      label: API 文档链接 / API documentation URL
+      description: 官方开放平台或接口文档地址。
+      placeholder: https://...
+    validations:
+      required: true
+
+  - type: textarea
+    id: models
+    attributes:
+      label: 推荐模型与接口形态 / Recommended models & API shape
+      description: 常用模型 ID、是否 OpenAI 兼容、是否异步任务（提交 + 轮询）、鉴权方式（Bearer / 签名等）。
+      placeholder: |
+        模型：例如 xxx-video-1.0
+        接口：OpenAI 兼容 / 自定义 REST
+        异步：是，提交后轮询 task_id
+        鉴权：Bearer API Key / AccessKey+SecretKey 签名
+    validations:
+      required: true
+
+  - type: textarea
+    id: params
+    attributes:
+      label: 关键参数与限制 / Key parameters & limits
+      description: 分辨率、时长、帧率、并发限制、参考图/首尾帧支持情况、内容审核限制等。
+    validations:
+      required: false
+
+  - type: textarea
+    id: workaround
+    attributes:
+      label: 当前临时用法 / Current workaround
+      description: 目前是否可以通过“OpenAI 兼容平台”预设或手动填写 baseUrl 使用？遇到什么障碍？
+    validations:
+      required: false
+
+  - type: dropdown
+    id: contribution
+    attributes:
+      label: 你是否愿意参与贡献？ / Willing to contribute?
+      options:
+        - 我可以提交 PR 实现适配器
+        - 我可以提供测试账号 / API Key 协助验证
+        - 我可以协助整理接口文档与参数
+        - 仅提出需求
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 提交前确认 / Checklist
+      options:
+        - label: 已搜索现有 Issue，未发现相同平台请求 / I have searched existing issues for this platform.
+          required: true
+        - label: 未在 Issue 中粘贴任何真实 API Key 或密钥 / I have not included real API keys or secrets.
+          required: true

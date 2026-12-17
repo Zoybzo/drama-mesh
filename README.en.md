@@ -10,6 +10,8 @@
 
 From a one-line pitch or a full-length novel to a 1080p broadcast-ready cut and external production packs.
 
+[![CI](https://github.com/Zoybzo/drama-mesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Zoybzo/drama-mesh/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Zoybzo/drama-mesh?color=f59e0b)](https://github.com/Zoybzo/drama-mesh/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](#-license)
 [![Node.js](https://img.shields.io/badge/Node.js-23%2B-339933.svg?logo=node.js&logoColor=white)](#-quick-start)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178c6.svg?logo=typescript&logoColor=white)](#-architecture)
@@ -331,7 +333,10 @@ pnpm build
 
 ## 🤝 Contributing & License
 
-Issues and Pull Requests are welcome. Please keep `pnpm typecheck`, `pnpm test` and `pnpm build` green, and describe the change scope and test evidence in your PR.
+Issues and Pull Requests are welcome. Please keep `pnpm typecheck`, `pnpm test` and `pnpm build` green, and describe the change scope and test evidence in your PR. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for local setup, adding AI provider presets/adapters, testing conventions and the PR workflow (with a Chinese-first guide and an English summary).
+
+- Want native support for an image / video / TTS / LLM provider? File a [model adapter request](https://github.com/Zoybzo/drama-mesh/issues/new?template=model_adapter_request.yml).
+- For bug reports or feature ideas use the [issue templates](https://github.com/Zoybzo/drama-mesh/issues/new/choose); for usage questions join [Discussions](https://github.com/Zoybzo/drama-mesh/discussions).
 
 Licensed under the [MIT License](LICENSE), Copyright (c) 2026 DramaMesh Contributors.
 

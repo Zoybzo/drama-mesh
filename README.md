@@ -10,6 +10,8 @@
 
 从「一句话脑洞 / 长篇小说」到「1080p 播音级成片 / 外部投产包」
 
+[![CI](https://github.com/Zoybzo/drama-mesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Zoybzo/drama-mesh/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Zoybzo/drama-mesh?color=f59e0b)](https://github.com/Zoybzo/drama-mesh/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](#-开源协议)
 [![Node.js](https://img.shields.io/badge/Node.js-23%2B-339933.svg?logo=node.js&logoColor=white)](#-快速开始)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178c6.svg?logo=typescript&logoColor=white)](#-技术架构)
@@ -331,7 +333,10 @@ pnpm build
 
 ## 🤝 贡献与开源协议
 
-欢迎提交 Issue 与 Pull Request：请保持 `pnpm typecheck`、`pnpm test`、`pnpm build` 全绿，并在 PR 中清晰描述变更范围与测试证据。
+欢迎提交 Issue 与 Pull Request：请保持 `pnpm typecheck`、`pnpm test`、`pnpm build` 全绿，并在 PR 中清晰描述变更范围与测试证据。完整的开发环境搭建、新增 AI 平台预设/适配器与 PR 流程请阅读 [`CONTRIBUTING.md`](CONTRIBUTING.md)。
+
+- 希望原生支持某个生图 / 生视频 / TTS / LLM 平台？请提交 [模型平台适配请求](https://github.com/Zoybzo/drama-mesh/issues/new?template=model_adapter_request.yml)。
+- 反馈 Bug 或功能建议请使用 [Issue 模板](https://github.com/Zoybzo/drama-mesh/issues/new/choose)，使用问题欢迎前往 [Discussions](https://github.com/Zoybzo/drama-mesh/discussions)。
 
 本项目基于 [MIT License](LICENSE) 开源，Copyright (c) 2026 DramaMesh Contributors。
 
