@@ -756,6 +756,49 @@ describe('REST API + SQLite persistence + LAN network + PIN gate', () => {
     const oldTime = new Date(Date.now() - 60 * 60 * 1000);
     utimesSync(oldOrphan.filePath, oldTime, oldTime);
 
+    // GC must also protect Wave 2A media: episode BGM, wardrobe images, historical takes.
+    const projectsRes = await api<any>(t.baseUrl, 'GET', '/api/projects');
+    const seededProject = projectsRes.body.projects[0];
+    const seededBundleRes = await api<any>(t.baseUrl, 'GET', `/api/projects/${seededProject.id}`);
+    const seededBundle = seededBundleRes.body;
+    const gcEpisode = seededBundle.episodes[0];
+    const gcAsset = seededBundle.assets[0];
+    const gcShot = seededBundle.shots[0];
+    const gcHeaders = actorHeaders('导演·小周');
+    const protectedBgm = t.instance.media.saveBuffer(Buffer.from('protected bgm'), '.mp3', 'bgm-');
+    const protectedWardrobe = t.instance.media.saveBuffer(
+      Buffer.from('protected wardrobe'),
+      '.png',
+      'wardrobe-',
+    );
+    const protectedTake = t.instance.media.saveBuffer(Buffer.from('protected take'), '.png', 'take-');
+    const bgmPatch = await api<any>(t.baseUrl, 'PATCH', `/api/episodes/${gcEpisode.id}`, {
+      headers: gcHeaders,
+      body: { bgmUrl: protectedBgm.url },
+    });
+    expect(bgmPatch.status).toBe(200);
+    const wardrobePatch = await api<any>(t.baseUrl, 'PATCH', `/api/assets/${gcAsset.id}`, {
+      headers: gcHeaders,
+      body: {
+        wardrobes: [{ name: 'GC 保护造型', description: '', imageUrl: protectedWardrobe.url }],
+      },
+    });
+    expect(wardrobePatch.status).toBe(200);
+    t.instance.store.appendShotMediaTake(
+      gcShot.id,
+      { kind: 'video', url: protectedTake.url, engine: 'local_studio' },
+      '导演·小周',
+    );
+    const clearCurrentTake = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${gcShot.id}`, {
+      headers: gcHeaders,
+      body: { videoUrl: null },
+    });
+    expect(clearCurrentTake.status).toBe(200);
+    expect(clearCurrentTake.body.shot.videoUrl).toBeUndefined();
+    expect(
+      clearCurrentTake.body.shot.mediaHistory.some((take: any) => take.url === protectedTake.url),
+    ).toBe(true);
+
     const gcDefault = await api<any>(t.baseUrl, 'POST', '/api/system/media/gc');
     expect(gcDefault.status).toBe(200);
     expect(gcDefault.body.removedCount).toBeGreaterThanOrEqual(1);
@@ -768,6 +811,9 @@ describe('REST API + SQLite persistence + LAN network + PIN gate', () => {
     });
     expect(gcAll.status).toBe(200);
     expect(t.instance.media.existsForUrl(freshOrphan.url)).toBe(false);
+    expect(t.instance.media.existsForUrl(protectedBgm.url)).toBe(true);
+    expect(t.instance.media.existsForUrl(protectedWardrobe.url)).toBe(true);
+    expect(t.instance.media.existsForUrl(protectedTake.url)).toBe(true);
   });
 
   it('rate limits repeated verify-pin failures per source IP', async () => {

@@ -46,9 +46,43 @@ function collectReferencedMediaUrls(ctx: RouteContext): Set<string> {
     SELECT audio_url AS url FROM shots WHERE audio_url IS NOT NULL AND audio_url != ''
     UNION ALL
     SELECT output_url AS url FROM render_jobs WHERE output_url IS NOT NULL AND output_url != ''
+    UNION ALL
+    SELECT bgm_url AS url FROM episodes WHERE bgm_url IS NOT NULL AND bgm_url != ''
   `);
   for (const row of rows) {
     if (row.url) urls.add(row.url);
+  }
+  const assetWardrobeRows = ctx.store.db.all<{ wardrobes: string | null }>(
+    `SELECT wardrobes FROM assets WHERE wardrobes != '[]'`,
+  );
+  for (const row of assetWardrobeRows) {
+    try {
+      const parsed = JSON.parse(row.wardrobes ?? '[]');
+      if (!Array.isArray(parsed)) continue;
+      for (const item of parsed) {
+        if (item && typeof item.imageUrl === 'string' && item.imageUrl) {
+          urls.add(item.imageUrl);
+        }
+      }
+    } catch {
+      // Skip malformed wardrobe rows instead of failing the whole GC pass.
+    }
+  }
+  const shotHistoryRows = ctx.store.db.all<{ media_history: string | null }>(
+    `SELECT media_history FROM shots WHERE media_history != '[]'`,
+  );
+  for (const row of shotHistoryRows) {
+    try {
+      const parsed = JSON.parse(row.media_history ?? '[]');
+      if (!Array.isArray(parsed)) continue;
+      for (const item of parsed) {
+        if (item && typeof item.url === 'string' && item.url) {
+          urls.add(item.url);
+        }
+      }
+    } catch {
+      // Skip malformed media history rows instead of failing the whole GC pass.
+    }
   }
   return urls;
 }

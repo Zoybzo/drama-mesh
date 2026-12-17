@@ -64,7 +64,13 @@ export function createAssetsRouter(ctx: RouteContext): Router {
       { asset },
       actor,
     );
-    res.json({ asset, imageUrl: saved.url, revision });
+    res.json({
+      asset,
+      imageUrl: saved.url,
+      engine: image.engine,
+      ...(image.fallbackReason ? { fallbackReason: image.fallbackReason } : {}),
+      revision,
+    });
   });
 
   return router;

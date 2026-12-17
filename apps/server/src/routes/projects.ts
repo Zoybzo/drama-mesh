@@ -64,12 +64,21 @@ export function createProjectsRouter(ctx: RouteContext): Router {
     const mediaUrls = new Set<string>();
     const bundle = ctx.store.getBundle(projectId);
     if (bundle) {
+      for (const episode of bundle.episodes) {
+        if (episode.bgmUrl) mediaUrls.add(episode.bgmUrl);
+      }
       for (const asset of bundle.assets) {
         if (asset.referenceImageUrl) mediaUrls.add(asset.referenceImageUrl);
+        for (const wardrobe of asset.wardrobes ?? []) {
+          if (wardrobe.imageUrl) mediaUrls.add(wardrobe.imageUrl);
+        }
       }
       for (const shot of bundle.shots) {
         for (const url of [shot.startFrameUrl, shot.endFrameUrl, shot.videoUrl, shot.audioUrl]) {
           if (url) mediaUrls.add(url);
+        }
+        for (const take of shot.mediaHistory ?? []) {
+          if (take.url) mediaUrls.add(take.url);
         }
       }
     }

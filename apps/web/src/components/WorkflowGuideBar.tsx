@@ -214,7 +214,7 @@ export default function WorkflowGuideBar() {
           </span>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
-              <span className="eyebrow !text-[9px] !text-amber-300/90">下一步指南 · STEP {guide.step}/5</span>
+              <span className="eyebrow !text-[9px] !text-amber-300/90">下一步指南 · STEP {guide.step}/4</span>
               <span className="truncate text-xs font-semibold text-slate-100">{guide.headline}</span>
             </div>
             <p className="mt-0.5 truncate text-[11px] text-slate-400">{guide.detail}</p>

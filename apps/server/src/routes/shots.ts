@@ -76,6 +76,7 @@ export function createShotsRouter(ctx: RouteContext): Router {
     const actor = getActor(req);
     const deleted = ctx.store.deleteShot(shotId);
     if (!deleted) throw new HttpError(404, '镜头不存在', 'SHOT_NOT_FOUND');
+    ctx.hub.evictEntityLock('shot', shotId);
     const revision = publishProjectEvent(
       ctx,
       context.projectId,
