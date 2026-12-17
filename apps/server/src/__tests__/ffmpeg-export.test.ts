@@ -2,7 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { createServer, type ServerResponse } from 'node:http';
 import path from 'node:path';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { isValidWav, synthesizeSoftVoiceWav } from '../engines/audio-engine.js';
 import { renderShotVideo, supportsSubtitlesFilter } from '../engines/ffmpeg-pipeline.js';
 import {
@@ -1240,5 +1240,561 @@ describe('Wave 2A remote AI engines, batch queue, take history and export securi
     expect(formulaRow).toContain("'=CMD()");
     expect(formulaRow).not.toContain(',=CMD(),');
     expect(formulaRow).toContain("\"'+SUM(1,2)\"");
+  });
+});
+
+
+describe('Wave 4B extract-last-frame, dry-run previews, production pack, loudnorm/trim, presets and retry-failed', () => {
+  let t: TestApp;
+  let projectId: string;
+  let episodeId: string;
+  let shots: any[];
+  let assets: any[];
+  let scenes: any[];
+  let directorHeaders: Record<string, string>;
+
+  const saveProviderSettings = async (body: unknown) => {
+    const res = await api<any>(t.baseUrl, 'PUT', '/api/settings/providers', {
+      headers: directorHeaders,
+      body,
+    });
+    expect(res.status).toBe(200);
+    return res;
+  };
+
+  const waitForJob = async (jobId: string, timeoutMs = 240_000): Promise<any> =>
+    pollUntil(
+      async () => {
+        const res = await api<any>(t.baseUrl, 'GET', `/api/jobs/${jobId}`);
+        if (res.status !== 200) return undefined;
+        const job = res.body.job;
+        if (!job) return undefined;
+        return job.status === 'completed' || job.status === 'failed' ? job : undefined;
+      },
+      { timeoutMs, intervalMs: 250, label: `job ${jobId}` },
+    );
+
+  beforeEach(async () => {
+    t = await makeTestApp({ seed: true });
+    directorHeaders = actorHeaders('总导演·林', 'director', '#F59E0B', 'wave4b-director');
+    const projectsRes = await api<any>(t.baseUrl, 'GET', '/api/projects');
+    const seed =
+      projectsRes.body.projects.find((item: any) => item.title.includes('霓虹回响')) ??
+      projectsRes.body.projects[0];
+    projectId = seed.id;
+    const bundle = (await api<any>(t.baseUrl, 'GET', `/api/projects/${projectId}`)).body;
+    episodeId = bundle.episodes[0].id;
+    shots = bundle.shots
+      .filter((shot: any) => shot.episodeId === episodeId)
+      .sort((a: any, b: any) => a.orderIndex - b.orderIndex || a.id.localeCompare(b.id));
+    assets = bundle.assets;
+    scenes = bundle.scenes;
+    expect(shots.length).toBeGreaterThanOrEqual(2);
+  });
+
+  afterEach(async () => {
+    await t?.cleanup();
+  });
+
+  it('extracts the real last frame PNG of a generated shot and assigns it as the next shot start frame', async () => {
+    await saveProviderSettings(localProviderSettings());
+    const sourceShot = shots[0];
+    const targetShot = shots[1];
+
+    const genRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/shots/${sourceShot.id}/generate-video`,
+      { headers: directorHeaders, body: {} },
+    );
+    expect(genRes.status, JSON.stringify(genRes.body)).toBe(200);
+    expect(genRes.body.videoUrl).toMatch(/^\/media\/.+\.mp4$/);
+
+    const extractRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/shots/${sourceShot.id}/extract-last-frame`,
+      { headers: directorHeaders, body: { targetShotId: targetShot.id } },
+    );
+    expect(extractRes.status, JSON.stringify(extractRes.body)).toBe(200);
+    expect(extractRes.body.sourceShotId).toBe(sourceShot.id);
+    expect(extractRes.body.imageUrl).toMatch(/^\/media\/.+\.png$/);
+    expect(extractRes.body.shot.id).toBe(targetShot.id);
+    expect(extractRes.body.shot.startFrameUrl).toBe(extractRes.body.imageUrl);
+    expect(extractRes.body.revision).toBeGreaterThan(0);
+    expect(
+      extractRes.body.shot.mediaHistory.some(
+        (take: any) =>
+          take.kind === 'start_frame' &&
+          take.url === extractRes.body.imageUrl &&
+          take.engine === 'extract_last_frame',
+      ),
+    ).toBe(true);
+
+    const pngPath = mediaFilePath(t, extractRes.body.imageUrl);
+    expect(existsSync(pngPath)).toBe(true);
+    const info = inspectPng(readFileSync(pngPath), 'extracted last frame');
+    expect({ width: info.width, height: info.height }).toEqual({ width: 1080, height: 1920 });
+
+    const persisted = await api<any>(t.baseUrl, 'GET', `/api/projects/${projectId}`);
+    const updatedTarget = persisted.body.shots.find((shot: any) => shot.id === targetShot.id);
+    expect(updatedTarget.startFrameUrl).toBe(extractRes.body.imageUrl);
+  });
+
+  it('returns accurate dry-run previews for shots and assets without calling external AI', async () => {
+    const mock = await startMockServer((_req, res) => {
+      jsonResponse(res, 500, { error: 'dry-run must not call provider' });
+    });
+    try {
+      await saveProviderSettings(
+        mockProviderSettings(mock.url, 'hybrid', { imageModel: 'gpt-image-1', videoModel: 'sora-2' }),
+      );
+      const character = assets.find((asset: any) => asset.type === 'character') ?? assets[0];
+      const stagedShot =
+        shots.find((shot: any) => shot.boundAssetIds.includes(character.id)) ?? shots[0];
+      const scene = scenes.find((item: any) => item.id === stagedShot.sceneId);
+
+      const scenePatch = await api<any>(t.baseUrl, 'PATCH', `/api/scenes/${scene.id}`, {
+        headers: directorHeaders,
+        body: {
+          staging: {
+            blockingText: '开场站位：林晚位于画面左侧（25%, 68%），面向镜头。',
+            placements: [
+              {
+                assetId: character.id,
+                name: character.name,
+                kind: 'character',
+                x: 25,
+                y: 68,
+                facing: 'S',
+                posture: 'standing',
+              },
+            ],
+          },
+        },
+      });
+      expect(scenePatch.status).toBe(200);
+      const assetPatch = await api<any>(t.baseUrl, 'PATCH', `/api/assets/${character.id}`, {
+        headers: directorHeaders,
+        body: {
+          lockPhrase: '林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠',
+          referenceViews: [
+            { kind: 'front_anchor', label: '正面主视图', imageUrl: '/media/mock-ref-front.png' },
+          ],
+        },
+      });
+      expect(assetPatch.status).toBe(200);
+      const shotPatch = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${stagedShot.id}`, {
+        headers: directorHeaders,
+        body: {
+          motionPrompt: '林晚缓缓转身，雨滴从黑伞边缘滑落。',
+          groupId: 'GROUP-01',
+        },
+      });
+      expect(shotPatch.status).toBe(200);
+
+      const videoPreviewRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/episodes/${episodeId}/batch-preview`,
+        {
+          headers: directorHeaders,
+          body: { target: 'video', shotIds: [stagedShot.id], onlyMissing: false },
+        },
+      );
+      expect(videoPreviewRes.status, JSON.stringify(videoPreviewRes.body)).toBe(200);
+      const preview = videoPreviewRes.body.preview;
+      expect(preview).toMatchObject({
+        kind: 'shots',
+        target: 'video',
+        engineMode: 'hybrid',
+        providerEnabled: true,
+        model: 'sora-2',
+        totalCount: 1,
+        estimatedUnits: 1,
+      });
+      expect(preview.items).toHaveLength(1);
+      const item = preview.items[0];
+      expect(item.shotId).toBe(stagedShot.id);
+      expect(item.promptPreview).toBe(item.videoMotionPrompt);
+      expect(item.generationPrompt.length).toBeGreaterThan(20);
+      expect(item.videoMotionPrompt).toContain('林晚缓缓转身');
+      expect(item.videoMotionPrompt).toContain('林晚位于画面左侧');
+      expect(item.videoMotionPrompt).toContain('左眼角泪痣');
+      expect(item.lockPhrases).toContain('林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠');
+      expect(item.referenceImages).toContain(character.referenceImageUrl);
+      expect(item.referenceImages).toContain('/media/mock-ref-front.png');
+      expect(item.model).toBe('sora-2');
+      expect(item.alreadyHasMedia).toBe(false);
+      expect(item.estimatedUnits).toBe(1);
+      expect(preview.estimatedNote).toContain('Dry-run');
+
+      const missingFramePreviewRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/episodes/${episodeId}/batch-preview`,
+        {
+          headers: directorHeaders,
+          body: { target: 'start_frame', onlyMissing: true },
+        },
+      );
+      expect(missingFramePreviewRes.status).toBe(200);
+      expect(missingFramePreviewRes.body.preview.totalCount).toBe(0);
+      expect(missingFramePreviewRes.body.preview.estimatedUnits).toBe(0);
+
+      const assetPreviewRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/projects/${projectId}/assets/batch-preview`,
+        {
+          headers: directorHeaders,
+          body: { assetIds: [character.id], onlyMissing: false },
+        },
+      );
+      expect(assetPreviewRes.status, JSON.stringify(assetPreviewRes.body)).toBe(200);
+      const assetPreview = assetPreviewRes.body.preview;
+      expect(assetPreview).toMatchObject({
+        kind: 'assets',
+        engineMode: 'hybrid',
+        providerEnabled: true,
+        model: 'gpt-image-1',
+        totalCount: 1,
+        estimatedUnits: 1,
+      });
+      expect(assetPreview.items[0].assetId).toBe(character.id);
+      expect(assetPreview.items[0].promptPreview).toContain(character.name);
+      expect(assetPreview.items[0].referenceImages).toEqual([character.referenceImageUrl]);
+      expect(assetPreview.items[0].alreadyHasMedia).toBe(true);
+
+      const missingAssetRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/projects/${projectId}/assets/batch-preview`,
+        { headers: directorHeaders, body: { onlyMissing: true } },
+      );
+      expect(missingAssetRes.status).toBe(200);
+      expect(missingAssetRes.body.preview.totalCount).toBe(0);
+      expect(mock.requests.length).toBe(0);
+    } finally {
+      await mock.close();
+      await saveProviderSettings(localProviderSettings());
+    }
+  });
+
+  it('exports a production pack as JSON manifest and downloadable Markdown delivery handbook', async () => {
+    const character = assets.find((asset: any) => asset.type === 'character') ?? assets[0];
+    const stagedShot =
+      shots.find((shot: any) => shot.boundAssetIds.includes(character.id)) ?? shots[0];
+    const scene = scenes.find((item: any) => item.id === stagedShot.sceneId);
+
+    await api<any>(t.baseUrl, 'PATCH', `/api/scenes/${scene.id}`, {
+      headers: directorHeaders,
+      body: {
+        staging: {
+          blockingText: '开场站位：林晚位于画面左侧（25%, 68%），面向镜头。',
+          placements: [],
+        },
+      },
+    });
+    await api<any>(t.baseUrl, 'PATCH', `/api/assets/${character.id}`, {
+      headers: directorHeaders,
+      body: {
+        lockPhrase: '林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠',
+        referenceViews: [
+          { kind: 'front_anchor', label: '正面主视图', imageUrl: '/media/ref-front.png' },
+        ],
+      },
+    });
+    const patch = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${stagedShot.id}`, {
+      headers: directorHeaders,
+      body: {
+        motionPrompt: '林晚缓缓转身，雨滴从黑伞边缘滑落。',
+        groupId: 'GROUP-01',
+        trimStartSec: 0.4,
+        trimEndSec: 2.2,
+        dialogue: '尾帧衔接测试台词：雨停之前，把记忆还给我。',
+      },
+    });
+    expect(patch.status).toBe(200);
+
+    const jsonRes = await api<any>(
+      t.baseUrl,
+      'GET',
+      `/api/episodes/${episodeId}/export/production-pack?format=json`,
+    );
+    expect(jsonRes.status, JSON.stringify(jsonRes.body)).toBe(200);
+    expect(jsonRes.headers.get('content-type')).toContain('application/json');
+    const manifest = jsonRes.body.manifest;
+    expect(manifest).toBeTruthy();
+    expect(jsonRes.body.shots).toHaveLength(shots.length);
+    expect(manifest.summary.shotCount).toBe(shots.length);
+    expect(manifest.style.aspectRatio).toBe('9:16');
+    expect(manifest.lockPhrases).toContain('林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠');
+    const packShot = manifest.shots.find((item: any) => item.shotId === stagedShot.id);
+    expect(packShot).toBeTruthy();
+    expect(packShot.groupId).toBe('GROUP-01');
+    expect(packShot.generationPrompt.length).toBeGreaterThan(30);
+    expect(packShot.generationPrompt).not.toBe(packShot.videoMotionPrompt);
+    expect(packShot.videoMotionPrompt).toContain('林晚缓缓转身');
+    expect(packShot.videoMotionPrompt).toContain('林晚位于画面左侧');
+    expect(packShot.sceneBlocking).toContain('林晚位于画面左侧');
+    expect(packShot.lockPhrases).toContain('林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠');
+    expect(packShot.referenceImageUrls).toContain(character.referenceImageUrl);
+    expect(packShot.referenceImageUrls).toContain('/media/ref-front.png');
+    expect(packShot.referenceOrder.length).toBeGreaterThanOrEqual(2);
+    expect(packShot.referenceOrder[0].order).toBe(1);
+    expect(packShot.referenceOrder[0].role.length).toBeGreaterThan(0);
+    expect(packShot.trimStartSec).toBe(0.4);
+    expect(packShot.trimEndSec).toBe(2.2);
+    expect(packShot.effectiveDurationSec).toBeCloseTo(1.8, 1);
+
+    const group = manifest.groups.find((item: any) => item.groupId === 'GROUP-01');
+    expect(group).toBeTruthy();
+    expect(group.shotIds).toContain(stagedShot.id);
+    expect(group.videoMotionPrompt).toContain('林晚缓缓转身');
+
+    expect(manifest.voiceoverScript.some((line: any) => line.text.includes('尾帧衔接测试台词'))).toBe(
+      true,
+    );
+    expect(manifest.editParams.audioLoudnorm).toBe('loudnorm=I=-16:TP=-1.5:LRA=11');
+    expect(
+      manifest.editParams.trims.some(
+        (trim: any) => trim.shotId === stagedShot.id && trim.trimStartSec === 0.4 && trim.trimEndSec === 2.2,
+      ),
+    ).toBe(true);
+
+    const mdRes = await api<any>(
+      t.baseUrl,
+      'GET',
+      `/api/episodes/${episodeId}/export/production-pack`,
+    );
+    expect(mdRes.status).toBe(200);
+    expect(mdRes.headers.get('content-type')).toContain('text/markdown');
+    expect(mdRes.headers.get('content-disposition')).toContain('attachment');
+    expect(mdRes.headers.get('content-disposition')).toContain('.md');
+    const md = mdRes.text;
+    expect(md).toContain('## 3. 逐镜投产卡');
+    expect(md).toContain('首帧静态提示词');
+    expect(md).toContain('视频动态提示词');
+    expect(md).toContain('挂图顺序表');
+    expect(md).toContain('林晚缓缓转身，雨滴从黑伞边缘滑落。');
+    expect(md).toContain('林晚·连戏锁：左眼角泪痣、黑色短发与银色耳坠');
+    expect(md).toContain('林晚位于画面左侧');
+    expect(md).toContain('### GROUP-01');
+    expect(md).toContain('## 4. GROUP 多镜合生分组汇总表');
+    expect(md).toContain('## 5. 台词配音本');
+    expect(md).toContain('尾帧衔接测试台词');
+    expect(md).toContain('loudnorm=I=-16:TP=-1.5:LRA=11');
+  });
+
+  it('exports an MP4 with trimmed shot in/out points and -16 LUFS loudness normalization', async () => {
+    await saveProviderSettings(localProviderSettings());
+    for (const shot of shots) {
+      const patch = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${shot.id}`, {
+        headers: directorHeaders,
+        body: { durationSec: 1, trimStartSec: 0.2, trimEndSec: 0.7 },
+      });
+      expect(patch.status).toBe(200);
+    }
+    // Generate a real video for the first shot so existing-video trimming runs.
+    const genRes = await api<any>(t.baseUrl, 'POST', `/api/shots/${shots[0].id}/generate-video`, {
+      headers: directorHeaders,
+      body: {},
+    });
+    expect(genRes.status).toBe(200);
+
+    const exportRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/episodes/${episodeId}/export/mp4`,
+      {
+        headers: directorHeaders,
+        body: {
+          resolution: '720p',
+          fps: 30,
+          burnSubtitles: false,
+          includeBgm: false,
+          audioOverflow: 'trim',
+          normalizeLoudness: true,
+        },
+      },
+    );
+    expect(exportRes.status).toBe(202);
+    const job = await waitForJob(exportRes.body.job.id);
+    expect(job.status, job.error).toBe('completed');
+    expect(job.outputUrl).toMatch(/^\/media\/.+\.mp4$/);
+    expect(job.stage).toContain('成片导出完成');
+
+    const outputPath = mediaFilePath(t, job.outputUrl);
+    const probe = probeMedia(outputPath);
+    const videoStream = probe.streams.find((stream: any) => stream.codec_type === 'video');
+    const audioStream = probe.streams.find((stream: any) => stream.codec_type === 'audio');
+    expect(videoStream.codec_name).toBe('h264');
+    expect(videoStream.width).toBe(720);
+    expect(videoStream.height).toBe(1280);
+    expect(audioStream).toBeTruthy();
+    expect(audioStream.codec_name).toBe('aac');
+    const probedDuration = Number(probe.format.duration);
+    const expectedDuration = shots.length * 0.5;
+    expect(probedDuration).toBeGreaterThan(expectedDuration - 0.6);
+    expect(probedDuration).toBeLessThan(expectedDuration + 0.8);
+    expect(probedDuration).toBeLessThan(shots.length * 1.0);
+  });
+
+  it('serves six platform provider presets and persists/deletes agent prompt overrides', async () => {
+    const presetsRes = await api<any>(t.baseUrl, 'GET', '/api/settings/presets');
+    expect(presetsRes.status).toBe(200);
+    expect(presetsRes.body.presets).toHaveLength(6);
+    expect(presetsRes.body.presets.map((preset: any) => preset.id)).toEqual([
+      'openai',
+      'jimeng_seedance',
+      'minimax_h3',
+      'bailian_wan',
+      'kling',
+      'comfyui',
+    ]);
+    for (const preset of presetsRes.body.presets) {
+      expect(preset.name).toBeTruthy();
+      expect(preset.docsHint).toBeTruthy();
+    }
+
+    const base = localProviderSettings();
+    const saveRes = await api<any>(t.baseUrl, 'PUT', '/api/settings/providers', {
+      headers: directorHeaders,
+      body: {
+        ...base,
+        agentPrompts: {
+          outline_architect: '自定义大纲提示词：先列三幕冲突。',
+          script_writer: '自定义剧本提示词：台词更克制。',
+        },
+      },
+    });
+    expect(saveRes.status, JSON.stringify(saveRes.body)).toBe(200);
+    expect(saveRes.body.agentPrompts).toEqual({
+      outline_architect: '自定义大纲提示词：先列三幕冲突。',
+      script_writer: '自定义剧本提示词：台词更克制。',
+    });
+
+    const readRes = await api<any>(t.baseUrl, 'GET', '/api/settings/providers');
+    expect(readRes.body.agentPrompts).toEqual({
+      outline_architect: '自定义大纲提示词：先列三幕冲突。',
+      script_writer: '自定义剧本提示词：台词更克制。',
+    });
+
+    // Empty string removes that role override and restores the default prompt.
+    const updateRes = await api<any>(t.baseUrl, 'PUT', '/api/settings/providers', {
+      headers: directorHeaders,
+      body: {
+        ...base,
+        agentPrompts: {
+          outline_architect: '   ',
+          script_writer: '更新后的剧本提示词。',
+        },
+      },
+    });
+    expect(updateRes.status).toBe(200);
+    expect(updateRes.body.agentPrompts).toEqual({ script_writer: '更新后的剧本提示词。' });
+
+    // Omitting agentPrompts preserves existing overrides.
+    const preserveRes = await api<any>(t.baseUrl, 'PUT', '/api/settings/providers', {
+      headers: directorHeaders,
+      body: base,
+    });
+    expect(preserveRes.status).toBe(200);
+    expect(preserveRes.body.agentPrompts).toEqual({ script_writer: '更新后的剧本提示词。' });
+
+    // Clearing all overrides removes the field entirely.
+    const clearRes = await api<any>(t.baseUrl, 'PUT', '/api/settings/providers', {
+      headers: directorHeaders,
+      body: { ...base, agentPrompts: { script_writer: '' } },
+    });
+    expect(clearRes.status).toBe(200);
+    expect(clearRes.body.agentPrompts).toBeUndefined();
+  });
+
+  it('records failed batch items and retries only the failed shots via retry-failed', async () => {
+    await saveProviderSettings(localProviderSettings());
+    const [shotA, shotB] = shots;
+    await api<any>(t.baseUrl, 'PATCH', `/api/shots/${shotA.id}`, {
+      headers: directorHeaders,
+      body: { dialogue: '' },
+    });
+    await api<any>(t.baseUrl, 'PATCH', `/api/shots/${shotB.id}`, {
+      headers: directorHeaders,
+      body: { dialogue: '只有这一句可以正常配音。' },
+    });
+
+    const batchRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/episodes/${episodeId}/batch-generate`,
+      {
+        headers: directorHeaders,
+        body: { target: 'audio', shotIds: [shotA.id, shotB.id], onlyMissing: false },
+      },
+    );
+    expect(batchRes.status, JSON.stringify(batchRes.body)).toBe(202);
+    const originalJobId = batchRes.body.job.id;
+    const originalJob = await waitForJob(originalJobId);
+    expect(originalJob.status).toBe('completed');
+    expect(originalJob.failedItemIds).toEqual([shotA.id]);
+    expect(originalJob.error).toContain('没有台词');
+
+    const jobRes = await api<any>(t.baseUrl, 'GET', `/api/jobs/${originalJobId}`);
+    expect(jobRes.body.job.failedItemIds).toEqual([shotA.id]);
+    const episodeJobsRes = await api<any>(
+      t.baseUrl,
+      'GET',
+      `/api/episodes/${episodeId}/jobs`,
+    );
+    const listed = episodeJobsRes.body.jobs.find((job: any) => job.id === originalJobId);
+    expect(listed.failedItemIds).toEqual([shotA.id]);
+
+    const afterBatch = (await api<any>(t.baseUrl, 'GET', `/api/projects/${projectId}`)).body;
+    const shotBAfterBatch = afterBatch.shots.find((shot: any) => shot.id === shotB.id);
+    expect(shotBAfterBatch.audioUrl).toBeTruthy();
+    const shotAAfterBatch = afterBatch.shots.find((shot: any) => shot.id === shotA.id);
+    expect(shotAAfterBatch.audioUrl ?? '').toBe('');
+
+    const patchA = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${shotA.id}`, {
+      headers: directorHeaders,
+      body: { dialogue: '补录台词：断点续跑只重跑失败项。' },
+    });
+    expect(patchA.status).toBe(200);
+
+    const retryRes = await api<any>(t.baseUrl, 'POST', `/api/jobs/${originalJobId}/retry-failed`, {
+      headers: directorHeaders,
+      body: {},
+    });
+    expect(retryRes.status, JSON.stringify(retryRes.body)).toBe(202);
+    expect(retryRes.body.job.id).not.toBe(originalJobId);
+    expect(retryRes.body.job).toMatchObject({
+      type: 'batch_audio',
+      totalItems: 1,
+    });
+    const retryJob = await waitForJob(retryRes.body.job.id);
+    expect(retryJob.status, retryJob.error).toBe('completed');
+    expect(retryJob.completedItems).toBe(1);
+    expect(retryJob.failedItemIds ?? []).toEqual([]);
+
+    const afterRetry = (await api<any>(t.baseUrl, 'GET', `/api/projects/${projectId}`)).body;
+    const shotAAfterRetry = afterRetry.shots.find((shot: any) => shot.id === shotA.id);
+    expect(shotAAfterRetry.audioUrl).toBeTruthy();
+    expect(
+      shotAAfterRetry.mediaHistory.some(
+        (take: any) => take.kind === 'audio' && take.url === shotAAfterRetry.audioUrl,
+      ),
+    ).toBe(true);
+    const shotBAfterRetry = afterRetry.shots.find((shot: any) => shot.id === shotB.id);
+    expect(shotBAfterRetry.audioUrl).toBe(shotBAfterBatch.audioUrl);
+
+    const noFailedRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/jobs/${retryRes.body.job.id}/retry-failed`,
+      { headers: directorHeaders, body: {} },
+    );
+    expect(noFailedRes.status).toBe(400);
+    expect(noFailedRes.body.error?.code ?? noFailedRes.body.code).toBe('NO_FAILED_ITEMS');
   });
 });

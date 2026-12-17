@@ -85,24 +85,38 @@ function mimeForReferencePath(filePath: string): string {
 export function collectReferenceImageBuffers(
   boundAssets: Asset[],
   media?: MediaPathResolver | null,
+  referenceImageUrls?: string[],
 ): ReferenceImageInput[] {
   if (!media) return [];
   const refs: ReferenceImageInput[] = [];
-  for (const asset of boundAssets) {
-    if (!asset.referenceImageUrl) continue;
-    const localPath = media.localPathFromUrl(asset.referenceImageUrl);
-    if (!localPath) continue;
+  const seenPaths = new Set<string>();
+  const pushLocal = (url: string, filenameHint: string): void => {
+    const localPath = media.localPathFromUrl(url);
+    if (!localPath || seenPaths.has(localPath)) return;
+    seenPaths.add(localPath);
     try {
       const buffer = readFileSync(localPath);
-      if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) continue;
+      if (buffer.length === 0 || buffer.length > 12 * 1024 * 1024) return;
+      const ext = path.extname(localPath).toLowerCase();
       refs.push({
         buffer,
         mimeType: mimeForReferencePath(localPath),
-        filename: `${asset.name.replace(/[^a-zA-Z0-9_-]/g, '_') || 'reference'}${path.extname(localPath).toLowerCase() || '.png'}`,
+        filename: `${filenameHint.replace(/[^a-zA-Z0-9_-]/g, '_') || 'reference'}${ext || '.png'}`,
       });
     } catch {
       // Ignore unreadable reference files; generation can proceed without them.
     }
+  };
+  if (referenceImageUrls && referenceImageUrls.length > 0) {
+    for (const url of referenceImageUrls) {
+      if (!url) continue;
+      pushLocal(url, `ref_${refs.length + 1}`);
+    }
+    if (refs.length > 0) return refs;
+  }
+  for (const asset of boundAssets) {
+    if (!asset.referenceImageUrl) continue;
+    pushLocal(asset.referenceImageUrl, asset.name);
   }
   return refs;
 }
@@ -124,20 +138,25 @@ export async function produceShotFrame(
   media?: MediaPathResolver | null,
 ): Promise<ProducedShotFrame> {
   const boundAssets = resolveBoundAssetsForShot(store, shot);
+  const scene = shot.sceneId ? store.getScene(shot.sceneId) : undefined;
   const compiledPrompt = compileShotPrompt({
     project,
     shot,
     boundAssets,
+    scene,
     frameTarget: frame,
     strictBoundIds: true,
   });
-  const scene = shot.sceneId ? store.getScene(shot.sceneId) : undefined;
   const settings = store.getSettings();
 
   let fallbackReason: string | undefined;
   if (settings.mode === 'hybrid' && settings.image.enabled) {
     try {
-      const referenceImageBuffers = collectReferenceImageBuffers(boundAssets, media);
+      const referenceImageBuffers = collectReferenceImageBuffers(
+        boundAssets,
+        media,
+        compiledPrompt.referenceImageUrls,
+      );
       const remote = await generateImageWithProvider(settings, compiledPrompt.generationPrompt, {
         aspectRatio: project.aspectRatio,
         negativePrompt: compiledPrompt.negativePrompt,
@@ -206,6 +225,19 @@ export function assetCardAspectRatio(asset: Asset): '3:4' | '16:9' {
   return asset.type === 'scene' ? '16:9' : '3:4';
 }
 
+export function buildAssetCardPrompt(project: Project, asset: Asset): string {
+  return [
+    `Cinematic ${asset.type} concept art card for an original short drama titled "${project.title}".`,
+    `Visual style: ${project.visualStyle}. Subject name: ${asset.name}.`,
+    asset.summary ? `Summary: ${asset.summary}.` : '',
+    asset.appearancePrompt ? `Appearance: ${asset.appearancePrompt}.` : '',
+    asset.wardrobes.length > 0 ? `Wardrobe: ${asset.wardrobes.map((w) => `${w.name} ${w.description}`).join('; ')}.` : '',
+    `Consistency seed: ${asset.consistencySeed}. High detail, dramatic lighting, no text watermark.`,
+  ]
+    .filter(Boolean)
+    .join(' ');
+}
+
 export async function produceAssetCardImage(
   store: StudioStore,
   project: Project,
@@ -215,16 +247,7 @@ export async function produceAssetCardImage(
   const aspectRatio = assetCardAspectRatio(asset);
   let fallbackReason: string | undefined;
   if (settings.mode === 'hybrid' && settings.image.enabled) {
-    const prompt = [
-      `Cinematic ${asset.type} concept art card for an original short drama titled "${project.title}".`,
-      `Visual style: ${project.visualStyle}. Subject name: ${asset.name}.`,
-      asset.summary ? `Summary: ${asset.summary}.` : '',
-      asset.appearancePrompt ? `Appearance: ${asset.appearancePrompt}.` : '',
-      asset.wardrobes.length > 0 ? `Wardrobe: ${asset.wardrobes.map((w) => `${w.name} ${w.description}`).join('; ')}.` : '',
-      `Consistency seed: ${asset.consistencySeed}. High detail, dramatic lighting, no text watermark.`,
-    ]
-      .filter(Boolean)
-      .join(' ');
+    const prompt = buildAssetCardPrompt(project, asset);
     try {
       const remote = await generateImageWithProvider(settings, prompt, {
         aspectRatio,
@@ -272,6 +295,8 @@ export interface ProduceShotVideoOptions {
   media?: MediaPathResolver | null;
   ffmpegAvailable: boolean;
   startFrameBuffer: Buffer;
+  /** Additional reference image URLs / data URLs forwarded to the video provider. */
+  referenceImageUrls?: string[];
   signal?: AbortSignal;
   onProgress?: (progress: number, stage: string) => void;
 }
@@ -303,10 +328,12 @@ export async function produceShotVideo(
 ): Promise<ProducedShotVideo> {
   const settings = store.getSettings();
   const boundAssets = resolveBoundAssetsForShot(store, shot);
+  const scene = shot.sceneId ? store.getScene(shot.sceneId) : undefined;
   const compiledPrompt = compileShotPrompt({
     project,
     shot,
     boundAssets,
+    scene,
     frameTarget: 'start',
     strictBoundIds: true,
   });
@@ -321,16 +348,42 @@ export async function produceShotVideo(
           endFrameDataUrl = imageDataUrl(readFileSync(localEnd));
         }
       }
+      const referenceImages: string[] = [];
+      const candidateUrls = [
+        ...(options.referenceImageUrls ?? []),
+        ...compiledPrompt.referenceImageUrls,
+      ];
+      for (const url of candidateUrls) {
+        if (!url || referenceImages.length >= 8) continue;
+        if (/^data:image\//i.test(url)) {
+          if (!referenceImages.includes(url)) referenceImages.push(url);
+          continue;
+        }
+        if (/^https?:\/\//i.test(url)) {
+          if (!referenceImages.includes(url)) referenceImages.push(url);
+          continue;
+        }
+        const localPath = options.media?.localPathFromUrl(url);
+        if (localPath && pathExists(localPath)) {
+          try {
+            const dataUrl = imageDataUrl(readFileSync(localPath));
+            if (!referenceImages.includes(dataUrl)) referenceImages.push(dataUrl);
+          } catch {
+            // Skip unreadable reference files.
+          }
+        }
+      }
       const remote = await generateVideoWithProvider(
         settings,
         {
-          prompt: compiledPrompt.generationPrompt,
+          prompt: compiledPrompt.videoMotionPrompt || compiledPrompt.generationPrompt,
           durationSec: shot.durationSec,
           aspectRatio: project.aspectRatio,
           cameraMove: shot.cameraMove,
           seed: compiledPrompt.numericSeed,
           startFrameDataUrl: imageDataUrl(options.startFrameBuffer),
           ...(endFrameDataUrl ? { endFrameDataUrl } : {}),
+          ...(referenceImages.length > 0 ? { referenceImages } : {}),
         },
         {
           asyncMode: settings.video.asyncMode,
