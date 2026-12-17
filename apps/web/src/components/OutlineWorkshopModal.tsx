@@ -174,40 +174,25 @@ export default function OutlineWorkshopModal({ open, onClose }: OutlineWorkshopM
       });
       await refreshBundle();
       const refreshed = useStudioStore.getState().bundle;
+      const resultEpisode = (result as { episode?: Episode }).episode ?? null;
       let matchedEpisode: Episode | null =
         refreshed?.episodes.find(
           (item) => item.episodeNumber === result.episodeNumber,
-        ) ?? null;
+        ) ?? resultEpisode;
       if (!autoBreakdown) {
-        const scriptTextOf = (episode: Episode | null): string => {
-          const value = (episode as (Episode & { scriptText?: unknown }) | null)?.scriptText;
-          return typeof value === 'string' ? value.trim() : '';
-        };
         if (!matchedEpisode) {
-          const created = await createEpisode({
+          matchedEpisode = await createEpisode({
             title: result.title || `第 ${result.episodeNumber} 集`,
             episodeNumber: result.episodeNumber,
-            synopsis: '',
-            scriptText: result.scriptText,
-          } as Parameters<typeof createEpisode>[0] & { scriptText: string });
-          if (created) {
-            const updated = await updateEpisode(
-              created.id,
-              {
-                title: created.title || result.title || `第 ${result.episodeNumber} 集`,
-                scriptText: result.scriptText,
-              } as Parameters<typeof updateEpisode>[1] & { scriptText: string },
-              { silent: true },
-            );
-            matchedEpisode = updated ?? created;
-          }
-        } else if (!scriptTextOf(matchedEpisode)) {
+            synopsis: result.scriptText,
+          });
+        } else if (!matchedEpisode.synopsis?.trim()) {
           const updated = await updateEpisode(
             matchedEpisode.id,
             {
               title: matchedEpisode.title || result.title || `第 ${result.episodeNumber} 集`,
-              scriptText: result.scriptText,
-            } as Parameters<typeof updateEpisode>[1] & { scriptText: string },
+              synopsis: result.scriptText,
+            },
             { silent: true },
           );
           if (updated) matchedEpisode = updated;
