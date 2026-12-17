@@ -1,6 +1,5 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, unlinkSync } from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { Router } from 'express';
 import multer from 'multer';
@@ -37,7 +36,7 @@ function assertEpisodeInProject(ctx: RouteContext, projectId: string, episodeId:
 
 export function createCrewRouter(ctx: RouteContext): Router {
   const router = Router();
-  const uploadDir = path.join(os.tmpdir(), 'drama-mesh-benchmark-uploads');
+  const uploadDir = path.join(path.dirname(ctx.media.dir), 'tmp');
   const upload = multer({
     storage: multer.diskStorage({
       destination: (_req, _file, cb) => {
@@ -117,6 +116,8 @@ export function createCrewRouter(ctx: RouteContext): Router {
       if (req.is('multipart/form-data')) {
         upload.single('file')(req, res, (error: unknown) => {
           if (error) {
+            const uploaded = (req as typeof req & { file?: UploadedFileLike }).file;
+            unlinkSafe(uploaded?.path);
             next(error);
             return;
           }

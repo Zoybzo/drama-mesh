@@ -1473,6 +1473,73 @@ describe('Wave 4 shared domain contracts & schemas', () => {
         agentPrompts: { storyboard_director: 'x'.repeat(8001) },
       }).success,
     ).toBe(false);
+    // Unknown roles are rejected, while empty strings remain valid to clear an override.
+    expect(
+      providerSettingsInputSchema.safeParse({
+        llm: {},
+        image: {},
+        video: {},
+        tts: {},
+        agentPrompts: { unknown_role: 'custom prompt' },
+      }).success,
+    ).toBe(false);
+    expect(
+      providerSettingsInputSchema.safeParse({
+        llm: {},
+        image: {},
+        video: {},
+        tts: {},
+        agentPrompts: { storyboard_director: '' },
+      }).success,
+    ).toBe(true);
+  });
+
+  it('rejects empty updates and invalid shot trim ranges', () => {
+    expect(updateShotSchema.safeParse({}).success).toBe(false);
+    expect(updateShotSchema.safeParse({ title: undefined }).success).toBe(false);
+    expect(updateShotSchema.safeParse({ title: '   ' }).success).toBe(false);
+    expect(updateShotSchema.safeParse({ trimStartSec: undefined }).success).toBe(false);
+    expect(updateShotSchema.safeParse({ transition: 'fade' }).success).toBe(true);
+
+    expect(
+      createShotSchema.safeParse({
+        title: '镜头',
+        trimStartSec: 2,
+        trimEndSec: 1,
+      }).success,
+    ).toBe(false);
+    expect(
+      createShotSchema.safeParse({
+        title: '镜头',
+        trimStartSec: 2,
+        trimEndSec: 2,
+      }).success,
+    ).toBe(false);
+    expect(
+      createShotSchema.safeParse({
+        title: '镜头',
+        trimStartSec: 1,
+        trimEndSec: 2,
+      }).success,
+    ).toBe(true);
+    expect(
+      createShotSchema.safeParse({
+        title: '镜头',
+        trimStartSec: 1,
+        trimEndSec: null,
+      }).success,
+    ).toBe(true);
+    expect(
+      updateShotSchema.safeParse({ trimStartSec: 3, trimEndSec: 2 }).success,
+    ).toBe(false);
+    expect(
+      updateShotSchema.safeParse({ trimStartSec: 3, trimEndSec: 3 }).success,
+    ).toBe(false);
+    expect(
+      updateShotSchema.safeParse({ trimStartSec: 1, trimEndSec: 3 }).success,
+    ).toBe(true);
+    expect(updateShotSchema.safeParse({ trimStartSec: 3 }).success).toBe(true);
+    expect(updateShotSchema.safeParse({ trimEndSec: null }).success).toBe(true);
   });
 
   it('validates Wave 4 request schemas and defaults', () => {

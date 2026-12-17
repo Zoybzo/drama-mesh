@@ -22,6 +22,7 @@ import {
   type ProviderSettings,
   type ScriptScene,
   type Shot,
+  type ShotSize,
 } from '@drama-mesh/shared';
 import { newId, nowIso, type Actor } from '../lib/common.js';
 import { StoreError } from '../db/store.js';
@@ -332,7 +333,7 @@ function buildLocalDraft(ctx: LocalPlanContext): LocalDraft {
       : null;
     const sceneId = lastScene?.id ?? null;
     let nextOrder = episodeShots.reduce((max, shot) => Math.max(max, shot.orderIndex + 1), 0);
-    const shotSizes = ['WS', 'MS', 'CU', 'MCU', 'OTS'];
+    const shotSizes: ShotSize[] = ['WS', 'MS', 'CU', 'ECU', 'OTS'];
     for (let i = 0; i < addShotCount; i += 1) {
       const size = shotSizes[i % shotSizes.length] ?? 'MS';
       const title = `补拍镜头 ${i + 1}：${lastScene?.heading ?? episode.title}`;
@@ -716,7 +717,7 @@ export async function planAgentCrewRun(
     applyImmediately: input.applyImmediately ?? false,
   };
   const episode = resolveTargetEpisode(bundle, normalizedInput.episodeId, normalizedInput.instruction);
-  if (llmReady(settings)) {
+  if (settings.mode === 'hybrid' && llmReady(settings)) {
     try {
       const plan = await buildLlmPlan(bundle, normalizedInput, settings, episode);
       return plan;
@@ -912,6 +913,19 @@ export function applyAgentCrewOperations(
   });
 
   for (const event of pendingEvents) {
+    if (event.eventType === 'project:updated') {
+      const preBumped = ctx.store.bumpRevision(projectId) ?? 0;
+      const fresh = ctx.store.getProject(projectId);
+      publishProjectEvent(
+        ctx,
+        projectId,
+        'project:updated',
+        { project: fresh ?? event.payload.project },
+        actor,
+        preBumped,
+      );
+      continue;
+    }
     publishProjectEvent(ctx, projectId, event.eventType, event.payload, actor);
   }
   const revision = ctx.store.getProject(projectId)?.revision ?? 0;

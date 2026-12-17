@@ -251,7 +251,7 @@ export async function seedIfEmpty(store: StudioStore, media: MediaStore): Promis
       shotSize: 'EWS' as ShotSize,
       cameraMove: 'push_in' as CameraMove,
       durationSec: 3.5,
-      transition: 'fade_in',
+      transition: 'fade',
       visualPrompt:
         '暴雨中的旧城街角，记忆当铺暖黄灯牌在霓虹雨幕中闪烁，镜头缓缓推近玻璃橱窗，雨丝倾斜落下',
       negativePrompt: '过曝，低清晰度，杂乱文字水印',
@@ -340,7 +340,7 @@ export async function seedIfEmpty(store: StudioStore, media: MediaStore): Promis
       shotSize: 'ECU' as ShotSize,
       cameraMove: 'tilt_up' as CameraMove,
       durationSec: 2.8,
-      transition: 'fade_out',
+      transition: 'fade',
       visualPrompt:
         '极特写：林晚的瞳孔中倒映出虹彩晶片的回放画面——雨夜天桥与一把黑伞，虹膜被青色数据光丝环绕',
       negativePrompt: '模糊眼睛，卡通化，无高光',

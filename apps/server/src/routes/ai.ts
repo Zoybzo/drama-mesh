@@ -166,6 +166,7 @@ interface OutlineBreakdownResult {
   createdAssets: Asset[];
   createdShots: Shot[];
   engine: 'llm' | 'local_studio';
+  frameJob?: RenderJob;
   revision: number;
 }
 
@@ -235,8 +236,14 @@ async function applyOutlineBreakdown(
 
     const existingShots = ctx.store.listShotsByEpisode(episode.id);
     const existingScenes = ctx.store.listScenesByEpisode(episode.id);
-    for (const existingShot of existingShots) ctx.store.deleteShot(existingShot.id);
-    for (const existingScene of existingScenes) ctx.store.deleteScene(existingScene.id);
+    for (const existingShot of existingShots) {
+      ctx.hub.evictEntityLock('shot', existingShot.id);
+      ctx.store.deleteShot(existingShot.id);
+    }
+    for (const existingScene of existingScenes) {
+      ctx.hub.evictEntityLock('scene', existingScene.id);
+      ctx.store.deleteScene(existingScene.id);
+    }
 
     for (let index = 0; index < plan.scenes.length; index += 1) {
       const planned = plan.scenes[index]!;
@@ -299,41 +306,60 @@ async function applyOutlineBreakdown(
     }
   });
 
+  const targetEpisode = episode!;
+  let frameJob: RenderJob | null = null;
   let finalShots = createdShots;
-  if (
-    createdShots.length > 0 &&
-    (plan.engine === 'local_studio' || createdShots.length <= 6)
-  ) {
-    finalShots = [];
-    for (let index = 0; index < createdShots.length; index += 1) {
-      const shot = createdShots[index]!;
-      let updated = shot;
-      try {
-        const produced = await produceShotFrame(ctx.store, project, shot, 'start', ctx.media);
-        const saved = ctx.media.saveBuffer(
-          produced.buffer,
-          produced.extension,
-          `frame-start-sh${String(index + 1).padStart(2, '0')}-`,
-        );
-        updated =
-          ctx.store.appendShotMediaTake(
-            shot.id,
-            {
-              kind: 'start_frame',
-              url: saved.url,
-              engine: produced.engine,
-              prompt: produced.compiledPrompt.generationPrompt,
-            },
-            actor.name,
-          ) ?? shot;
-      } catch (error) {
-        console.warn('[ai/generate-episode-script] failed to render start frame:', error);
+  if (createdShots.length > 0) {
+    const shouldRenderSync = plan.engine === 'local_studio' || createdShots.length <= 6;
+    if (shouldRenderSync) {
+      finalShots = [];
+      for (let index = 0; index < createdShots.length; index += 1) {
+        const shot = createdShots[index]!;
+        let updated = shot;
+        try {
+          const produced = await produceShotFrame(ctx.store, project, shot, 'start', ctx.media);
+          const saved = ctx.media.saveBuffer(
+            produced.buffer,
+            produced.extension,
+            `frame-start-sh${String(index + 1).padStart(2, '0')}-`,
+          );
+          updated =
+            ctx.store.appendShotMediaTake(
+              shot.id,
+              {
+                kind: 'start_frame',
+                url: saved.url,
+                engine: produced.engine,
+                prompt: produced.compiledPrompt.generationPrompt,
+              },
+              actor.name,
+            ) ?? shot;
+        } catch (error) {
+          console.warn('[ai/generate-episode-script] failed to render start frame:', error);
+        }
+        finalShots.push(updated);
       }
-      finalShots.push(updated);
+    } else {
+      const job = ctx.store.createJob({
+        projectId: project.id,
+        episodeId: targetEpisode.id,
+        type: 'batch_frames',
+        totalItems: createdShots.length,
+        completedItems: 0,
+      });
+      ctx.hub.broadcastRenderProgress(project.id, job);
+      ctx.exportManager.startBatchShotsJob(
+        job,
+        project,
+        targetEpisode,
+        createdShots,
+        'start_frame',
+        actor,
+      );
+      frameJob = job;
     }
   }
 
-  const targetEpisode = episode!;
   const payload = {
     episode: targetEpisode,
     scenes,
@@ -341,7 +367,12 @@ async function applyOutlineBreakdown(
     createdShots: finalShots,
   };
   const revision = publishProjectEvent(ctx, project.id, 'breakdown:applied', payload, actor);
-  return { ...payload, engine: plan.engine, revision };
+  return {
+    ...payload,
+    engine: plan.engine,
+    ...(frameJob ? { frameJob } : {}),
+    revision,
+  };
 }
 
 export function createAiRouter(ctx: RouteContext): Router {
@@ -448,8 +479,14 @@ export function createAiRouter(ctx: RouteContext): Router {
       const existingScenes = ctx.store.listScenesByEpisode(episode.id);
       if (body.autoCreateShots) {
         // Fresh breakdown replaces the target episode's scenes and shots.
-        for (const existingShot of existingShots) ctx.store.deleteShot(existingShot.id);
-        for (const existingScene of existingScenes) ctx.store.deleteScene(existingScene.id);
+        for (const existingShot of existingShots) {
+          ctx.hub.evictEntityLock('shot', existingShot.id);
+          ctx.store.deleteShot(existingShot.id);
+        }
+        for (const existingScene of existingScenes) {
+          ctx.hub.evictEntityLock('scene', existingScene.id);
+          ctx.store.deleteScene(existingScene.id);
+        }
       }
       const sceneIndexOffset = body.autoCreateShots ? 0 : existingScenes.length;
 
@@ -613,11 +650,14 @@ export function createAiRouter(ctx: RouteContext): Router {
       settings,
     );
     const actor = getActor(req);
-    const project = ctx.store.updateProject(projectId, { outline: result.outline });
-    if (!project) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
-    const revision = publishProjectEvent(ctx, projectId, 'project:updated', { project }, actor);
+    const updated = ctx.store.updateProject(projectId, { outline: result.outline });
+    if (!updated) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    const revision = ctx.store.bumpRevision(projectId) ?? 0;
+    const fresh = ctx.store.getProject(projectId);
+    if (!fresh) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    publishProjectEvent(ctx, projectId, 'project:updated', { project: fresh }, actor, revision);
     res.json({
-      project,
+      project: fresh,
       outline: result.outline,
       engine: result.engine,
       ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
@@ -649,6 +689,8 @@ export function createAiRouter(ctx: RouteContext): Router {
     );
     const actor = getActor(req);
     let breakdown: OutlineBreakdownResult | undefined;
+    let episode: Episode | undefined;
+    let revision: number | undefined;
     if (body.autoBreakdown) {
       breakdown = await applyOutlineBreakdown(
         ctx,
@@ -660,6 +702,42 @@ export function createAiRouter(ctx: RouteContext): Router {
         },
         actor,
       );
+      episode = breakdown.episode;
+      revision = breakdown.revision;
+    } else {
+      const existingEpisodes = ctx.store.listEpisodes(projectId);
+      const existingEpisode =
+        existingEpisodes.find((item) => item.episodeNumber === body.episodeNumber) ?? null;
+      if (existingEpisode) {
+        episode =
+          ctx.store.updateEpisode(existingEpisode.id, {
+            title: result.title,
+            synopsis: result.scriptText,
+          }) ?? undefined;
+        if (!episode) throw new HttpError(500, '剧集更新失败', 'EPISODE_UPDATE_FAILED');
+        revision = publishProjectEvent(
+          ctx,
+          projectId,
+          'episode:updated',
+          { episode },
+          actor,
+        );
+      } else {
+        episode = ctx.store.createEpisode(projectId, {
+          title: result.title,
+          synopsis: result.scriptText,
+          episodeNumber: body.episodeNumber,
+          orderIndex: existingEpisodes.length,
+          bgmVolume: 0.8,
+        });
+        revision = publishProjectEvent(
+          ctx,
+          projectId,
+          'episode:created',
+          { episode },
+          actor,
+        );
+      }
     }
     res.json({
       episodeNumber: result.episodeNumber,
@@ -667,6 +745,7 @@ export function createAiRouter(ctx: RouteContext): Router {
       scriptText: result.scriptText,
       engine: result.engine,
       ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+      ...(episode ? { episode, revision: revision ?? 0 } : {}),
       ...(breakdown ? { breakdown } : {}),
     });
   });
@@ -813,44 +892,54 @@ export function createAiRouter(ctx: RouteContext): Router {
       `asset-${existing.type}-${kind}-`,
     );
     const ts = new Date().toISOString();
-    const baseViews: AssetReferenceView[] = (existing.referenceViews ?? []).map((view) => {
-      if (kind === 'front_anchor' && view.kind !== 'front_anchor') {
-        return { ...view, stale: true };
-      }
-      return { ...view };
+    let newView: AssetReferenceView | undefined;
+    let asset: Asset | undefined;
+    ctx.store.db.transaction(() => {
+      const fresh = ctx.store.getAsset(assetId);
+      if (!fresh) throw new HttpError(404, '资产不存在', 'ASSET_NOT_FOUND');
+      const freshExistingView = (fresh.referenceViews ?? []).find((view) => view.kind === kind);
+      const baseViews: AssetReferenceView[] = (fresh.referenceViews ?? []).map((view) => {
+        if (kind === 'front_anchor' && view.kind !== 'front_anchor') {
+          return { ...view, stale: true };
+        }
+        return { ...view };
+      });
+      newView = {
+        id: freshExistingView?.id ?? existingView?.id ?? newId('view'),
+        kind,
+        label,
+        imageUrl: saved.url,
+        prompt,
+        stale: false,
+        updatedAt: ts,
+      };
+      const existingIndex = baseViews.findIndex((view) => view.kind === kind);
+      if (existingIndex >= 0) baseViews[existingIndex] = newView;
+      else baseViews.push(newView);
+      const updated = ctx.store.updateAsset(
+        assetId,
+        {
+          referenceViews: baseViews,
+          ...(kind === 'front_anchor' ? { referenceImageUrl: saved.url } : {}),
+        },
+        actor.name,
+      );
+      if (!updated) throw new HttpError(404, '资产不存在', 'ASSET_NOT_FOUND');
+      asset = updated;
     });
-    const newView: AssetReferenceView = {
-      id: existingView?.id ?? newId('view'),
-      kind,
-      label,
-      imageUrl: saved.url,
-      prompt,
-      stale: false,
-      updatedAt: ts,
-    };
-    const existingIndex = baseViews.findIndex((view) => view.kind === kind);
-    if (existingIndex >= 0) baseViews[existingIndex] = newView;
-    else baseViews.push(newView);
-    const asset = ctx.store.updateAsset(
-      assetId,
-      {
-        referenceViews: baseViews,
-        ...(kind === 'front_anchor' ? { referenceImageUrl: saved.url } : {}),
-      },
-      actor.name,
-    );
-    if (!asset) throw new HttpError(404, '资产不存在', 'ASSET_NOT_FOUND');
+    if (!asset || !newView) throw new HttpError(404, '资产不存在', 'ASSET_NOT_FOUND');
+    const persistedAsset: Asset = asset;
     const storedView =
-      (asset.referenceViews ?? []).find((view) => view.kind === kind) ?? newView;
+      (persistedAsset.referenceViews ?? []).find((view) => view.kind === kind) ?? newView;
     const revision = publishProjectEvent(
       ctx,
       existing.projectId,
       'asset:updated',
-      { asset },
+      { asset: persistedAsset },
       actor,
     );
     res.json({
-      asset,
+      asset: persistedAsset,
       view: storedView,
       imageUrl: saved.url,
       engine: image.engine,

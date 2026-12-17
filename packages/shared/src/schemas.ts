@@ -69,10 +69,22 @@ const optionalText = z.string().trim();
 const nullableId = z.string().min(1).nullable().optional();
 
 function requireAtLeastOneField<T extends z.ZodRawShape>(schema: z.ZodObject<T>) {
-  return schema.refine((value) => Object.keys(value).length > 0, {
+  return schema.refine((value) => Object.values(value).some((v) => v !== undefined), {
     message: 'At least one field must be provided',
   });
 }
+
+function hasValidTrimRange(value: { trimStartSec?: number | null; trimEndSec?: number | null }): boolean {
+  if (typeof value.trimStartSec === 'number' && typeof value.trimEndSec === 'number') {
+    return value.trimEndSec > value.trimStartSec;
+  }
+  return true;
+}
+
+const trimRangeIssue = {
+  message: 'trimEndSec must be greater than trimStartSec',
+  path: ['trimEndSec'],
+};
 
 /* -------------------------------------------------------------------------- */
 /* Outline Bible                                                               */
@@ -296,8 +308,9 @@ export const updateAssetSchema = requireAtLeastOneField(
 /* Shots                                                                       */
 /* -------------------------------------------------------------------------- */
 
-export const createShotSchema = z.object({
-  sceneId: nullableId,
+export const createShotSchema = z
+  .object({
+    sceneId: nullableId,
   title: nonEmptyText,
   shotSize: shotSizeSchema.default('MS'),
   cameraMove: cameraMoveSchema.default('static'),
@@ -318,10 +331,12 @@ export const createShotSchema = z.object({
   trimEndSec: z.number().min(0).max(120).nullable().optional(),
   canvasX: z.number().finite().nullable().optional(),
   canvasY: z.number().finite().nullable().optional(),
-});
+  })
+  .refine(hasValidTrimRange, trimRangeIssue);
 
 export const updateShotSchema = requireAtLeastOneField(
-  z.object({
+  z
+    .object({
     sceneId: nullableId,
     title: nonEmptyText.optional(),
     shotSize: shotSizeSchema.optional(),
@@ -349,7 +364,8 @@ export const updateShotSchema = requireAtLeastOneField(
     trimEndSec: z.number().min(0).max(120).nullable().optional(),
     canvasX: z.number().finite().nullable().optional(),
     canvasY: z.number().finite().nullable().optional(),
-  }),
+    })
+    .refine(hasValidTrimRange, trimRangeIssue),
 );
 
 export const claimShotSchema = z.object({
@@ -465,7 +481,7 @@ export const providerSettingsInputSchema = z.object({
   image: providerEndpointInputSchema,
   video: videoProviderInputSchema,
   tts: ttsProviderInputSchema,
-  agentPrompts: z.record(z.string(), z.string().max(8000)).optional(),
+  agentPrompts: z.partialRecord(z.enum(AGENT_ROLE_VALUES), z.string().max(8000)).optional(),
 });
 
 /* -------------------------------------------------------------------------- */

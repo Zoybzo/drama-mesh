@@ -2,6 +2,7 @@ import {
   ASSET_TYPE_VALUES,
   CAMERA_MOVE_VALUES,
   SHOT_SIZE_VALUES,
+  TRANSITION_VALUES,
   type Asset,
   type AssetType,
   type CameraMove,
@@ -809,7 +810,7 @@ function makeDialogueShot(
     shotSize,
     cameraMove,
     durationSec,
-    transition: isFirstShotOfEpisode ? 'fade_in' : isLastShotOfEpisode ? 'fade_out' : 'cut',
+    transition: isFirstShotOfEpisode || isLastShotOfEpisode ? 'fade' : 'cut',
     visualPrompt,
     negativePrompt: '低清晰度，肢体畸形，多余手指，过度曝光，杂乱水印',
     dialogue: line.text,
@@ -842,7 +843,7 @@ function planLocalShots(scenes: PlannedScene[]): PlannedShot[] {
         shotSize,
         cameraMove,
         durationSec,
-        transition: isFirstScene ? 'fade_in' : 'cut',
+        transition: isFirstScene ? 'fade' : 'cut',
         visualPrompt: truncate(
           `${scene.heading}。${action || scene.location}。${shotSize === 'EWS' ? '大远景建立环境与人物渺小感' : shotSize === 'WS' ? '全景展示人物与环境关系' : '中景交代人物状态与空间'}，电影级构图、层次光影与环境氛围。`,
           260,
@@ -884,12 +885,12 @@ function planLocalShots(scenes: PlannedScene[]): PlannedShot[] {
 
     // If dialogue-only scene had no action, first dialogue shot is the opening shot.
     if (sceneShots.length > 0) {
-      if (isFirstScene && !sceneShots.some((shot) => shot.transition === 'fade_in')) {
-        sceneShots[0]!.transition = 'fade_in';
+      if (isFirstScene && !sceneShots.some((shot) => shot.transition === 'fade')) {
+        sceneShots[0]!.transition = 'fade';
       }
       if (isLastScene) {
         const lastShot = sceneShots[sceneShots.length - 1]!;
-        if (lastShot.transition === 'cut') lastShot.transition = 'fade_out';
+        if (lastShot.transition === 'cut') lastShot.transition = 'fade';
       }
     }
     shots.push(...sceneShots);
@@ -990,12 +991,19 @@ function normalizeCameraMove(value: unknown, fallback: CameraMove): CameraMove {
   return (CAMERA_MOVE_VALUES as readonly string[]).includes(s) ? (s as CameraMove) : fallback;
 }
 
+function normalizeTransitionValue(value: unknown): string {
+  const raw = asString(value).trim().toLowerCase();
+  if (!raw) return 'cut';
+  if (raw === 'fade_in' || raw === 'fade_out') return 'fade';
+  return (TRANSITION_VALUES as readonly string[]).includes(raw) ? raw : 'cut';
+}
+
 function normalizeLlmPlan(
   raw: unknown,
   existingAssets: Asset[],
 ): { scenes: PlannedScene[]; assets: PlannedAsset[]; shots: PlannedShot[] } | null {
   if (!raw || typeof raw !== 'object') return null;
-  const root = raw as { scenes?: unknown; assets?: unknown };
+  const root = raw as { scenes?: unknown; assets?: unknown; shots?: unknown };
   if (!Array.isArray(root.scenes) || root.scenes.length === 0) return null;
 
   const scenes: PlannedScene[] = [];
@@ -1035,6 +1043,20 @@ function normalizeLlmPlan(
     rawShotsPerScene.push(Array.isArray(s.shots) ? s.shots : []);
   }
   if (scenes.length === 0) return null;
+
+  // Top-level shots (e.g. custom storyboard_director prompts) grouped by sceneIndex.
+  const topShotsPerScene: unknown[][] = scenes.map(() => []);
+  if (Array.isArray(root.shots)) {
+    for (const rawShot of root.shots) {
+      if (!rawShot || typeof rawShot !== 'object') continue;
+      const record = rawShot as Record<string, unknown>;
+      const rawIndex = Number(record.sceneIndex);
+      const sceneIndex = Number.isFinite(rawIndex)
+        ? Math.min(Math.max(Math.trunc(rawIndex), 0), scenes.length - 1)
+        : 0;
+      topShotsPerScene[sceneIndex]!.push(rawShot);
+    }
+  }
 
   // Assets from LLM + auto-completion for scene locations & speakers.
   const existingKeys = new Set(existingAssets.map((asset) => plannedAssetKey(asset.type, asset.name)));
@@ -1136,7 +1158,7 @@ function normalizeLlmPlan(
   const localShots = planLocalShots(scenes);
   const shots: PlannedShot[] = [];
   scenes.forEach((scene, sceneIndex) => {
-    const rawShots = rawShotsPerScene[sceneIndex] ?? [];
+    const rawShots = [...(rawShotsPerScene[sceneIndex] ?? []), ...(topShotsPerScene[sceneIndex] ?? [])];
     const normalized: PlannedShot[] = [];
     for (const rawShot of rawShots.slice(0, 8)) {
       if (!rawShot || typeof rawShot !== 'object') continue;
@@ -1152,7 +1174,7 @@ function normalizeLlmPlan(
         shotSize,
         cameraMove,
         durationSec: clampDuration(sh.durationSec, 3),
-        transition: asString(sh.transition) || 'cut',
+        transition: normalizeTransitionValue(sh.transition),
         visualPrompt:
           asString(sh.visualPrompt) ||
           truncate(`${scene.heading}。${actionSnippet}。${asString(sh.emotion) || '电影氛围'}，${shotSize} 构图，层次光影。`, 260),
@@ -1194,7 +1216,7 @@ const BREAKDOWN_SYSTEM_PROMPT = `你是资深短剧编剧、分镜导演与 AI �
       "hookTag": "开场钩子/转折/悬念（可空）",
       "notes": "导演提示",
       "shots": [
-        { "title": "镜头标题", "shotSize": "EWS|WS|MS|CU|ECU|OTS|POV", "cameraMove": "static|push_in|pull_out|pan_left|pan_right|track|tilt_up", "durationSec": 3, "transition": "cut|fade_in|fade_out", "visualPrompt": "包含地点、人物、动作、构图、光线与氛围的画面提示词", "dialogue": "该镜头对应的台词或空", "speaker": "说话角色名（可空）", "emotion": "情绪" }
+        { "title": "镜头标题", "shotSize": "EWS|WS|MS|CU|ECU|OTS|POV", "cameraMove": "static|push_in|pull_out|pan_left|pan_right|track|tilt_up", "durationSec": 3, "transition": "cut|fade|dissolve", "visualPrompt": "包含地点、人物、动作、构图、光线与氛围的画面提示词", "dialogue": "该镜头对应的台词或空", "speaker": "说话角色名（可空）", "emotion": "情绪" }
       ]
     }
   ]
