@@ -1,6 +1,7 @@
 import type {
   Asset,
   AssetReferenceView,
+  Episode,
   GenerateAssetViewInput,
   GenerateEpisodeScriptInput,
   GenerateOutlineInput,
@@ -9,8 +10,7 @@ import type {
   QualityAutoFixInput,
   QualityCheckReport,
 } from '@drama-mesh/shared';
-import { ApiError } from './api';
-import { getLocalIdentity, getStoredRoomPin } from './identity';
+import { request } from './api';
 
 /* -------------------------------------------------------------------------- */
 /* Response contracts (Wave 4A pre-production endpoints)                      */
@@ -29,6 +29,8 @@ export interface GenerateEpisodeScriptResponse {
   scriptText: string;
   engine: string;
   breakdown?: unknown;
+  episode?: Episode;
+  revision?: number;
 }
 
 export interface EpisodeQualityCheckResponse {
@@ -57,88 +59,6 @@ export type {
   GenerateOutlineInput,
   QualityAutoFixInput,
 };
-
-/* -------------------------------------------------------------------------- */
-/* Request plumbing                                                           */
-/* -------------------------------------------------------------------------- */
-
-interface PreprodRequestOptions {
-  method?: string;
-  body?: unknown;
-}
-
-function extractErrorMessage(payload: unknown, fallback: string): { message: string; code?: string } {
-  if (!payload || typeof payload !== 'object') {
-    return { message: typeof payload === 'string' && payload.trim() ? payload : fallback };
-  }
-  const record = payload as Record<string, unknown>;
-  const nested = record.error && typeof record.error === 'object'
-    ? (record.error as Record<string, unknown>)
-    : null;
-  const rawCode = record.code ?? nested?.code;
-  const code = typeof rawCode === 'string' && rawCode.trim() ? rawCode : undefined;
-  let message: string | undefined;
-  if (typeof record.message === 'string' && record.message.trim()) {
-    message = record.message;
-  } else if (typeof record.error === 'string' && record.error.trim()) {
-    message = record.error;
-  } else if (typeof nested?.message === 'string' && nested.message.trim()) {
-    message = nested.message;
-  }
-  return { message: message || fallback, code };
-}
-
-async function request<T>(path: string, options: PreprodRequestOptions = {}): Promise<T> {
-  const identity = getLocalIdentity();
-  const headers = new Headers();
-  headers.set('Accept', 'application/json');
-  headers.set('x-actor-name', encodeURIComponent(identity.name));
-  headers.set('x-actor-role', identity.role);
-  headers.set('x-actor-color', identity.color);
-  headers.set('x-client-id', identity.clientId);
-  const roomPin = getStoredRoomPin();
-  if (roomPin) headers.set('x-room-pin', roomPin);
-
-  let body: BodyInit | undefined;
-  if (options.body !== undefined && options.body !== null) {
-    headers.set('Content-Type', 'application/json');
-    body = JSON.stringify(options.body);
-  }
-
-  let response: Response;
-  try {
-    response = await fetch(path, {
-      method: options.method ?? 'GET',
-      headers,
-      body,
-    });
-  } catch (error) {
-    throw new ApiError(
-      '无法连接到 DramaMesh 服务，请确认后端已启动并检查局域网连接。',
-      0,
-      'NETWORK_ERROR',
-      error,
-    );
-  }
-
-  const text = await response.text();
-  let payload: unknown = undefined;
-  if (text) {
-    try {
-      payload = JSON.parse(text) as unknown;
-    } catch {
-      payload = text;
-    }
-  }
-
-  if (!response.ok) {
-    const fallback = `请求失败（HTTP ${response.status}）`;
-    const { message, code } = extractErrorMessage(payload, fallback);
-    throw new ApiError(message, response.status, code, payload);
-  }
-
-  return payload as T;
-}
 
 function enc(value: string): string {
   return encodeURIComponent(value);

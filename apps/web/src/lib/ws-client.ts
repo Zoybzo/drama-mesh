@@ -7,17 +7,23 @@ import {
   type ServerWsMessage,
 } from '@drama-mesh/shared';
 
-export type WsStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting';
+export type WsStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'disconnected';
 
 export interface WsClientCallbacks {
   onStatus?: (status: WsStatus) => void;
   onMessage?: (message: ServerWsMessage) => void;
   onRtt?: (rttMs: number) => void;
+  /** Fired once when the server rejects the socket with an auth close code (PIN changed / revoked). */
+  onAuthRequired?: () => void;
 }
 
 const HEARTBEAT_INTERVAL_MS = 3000;
 const MAX_RECONNECT_DELAY_MS = 15000;
 const BASE_RECONNECT_DELAY_MS = 700;
+/** Server close code signalling PIN updated / auth failure; do not auto-reconnect on this. */
+const AUTH_FAILURE_CLOSE_CODE = 4401;
+/** Cap consecutive handshake failures that never reached `onopen` (e.g. 401 upgrade loops). */
+const MAX_CONNECT_FAILURES = 6;
 
 /**
  * Resilient LAN collaboration WebSocket client.
@@ -33,6 +39,10 @@ export class StudioWsClient {
   private pin: string | null = null;
   private manualClose = true;
   private attempts = 0;
+  /** True once the current `connect()` cycle has seen an `onopen`. */
+  private openedOnce = false;
+  /** Consecutive failures before the first successful `onopen` of the current `connect()` cycle. */
+  private consecutiveConnectFailures = 0;
   private reconnectTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private status: WsStatus = 'idle';
@@ -55,6 +65,8 @@ export class StudioWsClient {
     this.pin = pin && pin.trim() ? pin.trim() : null;
     this.manualClose = false;
     this.attempts = 0;
+    this.openedOnce = false;
+    this.consecutiveConnectFailures = 0;
     this.openSocket();
   }
 
@@ -66,11 +78,15 @@ export class StudioWsClient {
     this.emitStatus('idle');
   }
 
-  private teardown(): void {
+  private clearReconnectTimer(): void {
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
+  }
+
+  private teardown(): void {
+    this.clearReconnectTimer();
     this.stopHeartbeat();
     const socket = this.ws;
     this.ws = null;
@@ -103,6 +119,20 @@ export class StudioWsClient {
     this.callbacks.onStatus?.(status);
   }
 
+  /**
+   * Records a failed connection handshake. Returns `false` when the pre-open
+   * failure budget is exhausted and auto-reconnect must stop.
+   */
+  private markConnectFailure(): boolean {
+    if (this.openedOnce) return true;
+    this.consecutiveConnectFailures += 1;
+    if (this.consecutiveConnectFailures >= MAX_CONNECT_FAILURES) {
+      this.emitStatus('disconnected');
+      return false;
+    }
+    return true;
+  }
+
   private openSocket(): void {
     if (!this.projectId || this.manualClose) return;
     this.emitStatus(this.attempts > 0 ? 'reconnecting' : 'connecting');
@@ -111,6 +141,7 @@ export class StudioWsClient {
     try {
       socket = new WebSocket(this.buildUrl());
     } catch {
+      if (!this.markConnectFailure()) return;
       this.scheduleReconnect();
       return;
     }
@@ -119,6 +150,8 @@ export class StudioWsClient {
     socket.onopen = () => {
       if (this.ws !== socket) return;
       this.attempts = 0;
+      this.openedOnce = true;
+      this.consecutiveConnectFailures = 0;
       this.emitStatus('connected');
       this.startHeartbeat();
     };
@@ -140,7 +173,7 @@ export class StudioWsClient {
       // Browsers follow `error` with `close`; reconnect is scheduled there.
     };
 
-    socket.onclose = () => {
+    socket.onclose = (event: CloseEvent) => {
       if (this.ws !== socket) return;
       this.ws = null;
       this.stopHeartbeat();
@@ -148,6 +181,14 @@ export class StudioWsClient {
         this.emitStatus('idle');
         return;
       }
+      if (event.code === AUTH_FAILURE_CLOSE_CODE) {
+        this.manualClose = true;
+        this.clearReconnectTimer();
+        this.emitStatus('disconnected');
+        this.callbacks.onAuthRequired?.();
+        return;
+      }
+      if (!this.markConnectFailure()) return;
       this.emitStatus('reconnecting');
       this.scheduleReconnect();
     };

@@ -81,15 +81,18 @@ export interface RequestExtraOptions {
   headers?: Record<string, string>;
 }
 
-interface RequestOptions {
+export interface RequestOptions {
   method?: string;
   body?: unknown;
   headers?: Record<string, string>;
   skipPinHandler?: boolean;
   skipLockHandler?: boolean;
+  signal?: AbortSignal;
+  /** `'text'` returns the raw response body without `JSON.parse` (for downloads / markdown). */
+  responseType?: 'json' | 'text';
 }
 
-function extractErrorPayload(payload: unknown): { code?: string; message?: string } {
+export function extractErrorPayload(payload: unknown): { code?: string; message?: string } {
   if (!payload || typeof payload !== 'object') {
     return typeof payload === 'string' ? { message: payload } : {};
   }
@@ -186,7 +189,7 @@ function extractLockConflict(payload: unknown, fallbackMessage: string): LockCon
   };
 }
 
-async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+export async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   const identity = getLocalIdentity();
   const headers = new Headers();
   headers.set('Accept', 'application/json');
@@ -221,8 +224,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
       method: options.method ?? 'GET',
       headers,
       body,
+      signal: options.signal,
+      cache: 'no-store',
     });
   } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') throw error;
     throw new ApiError(
       '无法连接到 DramaMesh 服务，请确认后端已启动并检查局域网连接。',
       0,
@@ -290,7 +296,19 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     );
   }
 
+  if (options.responseType === 'text') {
+    return text as T;
+  }
+
   return payload as T;
+}
+
+/** Same 401 PIN / 423 lock / ApiError pipeline as `request`, but always returns raw text. */
+export function requestText(
+  path: string,
+  options: Omit<RequestOptions, 'responseType'> = {},
+): Promise<string> {
+  return request<string>(path, { ...options, responseType: 'text' });
 }
 
 async function verifyPin(pin: string): Promise<boolean> {
@@ -562,6 +580,7 @@ export const api = {
       createdShots: Shot[];
       engine: string;
       revision: number;
+      frameJob?: RenderJob;
     }>(`/api/projects/${enc(projectId)}/ai/breakdown${query}`, {
       method: 'POST',
       body: input,
