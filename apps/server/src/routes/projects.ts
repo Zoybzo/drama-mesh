@@ -9,6 +9,7 @@ import {
   updateSceneSchema,
 } from '@drama-mesh/shared';
 import type { Actor } from '../lib/common.js';
+import { actorPayload } from '../lib/common.js';
 import {
   HttpError,
   getActor,
@@ -46,19 +47,51 @@ export function createProjectsRouter(ctx: RouteContext): Router {
     const projectId = req.params.projectId ?? '';
     requireProject(ctx, projectId);
     const body = parseBody(updateProjectSchema, req);
-    const project = ctx.store.updateProject(projectId, body);
-    if (!project) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    const updated = ctx.store.updateProject(projectId, body);
+    if (!updated) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
     const actor = getActor(req);
-    publishProjectEvent(ctx, projectId, 'project:updated', { project }, actor);
-    const fresh = ctx.store.getProject(projectId) ?? project;
-    res.json({ project: fresh });
+    const revision = ctx.store.bumpRevision(projectId) ?? 0;
+    const fresh = ctx.store.getProject(projectId);
+    if (!fresh) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    publishProjectEvent(ctx, projectId, 'project:updated', { project: fresh }, actor, revision);
+    res.json({ project: fresh, revision });
   });
 
   router.delete('/api/projects/:projectId', (req, res) => {
     const projectId = req.params.projectId ?? '';
     requireProject(ctx, projectId);
+    const actor = getActor(req);
+    const mediaUrls = new Set<string>();
+    const bundle = ctx.store.getBundle(projectId);
+    if (bundle) {
+      for (const asset of bundle.assets) {
+        if (asset.referenceImageUrl) mediaUrls.add(asset.referenceImageUrl);
+      }
+      for (const shot of bundle.shots) {
+        for (const url of [shot.startFrameUrl, shot.endFrameUrl, shot.videoUrl, shot.audioUrl]) {
+          if (url) mediaUrls.add(url);
+        }
+      }
+    }
+    const renderRows = ctx.store.db.all<{ url: string | null }>(
+      'SELECT output_url AS url FROM render_jobs WHERE project_id = ?',
+      projectId,
+    );
+    for (const row of renderRows) {
+      if (row.url) mediaUrls.add(row.url);
+    }
     const deleted = ctx.store.deleteProject(projectId);
     if (!deleted) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    ctx.hub.closeProjectRoom(projectId, actorPayload(actor));
+    void Promise.resolve().then(() => {
+      for (const url of mediaUrls) {
+        try {
+          ctx.media.deleteByUrl(url);
+        } catch {
+          // Best-effort media cleanup after project deletion.
+        }
+      }
+    });
     res.json({ ok: true, deletedId: projectId });
   });
 
@@ -140,6 +173,7 @@ export function createProjectsRouter(ctx: RouteContext): Router {
     const { projectId, episodeId } = resolveSceneProject(sceneId);
     const deleted = ctx.store.deleteScene(sceneId);
     if (!deleted) throw new HttpError(404, '场次不存在', 'SCENE_NOT_FOUND');
+    ctx.hub.evictEntityLock('scene', sceneId);
     const actor = getActor(req);
     const revision = publishProjectEvent(
       ctx,

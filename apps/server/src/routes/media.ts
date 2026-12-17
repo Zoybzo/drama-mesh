@@ -1,22 +1,42 @@
-import { createReadStream, existsSync, statSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import {
+  copyFileSync,
+  createReadStream,
+  mkdirSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+} from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { Router, type Request, type Response } from 'express';
 import multer from 'multer';
+import { newId } from '../lib/common.js';
 import {
   ALLOWED_AUDIO_EXTENSIONS,
   ALLOWED_IMAGE_EXTENSIONS,
   ALLOWED_VIDEO_EXTENSIONS,
   mimeForFilename,
+  verifyMagicBytes,
 } from '../lib/media.js';
 import { HttpError, type RouteContext } from './context.js';
 
 const MAX_UPLOAD_BYTES = 100 * 1024 * 1024;
 
 interface UploadedFileLike {
-  buffer: Buffer;
+  path: string;
   originalname: string;
   mimetype: string;
   size: number;
+}
+
+function unlinkSafe(filePath: string | undefined): void {
+  if (!filePath) return;
+  try {
+    unlinkSync(filePath);
+  } catch {
+    // Already removed/moved; nothing to clean up.
+  }
 }
 
 function isAllowedExtension(ext: string): boolean {
@@ -34,6 +54,7 @@ interface ParsedRange {
 
 /** Parse a single HTTP Range header against a file size. Null = malformed (ignore). */
 export function parseByteRange(header: string, size: number): ParsedRange | 'invalid' | null {
+  if (!Number.isFinite(size) || size <= 0) return 'invalid';
   const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
   if (!match) return null;
   const [, rawStart, rawEnd] = match;
@@ -54,43 +75,69 @@ export function parseByteRange(header: string, size: number): ParsedRange | 'inv
 
 export function createMediaRouter(ctx: RouteContext): Router {
   const router = Router();
+  const uploadTmpDir = path.join(os.tmpdir(), 'drama-mesh-uploads');
+  mkdirSync(uploadTmpDir, { recursive: true });
   const upload = multer({
-    storage: multer.memoryStorage(),
+    storage: multer.diskStorage({
+      destination: uploadTmpDir,
+      filename: (_req, _file, cb) => cb(null, `${randomUUID()}.upload`),
+    }),
     limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
   });
 
   router.post('/api/upload', (req: Request, res: Response, next) => {
     upload.single('file')(req, res, (error: unknown) => {
       if (error) {
+        if ((error as { code?: string }).code === 'LIMIT_FILE_SIZE') {
+          next(new HttpError(413, '上传文件超过 100MB 限制', 'FILE_TOO_LARGE'));
+          return;
+        }
         next(error);
         return;
       }
-      try {
-        const file = (req as unknown as { file?: UploadedFileLike }).file;
-        if (!file) {
-          throw new HttpError(400, '缺少上传文件字段 file', 'NO_FILE');
+      const file = (req as unknown as { file?: UploadedFileLike }).file;
+      const tempPath = file?.path;
+      void (async () => {
+        try {
+          if (!file) {
+            throw new HttpError(400, '缺少上传文件字段 file', 'NO_FILE');
+          }
+          const originalExt = path.extname(file.originalname || '').toLowerCase();
+          if (!originalExt || !isAllowedExtension(originalExt)) {
+            throw new HttpError(
+              400,
+              `不支持的文件类型「${originalExt || '无扩展名'}」，仅支持图片/视频/音频文件`,
+              'UNSUPPORTED_FILE_TYPE',
+            );
+          }
+          if (!file.size || file.size <= 0) {
+            throw new HttpError(400, '上传文件为空', 'EMPTY_FILE');
+          }
+          const validMagic = await verifyMagicBytes(file.path, originalExt);
+          if (!validMagic) {
+            throw new HttpError(400, '文件内容与扩展名不匹配', 'INVALID_FILE_CONTENT');
+          }
+          const filename = `upload-${newId()}${originalExt}`;
+          const destination = path.join(ctx.media.dir, filename);
+          try {
+            renameSync(file.path, destination);
+          } catch {
+            copyFileSync(file.path, destination);
+            unlinkSafe(file.path);
+          }
+          const size = statSync(destination).size;
+          res.status(201).json({
+            url: ctx.media.publicUrl(filename),
+            filename,
+            mimeType: mimeForFilename(filename),
+            size,
+          });
+        } catch (caught) {
+          next(caught);
+        } finally {
+          unlinkSafe(tempPath);
         }
-        const originalExt = path.extname(file.originalname || '').toLowerCase();
-        if (!originalExt || !isAllowedExtension(originalExt)) {
-          throw new HttpError(
-            400,
-            `不支持的文件类型「${originalExt || '无扩展名'}」，仅支持图片/视频/音频文件`,
-            'UNSUPPORTED_FILE_TYPE',
-          );
-        }
-        if (!file.buffer || file.buffer.length === 0) {
-          throw new HttpError(400, '上传文件为空', 'EMPTY_FILE');
-        }
-        const saved = ctx.media.saveBuffer(file.buffer, originalExt, 'upload-');
-        res.status(201).json({
-          url: saved.url,
-          filename: saved.filename,
-          mimeType: mimeForFilename(saved.filename),
-          size: saved.size,
-        });
-      } catch (caught) {
-        next(caught);
-      }
+      })();
     });
   });
 
@@ -100,16 +147,25 @@ export function createMediaRouter(ctx: RouteContext): Router {
     if (!filePath) {
       throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
     }
-    if (!existsSync(filePath) || !statSync(filePath).isFile()) {
+    let stats;
+    try {
+      stats = statSync(filePath);
+    } catch {
       throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
     }
-    const size = statSync(filePath).size;
+    if (!stats.isFile()) {
+      throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
+    }
+    const size = stats.size;
     const contentType = mimeForFilename(filename);
     const rangeHeader = req.header('range');
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader(
+      'Cache-Control',
+      ctx.roomPin.isEnabled() ? 'private, no-store' : 'public, max-age=3600',
+    );
     res.setHeader('X-Content-Type-Options', 'nosniff');
 
     if (rangeHeader) {
@@ -129,22 +185,22 @@ export function createMediaRouter(ctx: RouteContext): Router {
           res.end();
           return;
         }
-        createReadStream(filePath, { start, end })
-          .on('error', () => res.destroy())
-          .pipe(res);
+        const stream = createReadStream(filePath, { start, end }).on('error', () => res.destroy());
+        res.on('close', () => stream.destroy());
+        stream.pipe(res);
         return;
       }
     }
 
     res.status(200);
     res.setHeader('Content-Length', String(size));
-    if (req.method === 'HEAD') {
+    if (req.method === 'HEAD' || size === 0) {
       res.end();
       return;
     }
-    createReadStream(filePath)
-      .on('error', () => res.destroy())
-      .pipe(res);
+    const stream = createReadStream(filePath).on('error', () => res.destroy());
+    res.on('close', () => stream.destroy());
+    stream.pipe(res);
   });
 
   return router;

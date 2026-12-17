@@ -19,7 +19,9 @@ import {
   RoomPinState,
   actorMiddleware,
   createPinMiddleware,
+  createSoftLockMiddleware,
   errorHandler,
+  isAllowedLanOrigin,
   notFoundHandler,
   type RouteContext,
 } from './routes/context.js';
@@ -90,6 +92,24 @@ function loadPersistedPin(db: SqliteDatabase): string | undefined {
   }
 }
 
+function parsePort(raw: string | undefined): number {
+  if (raw === undefined) return 3456;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return 3456;
+  const parsed = Number(trimmed);
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 65535 ? parsed : 3456;
+}
+
+function isReservedPath(pathname: string): boolean {
+  return (
+    pathname === '/api' ||
+    pathname.startsWith('/api/') ||
+    pathname === '/media' ||
+    pathname.startsWith('/media/') ||
+    pathname === '/ws'
+  );
+}
+
 export async function createApp(options: CreateAppOptions = {}): Promise<DramaMeshApp> {
   const dataDir = path.resolve(
     options.dataDir ?? process.env.DRAMA_MESH_DATA_DIR ?? path.resolve(process.cwd(), 'data'),
@@ -113,7 +133,12 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
     typeof options.ffmpegAvailable === 'boolean' ? options.ffmpegAvailable : await detectFfmpeg();
 
   let boundHost = options.host ?? process.env.HOST ?? '0.0.0.0';
-  let boundPort = options.port ?? Number(process.env.PORT ?? 3456);
+  let boundPort =
+    typeof options.port === 'number'
+      ? Number.isInteger(options.port) && options.port >= 0 && options.port <= 65535
+        ? options.port
+        : 3456
+      : parsePort(process.env.PORT);
 
   const webDistDir = resolveWebDistDir(options.webDistDir);
 
@@ -139,15 +164,25 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
   app.disable('x-powered-by');
   app.use(
     cors({
-      origin: true,
+      origin: (origin, callback) => callback(null, isAllowedLanOrigin(origin)),
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'],
-      allowedHeaders: ['Content-Type', 'Range', 'x-actor-name', 'x-actor-role', 'x-actor-color', 'x-client-id', 'x-room-pin'],
+      allowedHeaders: [
+        'Content-Type',
+        'Range',
+        'x-actor-name',
+        'x-actor-role',
+        'x-actor-color',
+        'x-client-id',
+        'x-room-pin',
+        'x-lock-force',
+      ],
       exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length', 'Content-Disposition'],
     }),
   );
   app.use(express.json({ limit: '8mb' }));
   app.use(actorMiddleware);
   app.use(createPinMiddleware(roomPin));
+  app.use(createSoftLockMiddleware(hub));
 
   // API routers (all reuse shared Zod schemas via parseBody).
   app.use(createSystemRouter(ctx));
@@ -160,18 +195,31 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
   app.use(createExportsRouter(ctx));
   app.use(createSettingsRouter(ctx));
 
-  // Production hosting: serve apps/web/dist when the frontend has been built.
+  // Production hosting: serve apps/web/dist lazily so a frontend built after
+  // the server started is picked up without a restart (including /assets/*).
+  const staticMiddleware = express.static(webDistDir, {
+    index: 'index.html',
+    fallthrough: true,
+    maxAge: '1h',
+  });
   let hasBuiltFrontend = existsSync(path.join(webDistDir, 'index.html'));
-  if (hasBuiltFrontend) {
-    app.use(express.static(webDistDir, { index: 'index.html', fallthrough: true, maxAge: '1h' }));
-  }
+  app.use((req, res, next) => {
+    if (!hasBuiltFrontend) {
+      hasBuiltFrontend = existsSync(path.join(webDistDir, 'index.html'));
+    }
+    if (!hasBuiltFrontend) {
+      next();
+      return;
+    }
+    staticMiddleware(req, res, next);
+  });
   app.use((req, res, next) => {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       next();
       return;
     }
     const pathname = req.path;
-    if (pathname.startsWith('/api') || pathname.startsWith('/media') || pathname === '/ws') {
+    if (isReservedPath(pathname)) {
       next();
       return;
     }
@@ -187,7 +235,10 @@ export async function createApp(options: CreateAppOptions = {}): Promise<DramaMe
   app.use(errorHandler);
 
   const server = createServer(app);
-  hub.attach(server, { pinProvider: () => roomPin.getPin() });
+  hub.attach(server, {
+    pinProvider: () => roomPin.getPin(),
+    pinVerifier: (candidate) => roomPin.verify(candidate),
+  });
 
   const start = async (portOverride?: number, hostOverride?: string): Promise<StartResult> => {
     if (typeof portOverride === 'number') boundPort = portOverride;

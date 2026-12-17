@@ -36,6 +36,7 @@ export function createAssetsRouter(ctx: RouteContext): Router {
     const actor = getActor(req);
     const deleted = ctx.store.deleteAsset(assetId);
     if (!deleted) throw new HttpError(404, '资产不存在', 'ASSET_NOT_FOUND');
+    ctx.hub.evictEntityLock('asset', assetId);
     const revision = publishProjectEvent(
       ctx,
       existing.projectId,

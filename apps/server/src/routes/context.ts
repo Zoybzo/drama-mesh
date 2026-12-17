@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto';
 import type { ErrorRequestHandler, NextFunction, Request, RequestHandler, Response } from 'express';
-import type { ActorInfo, Project, StudioRole } from '@drama-mesh/shared';
+import { getStudioRoleMeta, type ActorInfo, type Project, type StudioRole } from '@drama-mesh/shared';
 import { DEFAULT_ACTOR, actorPayload, resolveRole, type Actor } from '../lib/common.js';
 import { StoreError, type StudioStore } from '../db/store.js';
 import type { MediaStore } from '../lib/media.js';
@@ -155,20 +155,57 @@ export const actorMiddleware: RequestHandler = (req, _res, next) => {
 };
 
 function getRoleColor(role: StudioRole): string {
-  switch (role) {
-    case 'director':
-      return '#F97316';
-    case 'writer':
-      return '#38BDF8';
-    case 'storyboard':
-      return '#A78BFA';
-    case 'artist':
-      return '#F472B6';
-    case 'editor':
-      return '#34D399';
-    default:
-      return DEFAULT_ACTOR.color;
+  return getStudioRoleMeta(role).color;
+}
+
+function isPrivateIpv4Octets(hostname: string, expectedPrefix: '10' | '192.168' | '172'): boolean {
+  const parts = hostname.split('.');
+  if (parts.length !== 4) return false;
+  if (parts.some((part) => !/^\d{1,3}$/.test(part) || Number(part) > 255)) return false;
+  if (expectedPrefix === '10') return parts[0] === '10';
+  if (expectedPrefix === '192.168') return parts[0] === '192' && parts[1] === '168';
+  const second = Number(parts[1]);
+  return parts[0] === '172' && second >= 16 && second <= 31;
+}
+
+/**
+ * Allows same-origin/non-browser requests plus Loopback, RFC1918 LAN and
+ * `.local` mDNS origins. Public cross-site origins are rejected unless listed
+ * in `DRAMA_MESH_ALLOWED_ORIGINS` (comma-separated origins or hostnames).
+ */
+export function isAllowedLanOrigin(origin: string | undefined): boolean {
+  if (origin === undefined) return true;
+  const trimmed = origin.trim();
+  if (!trimmed || trimmed.toLowerCase() === 'null') return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
   }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  const hostname = parsed.hostname.toLowerCase();
+  const normalizedOrigin = `${parsed.protocol}//${parsed.host}`.toLowerCase();
+  const allowList = (process.env.DRAMA_MESH_ALLOWED_ORIGINS ?? '')
+    .split(',')
+    .map((item) => item.trim().replace(/\/+$/, '').toLowerCase())
+    .filter(Boolean);
+  if (
+    allowList.includes('*') ||
+    allowList.includes(normalizedOrigin) ||
+    allowList.includes(hostname)
+  ) {
+    return true;
+  }
+  if (hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]' || hostname === '::1') {
+    return true;
+  }
+  if (hostname.endsWith('.local') && hostname.length > '.local'.length) return true;
+  return (
+    isPrivateIpv4Octets(hostname, '10') ||
+    isPrivateIpv4Octets(hostname, '192.168') ||
+    isPrivateIpv4Octets(hostname, '172')
+  );
 }
 
 const PIN_EXEMPT: Array<{ method: string; path: string }> = [
@@ -199,7 +236,13 @@ export function createPinMiddleware(roomPin: RoomPinProvider): RequestHandler {
     }
     // Static frontend assets (and the SPA shell) stay reachable so users can
     // enter the room PIN in the UI; API + media namespaces require the PIN.
-    if (!req.path.startsWith('/api') && !req.path.startsWith('/media')) {
+    const pathname = req.path;
+    const gated =
+      pathname === '/api' ||
+      pathname.startsWith('/api/') ||
+      pathname === '/media' ||
+      pathname.startsWith('/media/');
+    if (!gated) {
       next();
       return;
     }
@@ -217,6 +260,57 @@ export function createPinMiddleware(roomPin: RoomPinProvider): RequestHandler {
 /** Applies PIN gate only to API + media namespaces; static SPA assets stay public. */
 export const pinGateMiddleware = (roomPin: RoomPinProvider): RequestHandler =>
   createPinMiddleware(roomPin);
+
+const LOCKABLE_ROUTE = /^\/api\/(scenes|assets|shots)\/([^/]+)$/;
+const LOCK_ROUTE_ENTITY: Record<string, 'scene' | 'asset' | 'shot'> = {
+  scenes: 'scene',
+  assets: 'asset',
+  shots: 'shot',
+};
+
+/** Enforces hub soft locks on mutating REST routes across clients/tabs. */
+export function createSoftLockMiddleware(hub: CollabHub): RequestHandler {
+  return (req: Request, _res: Response, next: NextFunction) => {
+    const method = req.method.toUpperCase();
+    if (method !== 'PATCH' && method !== 'DELETE') {
+      next();
+      return;
+    }
+    const match = LOCKABLE_ROUTE.exec(req.path);
+    if (!match) {
+      next();
+      return;
+    }
+    const entityType = LOCK_ROUTE_ENTITY[match[1] ?? ''];
+    let entityId = match[2] ?? '';
+    if (!entityType || !entityId) {
+      next();
+      return;
+    }
+    try {
+      entityId = decodeURIComponent(entityId);
+    } catch {
+      // Keep the raw id when it is not URI-encoded.
+    }
+    const lock = hub.getEntityLock(entityType, entityId);
+    if (!lock) {
+      next();
+      return;
+    }
+    const actor = getActor(req);
+    if (lock.clientId === actor.clientId) {
+      next();
+      return;
+    }
+    const forceHeader = req.header('x-lock-force')?.trim();
+    if (forceHeader === '1' && actor.role === 'director') {
+      hub.evictEntityLock(entityType, entityId);
+      next();
+      return;
+    }
+    next(new HttpError(423, '该对象正由其他成员编辑中', 'ENTITY_LOCKED', { lock }));
+  };
+}
 
 /* -------------------------------------------------------------------------- */
 /* Errors                                                                      */
@@ -259,7 +353,6 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, _next) => {
     res.status(400).json({ error: '上传表单格式错误', code: 'INVALID_UPLOAD' });
     return;
   }
-  const message = errObj?.message ?? 'Unknown error';
   console.error(`[drama-mesh] unhandled error on ${req.method} ${req.originalUrl}:`, err);
-  res.status(500).json({ error: `服务器内部错误: ${message}`, code: 'INTERNAL_ERROR' });
+  res.status(500).json({ error: '服务器内部错误', code: 'INTERNAL_ERROR' });
 };

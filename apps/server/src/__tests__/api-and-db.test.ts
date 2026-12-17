@@ -1,3 +1,4 @@
+import { utimesSync } from 'node:fs';
 import { describe, expect, it, afterAll, beforeAll } from 'vitest';
 import { api, actorHeaders, makeTestApp, type TestApp } from './helpers.js';
 
@@ -702,5 +703,94 @@ describe('REST API + SQLite persistence + LAN network + PIN gate', () => {
         tts: { enabled: false, baseUrl: '', model: '', apiKey: '', defaultVoice: '' },
       },
     });
+  });
+
+  it('enforces LAN-only CORS, rejects forged uploads, handles zero-byte Range and prunes orphan media', async () => {
+    const evil = await fetch(`${t.baseUrl}/api/health`, {
+      headers: { Origin: 'https://evil.example.com' },
+    });
+    expect(evil.status).toBe(200);
+    expect(evil.headers.get('access-control-allow-origin')).toBeNull();
+
+    const lan = await fetch(`${t.baseUrl}/api/health`, {
+      headers: { Origin: 'http://192.168.1.50:3456' },
+    });
+    expect(lan.status).toBe(200);
+    expect(lan.headers.get('access-control-allow-origin')).toBe('http://192.168.1.50:3456');
+
+    const preflight = await fetch(`${t.baseUrl}/api/assets/example`, {
+      method: 'OPTIONS',
+      headers: {
+        Origin: 'http://192.168.1.50:3456',
+        'Access-Control-Request-Method': 'PATCH',
+        'Access-Control-Request-Headers': 'content-type,x-lock-force,x-actor-id,x-actor-name,x-actor-role',
+      },
+    });
+    expect([200, 204]).toContain(preflight.status);
+    expect((preflight.headers.get('access-control-allow-headers') ?? '').toLowerCase()).toContain('x-lock-force');
+
+    // Forged PNG (text content with .png extension) must fail magic-byte validation.
+    const forgedForm = new FormData();
+    forgedForm.append('file', new Blob(['<html>not a png</html>'], { type: 'image/png' }), 'fake.png');
+    const forged = await api<any>(t.baseUrl, 'POST', '/api/upload', { body: forgedForm });
+    expect(forged.status).toBe(400);
+    expect(forged.body.code).toBe('INVALID_FILE_CONTENT');
+
+    // Zero-byte file with suffix range must return 416 instead of throwing ERR_OUT_OF_RANGE.
+    const empty = t.instance.media.saveBuffer(Buffer.alloc(0), '.png', 'empty-');
+    try {
+      const zeroRange = await fetch(`${t.baseUrl}${empty.url}`, {
+        headers: { Range: 'bytes=-10' },
+      });
+      expect(zeroRange.status).toBe(416);
+      expect(zeroRange.headers.get('content-range')).toBe('bytes */0');
+      const stillAlive = await api<any>(t.baseUrl, 'GET', '/api/health');
+      expect(stillAlive.status).toBe(200);
+    } finally {
+      t.instance.media.deleteByFilename(empty.filename);
+    }
+
+    // GC removes old orphan files but protects fresh uploads unless forced.
+    const oldOrphan = t.instance.media.saveBuffer(Buffer.from('old orphan'), '.png', 'orphan-old-');
+    const freshOrphan = t.instance.media.saveBuffer(Buffer.from('fresh orphan'), '.png', 'orphan-fresh-');
+    const oldTime = new Date(Date.now() - 60 * 60 * 1000);
+    utimesSync(oldOrphan.filePath, oldTime, oldTime);
+
+    const gcDefault = await api<any>(t.baseUrl, 'POST', '/api/system/media/gc');
+    expect(gcDefault.status).toBe(200);
+    expect(gcDefault.body.removedCount).toBeGreaterThanOrEqual(1);
+    expect(gcDefault.body.freedBytes).toBeGreaterThanOrEqual(Buffer.byteLength('old orphan'));
+    expect(t.instance.media.existsForUrl(oldOrphan.url)).toBe(false);
+    expect(t.instance.media.existsForUrl(freshOrphan.url)).toBe(true);
+
+    const gcAll = await api<any>(t.baseUrl, 'POST', '/api/system/media/gc', {
+      body: { minAgeMs: 0 },
+    });
+    expect(gcAll.status).toBe(200);
+    expect(t.instance.media.existsForUrl(freshOrphan.url)).toBe(false);
+  });
+
+  it('rate limits repeated verify-pin failures per source IP', async () => {
+    const rateApp = await makeTestApp({ seed: false });
+    try {
+      const set = await api<any>(rateApp.baseUrl, 'POST', '/api/network/pin', {
+        body: { pin: '2580' },
+      });
+      expect(set.status).toBe(200);
+
+      for (let i = 0; i < 12; i += 1) {
+        const wrong = await api<any>(rateApp.baseUrl, 'POST', '/api/network/verify-pin', {
+          body: { pin: '0000' },
+        });
+        expect(wrong.status).toBe(401);
+      }
+      const blocked = await api<any>(rateApp.baseUrl, 'POST', '/api/network/verify-pin', {
+        body: { pin: '2580' },
+      });
+      expect(blocked.status).toBe(429);
+      expect(blocked.body.code).toBe('TOO_MANY_ATTEMPTS');
+    } finally {
+      await rateApp.cleanup();
+    }
   });
 });

@@ -1,8 +1,10 @@
+import { timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, Server as HttpServer } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
   parseClientWsMessage,
+  type ActivityLog,
   type ActorInfo,
   type ChatMessage,
   type ClientWsMessage,
@@ -18,6 +20,7 @@ import {
 } from '@drama-mesh/shared';
 import { nowIso } from '../lib/common.js';
 import type { StudioStore } from '../db/store.js';
+import { isAllowedLanOrigin } from '../routes/context.js';
 
 export interface CollabHubOptions {
   /** Lock TTL: locks expire automatically if not refreshed (default 30s). */
@@ -49,13 +52,25 @@ interface InternalLock {
 
 interface AttachOptions {
   pinProvider?: () => string | null;
+  pinVerifier?: (candidate: string) => boolean;
 }
 
 function clientIp(req: IncomingMessage): string {
-  const forwarded = req.headers['x-forwarded-for'];
-  const raw = Array.isArray(forwarded) ? forwarded[0] : forwarded;
-  const value = (raw?.split(',')[0] ?? req.socket.remoteAddress ?? '').trim();
+  let raw: string | undefined;
+  if (process.env.DRAMA_MESH_TRUST_PROXY === '1') {
+    const forwarded = req.headers['x-forwarded-for'];
+    const header = Array.isArray(forwarded) ? forwarded[0] : forwarded;
+    raw = header?.split(',')[0];
+  }
+  const value = (raw ?? req.socket.remoteAddress ?? '').trim();
   return value.replace(/^::ffff:/, '') || '127.0.0.1';
+}
+
+function pinsEqual(expected: string, supplied: string): boolean {
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(supplied, 'utf8');
+  if (a.length !== b.length) return false;
+  return timingSafeEqual(a, b);
 }
 
 function parseQuery(url: string | undefined): URLSearchParams {
@@ -70,7 +85,9 @@ export class CollabHub {
   readonly wss: WebSocketServer;
   private readonly clients = new Map<WebSocket, HubClient>();
   private readonly presence = new Map<string, PresenceEntry>();
+  private readonly presenceSockets = new Map<string, Set<WebSocket>>();
   private readonly locks = new Map<string, InternalLock>();
+  private readonly projectRevisions = new Map<string, number>();
   private readonly lockTtlMs: number;
   private readonly heartbeatMs: number;
   private readonly sweepIntervalMs: number;
@@ -107,12 +124,20 @@ export class CollabHub {
         pathname = '';
       }
       if (pathname !== '/ws' && pathname !== '/ws/') return; // let other handlers answer
+      if (!isAllowedLanOrigin(req.headers.origin)) {
+        socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        socket.destroy();
+        return;
+      }
       const pin = options.pinProvider?.() ?? null;
       if (pin) {
         const query = parseQuery(req.url);
         const headerPin = req.headers['x-room-pin'];
-        const supplied = query.get('pin') ?? (Array.isArray(headerPin) ? headerPin[0] : headerPin) ?? '';
-        if (supplied !== pin) {
+        const headerValue = (Array.isArray(headerPin) ? headerPin[0] : headerPin) ?? '';
+        const queryValue = query.get('pin')?.trim() ?? '';
+        const supplied = (queryValue || headerValue).trim();
+        const valid = options.pinVerifier ? options.pinVerifier(supplied) : pinsEqual(pin, supplied);
+        if (!valid) {
           socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
           socket.destroy();
           return;
@@ -276,6 +301,9 @@ export class CollabHub {
     if (existing && existing.presence.projectId === payload.projectId) {
       presence.joinedAt = existing.presence.joinedAt;
     }
+    const sockets = this.presenceSockets.get(key) ?? new Set<WebSocket>();
+    sockets.add(client.ws);
+    this.presenceSockets.set(key, sockets);
     this.presence.set(key, { presence, ws: client.ws });
     this.sweepExpiredLocks();
     this.sendPresenceState(payload.projectId);
@@ -286,8 +314,11 @@ export class CollabHub {
     message: Extract<ClientWsMessage, { type: 'presence:update' }>,
   ): void {
     if (!client.projectId || !client.clientId) return;
-    const entry = this.presence.get(this.presenceKey(client.projectId, client.clientId));
-    if (!entry || entry.ws !== client.ws) return;
+    const key = this.presenceKey(client.projectId, client.clientId);
+    const entry = this.presence.get(key);
+    const sockets = this.presenceSockets.get(key);
+    if (!entry || !sockets || !sockets.has(client.ws)) return;
+    entry.ws = client.ws;
     const { activeTab, activeEpisodeId, activeEntityType, activeEntityId } = message.payload;
     const presence = entry.presence;
     presence.activeTab = activeTab as StudioTab;
@@ -419,6 +450,13 @@ export class CollabHub {
       this.sendToClient(client, { type: 'lock:result', payload: { ok: true, entityType, entityId } });
       return;
     }
+    if (existing.projectId !== client.projectId) {
+      this.sendToClient(client, {
+        type: 'lock:result',
+        payload: { ok: false, entityType, entityId },
+      });
+      return;
+    }
     const isOwner = client.clientId === existing.lock.clientId;
     const isDirector = client.actor?.role === 'director';
     if (!isOwner && !isDirector) {
@@ -466,7 +504,8 @@ export class CollabHub {
     } catch {
       return;
     }
-    this.broadcast(client.projectId, { type: 'chat:message', payload: { message } });
+    const payloadMessage = { ...message, clientId: client.clientId };
+    this.broadcast(client.projectId, { type: 'chat:message', payload: { message: payloadMessage } });
   }
 
   /* ------------------------------ Presence -------------------------------- */
@@ -506,25 +545,34 @@ export class CollabHub {
     const projectId = client.projectId;
     const clientId = client.clientId;
     const key = this.presenceKey(projectId, clientId);
-    const entry = this.presence.get(key);
-    if (entry && entry.ws === client.ws) {
-      this.presence.delete(key);
-    }
-    // If the same collaborator still has an active presence entry (reconnected
-    // tab), keep their locks alive. Otherwise release every lock they hold.
-    const stillPresent = [...this.presence.values()].some(
-      (item) => item.presence.projectId === projectId && item.presence.clientId === clientId,
-    );
-    let locksChanged = false;
-    if (!stillPresent) {
-      for (const [lockKey, lockEntry] of this.locks) {
-        if (lockEntry.projectId === projectId && lockEntry.lock.clientId === clientId) {
-          this.locks.delete(lockKey);
-          locksChanged = true;
+    const hadPresence = this.presence.has(key);
+    const sockets = this.presenceSockets.get(key);
+    if (sockets) {
+      sockets.delete(client.ws);
+      const remaining = [...sockets].filter(
+        (ws) => ws !== client.ws && this.clients.has(ws) && ws.readyState === WebSocket.OPEN,
+      );
+      if (remaining.length > 0) {
+        this.presenceSockets.set(key, new Set(remaining));
+        const entry = this.presence.get(key);
+        if (entry && !remaining.includes(entry.ws)) {
+          this.presence.set(key, { presence: entry.presence, ws: remaining[0]! });
         }
+        // Another tab with the same clientId is still alive: keep presence and locks.
+        if (hadPresence) this.sendPresenceState(projectId);
+        return;
+      }
+      this.presenceSockets.delete(key);
+    }
+    this.presence.delete(key);
+    let locksChanged = false;
+    for (const [lockKey, lockEntry] of this.locks) {
+      if (lockEntry.projectId === projectId && lockEntry.lock.clientId === clientId) {
+        this.locks.delete(lockKey);
+        locksChanged = true;
       }
     }
-    if ((entry && entry.ws === client.ws) || locksChanged) {
+    if (hadPresence || locksChanged) {
       this.sendPresenceState(projectId);
     }
   }
@@ -548,6 +596,7 @@ export class CollabHub {
   ): void {
     const actorPayload: ActorInfo = { ...actor };
     if (!actorPayload.clientId) delete actorPayload.clientId;
+    this.projectRevisions.set(projectId, revision);
     const message: ProjectEventMessage = {
       type: 'project:event',
       payload: {
@@ -561,6 +610,43 @@ export class CollabHub {
     this.broadcast(projectId, message);
   }
 
+  /** Broadcast project deletion, then tear down all room presence and locks. */
+  closeProjectRoom(projectId: string, actor: ActorInfo): void {
+    const revision = this.projectRevisions.get(projectId) ?? this.store.getProject(projectId)?.revision ?? 0;
+    const actorPayload: ActorInfo = { ...actor };
+    if (!actorPayload.clientId) delete actorPayload.clientId;
+    const message = {
+      type: 'project:event',
+      payload: {
+        revision,
+        eventType: 'project:deleted' as ProjectEventType,
+        actor: actorPayload,
+        payload: { projectId, deletedId: projectId },
+        timestamp: nowIso(),
+      },
+    } as ProjectEventMessage;
+    this.broadcast(projectId, message);
+    for (const [key, entry] of this.locks) {
+      if (entry.projectId === projectId) this.locks.delete(key);
+    }
+    for (const [key, entry] of this.presence) {
+      if (entry.presence.projectId === projectId) this.presence.delete(key);
+    }
+    const keyPrefix = `${projectId}\u0000`;
+    for (const key of [...this.presenceSockets.keys()]) {
+      if (key.startsWith(keyPrefix)) this.presenceSockets.delete(key);
+    }
+    this.projectRevisions.delete(projectId);
+    this.sendPresenceState(projectId);
+    for (const client of this.clients.values()) {
+      if (client.projectId === projectId) {
+        client.projectId = undefined;
+        client.clientId = undefined;
+        client.actor = undefined;
+      }
+    }
+  }
+
   /** Broadcast a persisted chat message to every collaborator in the room. */
   broadcastChat(projectId: string, message: ChatMessage): void {
     this.broadcast(projectId, { type: 'chat:message', payload: { message } });
@@ -571,12 +657,15 @@ export class CollabHub {
     this.broadcast(projectId, { type: 'render:progress', payload: { job } });
   }
 
-  /** Push a project activity log entry. */
-  broadcastActivity(projectId: string, activity: unknown): void {
-    this.broadcast(projectId, {
-      type: 'activity:created',
-      payload: { activity },
-    } as unknown as ServerWsMessage);
+  /** Push a project activity log entry through the canonical project:event channel. */
+  broadcastActivity(projectId: string, activity: ActivityLog): void {
+    const actor: ActorInfo = {
+      name: activity.actorName,
+      role: activity.actorRole,
+      color: activity.actorColor,
+    };
+    const revision = this.store.getProject(projectId)?.revision ?? this.projectRevisions.get(projectId) ?? 0;
+    this.broadcastProjectEvent(projectId, 'activity:created', { activity }, actor, revision);
   }
 
   /* ------------------------------ Introspection --------------------------- */
@@ -599,6 +688,19 @@ export class CollabHub {
   getLocks(projectId: string): EntityLock[] {
     this.sweepExpiredLocks();
     return this.locksFor(projectId);
+  }
+
+  getEntityLock(entityType: EntityType, entityId: string): EntityLock | undefined {
+    this.sweepExpiredLocks();
+    return this.locks.get(this.lockKey(entityType, entityId))?.lock;
+  }
+
+  evictEntityLock(entityType: EntityType, entityId: string): void {
+    const key = this.lockKey(entityType, entityId);
+    const existing = this.locks.get(key);
+    if (!existing) return;
+    this.locks.delete(key);
+    this.sendPresenceState(existing.projectId);
   }
 
   /* -------------------------------- Shutdown ------------------------------ */
@@ -627,7 +729,9 @@ export class CollabHub {
     }
     this.clients.clear();
     this.presence.clear();
+    this.presenceSockets.clear();
     this.locks.clear();
+    this.projectRevisions.clear();
     await new Promise<void>((resolve) => {
       try {
         this.wss.close(() => resolve());
