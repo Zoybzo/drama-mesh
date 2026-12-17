@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { AspectRatio, CameraMove, Shot } from '@drama-mesh/shared';
+import { formatSrtTimestamp, type AspectRatio, type CameraMove, type Shot } from '@drama-mesh/shared';
 
 /* -------------------------------------------------------------------------- */
 /* Dimensions & types                                                          */
@@ -88,6 +88,12 @@ export interface EpisodeExportOptions {
   /** SRT subtitle file path or raw SRT content. */
   subtitlePath?: string | null;
   subtitleContent?: string | null;
+  /**
+   * When true and neither subtitleContent nor subtitlePath is provided, build
+   * the SRT from shot dialogues synced against the real clip timeline (trim,
+   * audio overflow extension and xfade overlap offsets).
+   */
+  subtitleFromShots?: boolean;
   burnSubtitles?: boolean;
   /** What to do when a shot's voice clip is longer than its planned duration. */
   audioOverflow?: AudioOverflowMode;
@@ -383,8 +389,8 @@ export async function renderShotVideoToFile(options: ShotVideoOptions): Promise<
   if (!existsSync(options.outputPath)) {
     throw new Error('ffmpeg finished without producing a shot video file');
   }
-  const stat = await readFile(options.outputPath);
-  if (stat.length < 500) {
+  const info = await stat(options.outputPath);
+  if (info.size < 500) {
     throw new Error('ffmpeg produced an empty shot video');
   }
 }
@@ -570,7 +576,9 @@ async function applyLoudnessNormalization(
       180000,
       signal,
     );
-    return existsSync(outputPath) && (await readFile(outputPath)).length > 500;
+    if (!existsSync(outputPath)) return false;
+    const info = await stat(outputPath);
+    return info.size > 500;
   } catch (error) {
     if (isAbortSignalError(error) || signal?.aborted) throw error;
     console.warn('[ffmpeg-pipeline] loudnorm failed, keeping unnormalized mix:', error);
@@ -679,12 +687,78 @@ export function mapShotTransitionToXfade(transition: string | undefined | null):
   return XFADE_TRANSITIONS[key] ?? null;
 }
 
-function resolveBoundaryTransition(shots: Shot[], index: number): string | null {
+export function resolveBoundaryTransition(shots: Shot[], index: number): string | null {
   // The outgoing style of the previous shot wins; otherwise accept the
   // incoming shot's declared transition.
   const previous = mapShotTransitionToXfade(shots[index - 1]?.transition);
   if (previous) return previous;
   return mapShotTransitionToXfade(shots[index]?.transition);
+}
+
+export interface EpisodeTimelineSegment {
+  startSec: number;
+  durationSec: number;
+}
+
+/**
+ * Compute the real timeline of rendered clips: xfade boundaries overlap by
+ * `max(0.05, min(0.5, prev/3, next/3))` seconds, matching the assembly filter.
+ */
+export function computeEpisodeTimeline(
+  durations: number[],
+  transitions: Array<string | null>,
+): EpisodeTimelineSegment[] {
+  const segments: EpisodeTimelineSegment[] = [];
+  let cursor = 0;
+  for (let i = 0; i < durations.length; i += 1) {
+    const duration = Math.max(0, durations[i] ?? 0);
+    if (i > 0) {
+      const prevDur = Math.max(0, durations[i - 1] ?? 0);
+      const boundary = transitions[i - 1] ?? null;
+      if (boundary) {
+        const xfadeDur = Math.max(0.05, Math.min(0.5, prevDur / 3, duration / 3));
+        cursor = Math.max(0, cursor - xfadeDur);
+      }
+    }
+    segments.push({ startSec: cursor, durationSec: duration });
+    cursor += duration;
+  }
+  return segments;
+}
+
+export function buildEpisodeTimeline(durations: number[], shots: Shot[]): EpisodeTimelineSegment[] {
+  const transitions = durations.slice(1).map((_, idx) => resolveBoundaryTransition(shots, idx + 1));
+  return computeEpisodeTimeline(durations, transitions);
+}
+
+export interface SubtitleSegment {
+  dialogue: string;
+  startSec: number;
+  durationSec: number;
+}
+
+/** Build an SRT from dialogue segments placed on the real clip timeline. */
+export function buildTimelineSrt(segments: SubtitleSegment[]): string {
+  const blocks: string[] = [];
+  let index = 1;
+  for (const segment of segments) {
+    const lines = (segment.dialogue ?? '')
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0);
+    const duration = Math.max(0.05, segment.durationSec);
+    if (lines.length === 0) continue;
+    const perLine = duration / lines.length;
+    lines.forEach((line, i) => {
+      const start = Math.max(0, segment.startSec) + i * perLine;
+      const end = start + perLine;
+      blocks.push(
+        `${index}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${line}\n`,
+      );
+      index += 1;
+    });
+  }
+  return blocks.join('\n');
 }
 
 async function assembleByConcatDemuxer(
@@ -718,7 +792,62 @@ async function assembleByConcatDemuxer(
   );
 }
 
-async function assembleClipsWithTransition(
+export interface TransitionFilterGraph {
+  filter: string;
+  videoLabel: string;
+  audioLabel: string;
+  timelineSec: number;
+}
+
+/** Build the concat/xfade filtergraph shared by mixed transition timelines. */
+export function buildTransitionFilterGraph(
+  clipCount: number,
+  durations: number[],
+  transitions: Array<string | null>,
+  fps: number,
+): TransitionFilterGraph {
+  const filterParts: string[] = [];
+  // Normalize every input stream to the same timebase and constant frame rate
+  // so concat and xfade can be freely mixed on one timeline.
+  for (let i = 0; i < clipCount; i += 1) {
+    filterParts.push(`[${i}:v]fps=${fps},settb=AVTB[v${i}n]`);
+    filterParts.push(`[${i}:a]aresample=44100,asetpts=PTS-STARTPTS[a${i}n]`);
+  }
+  let vLabel = '[v0n]';
+  let aLabel = '[a0n]';
+  let timeline = durations[0] ?? 0;
+  for (let i = 1; i < clipCount; i += 1) {
+    const nextDur = durations[i] ?? 0;
+    const prevDur = durations[i - 1] ?? 0;
+    const xfade = transitions[i - 1] ?? null;
+    if (!xfade) {
+      filterParts.push(`${vLabel}[v${i}n]concat=n=2:v=1:a=0,settb=AVTB[v${i}]`);
+      filterParts.push(`${aLabel}[a${i}n]concat=n=2:v=0:a=1[a${i}]`);
+      timeline += nextDur;
+    } else {
+      const maxDur = Math.min(0.5, prevDur / 3, nextDur / 3);
+      const xfadeDur = Math.max(0.05, maxDur);
+      const offset = Math.max(0, timeline - xfadeDur);
+      filterParts.push(
+        `${vLabel}[v${i}n]xfade=transition=${xfade}:duration=${xfadeDur.toFixed(3)}:offset=${offset.toFixed(3)}[v${i}]`,
+      );
+      filterParts.push(
+        `${aLabel}[a${i}n]acrossfade=d=${xfadeDur.toFixed(3)}:c1=tri:c2=tri[a${i}]`,
+      );
+      timeline = timeline + nextDur - xfadeDur;
+    }
+    vLabel = `[v${i}]`;
+    aLabel = `[a${i}]`;
+  }
+  return {
+    filter: filterParts.join(';'),
+    videoLabel: vLabel,
+    audioLabel: aLabel,
+    timelineSec: timeline,
+  };
+}
+
+export async function assembleClipsWithTransition(
   clips: string[],
   durations: number[],
   shots: Shot[],
@@ -737,39 +866,15 @@ async function assembleClipsWithTransition(
     return { durationSec: total, usedTransition: false };
   }
 
-  const filterParts: string[] = [];
-  let vLabel = '[0:v]';
-  let aLabel = '[0:a]';
-  let timeline = durations[0] ?? 0;
-  for (let i = 1; i < clips.length; i += 1) {
-    const nextDur = durations[i] ?? 0;
-    const prevDur = durations[i - 1] ?? 0;
-    const xfade = transitions[i - 1] ?? null;
-    if (!xfade) {
-      filterParts.push(`${vLabel}[${i}:v]concat=n=2:v=1:a=0[v${i}]`);
-      filterParts.push(`${aLabel}[${i}:a]concat=n=2:v=0:a=1[a${i}]`);
-      timeline += nextDur;
-    } else {
-      const maxDur = Math.min(0.5, prevDur / 3, nextDur / 3);
-      const xfadeDur = Math.max(0.05, maxDur);
-      const offset = Math.max(0, timeline - xfadeDur);
-      filterParts.push(
-        `${vLabel}[${i}:v]xfade=transition=${xfade}:duration=${xfadeDur.toFixed(3)}:offset=${offset.toFixed(3)}[v${i}]`,
-      );
-      filterParts.push(
-        `${aLabel}[${i}:a]acrossfade=d=${xfadeDur.toFixed(3)}:c1=tri:c2=tri[a${i}]`,
-      );
-      timeline = timeline + nextDur - xfadeDur;
-    }
-    vLabel = `[v${i}]`;
-    aLabel = `[a${i}]`;
-  }
-  const last = clips.length - 1;
+  const graph = buildTransitionFilterGraph(clips.length, durations, transitions, fps);
+  const vLabel = graph.videoLabel;
+  const aLabel = graph.audioLabel;
+  const timeline = graph.timelineSec;
   const args: string[] = ['-y'];
   for (const clip of clips) args.push('-i', clip);
   args.push(
     '-filter_complex',
-    filterParts.join(';'),
+    graph.filter,
     '-map',
     vLabel,
     '-map',
@@ -1047,6 +1152,38 @@ async function applySubtitles(
 /* Full episode export                                                         */
 /* -------------------------------------------------------------------------- */
 
+/** Planned clip duration after applying trimStartSec/trimEndSec. */
+export function computePlannedShotDuration(shot: Shot): number {
+  const planned = Math.min(120, Math.max(0.5, shot.durationSec || 3));
+  const trimStart =
+    typeof shot.trimStartSec === 'number' && Number.isFinite(shot.trimStartSec) && shot.trimStartSec > 0
+      ? shot.trimStartSec
+      : 0;
+  const trimEnd =
+    typeof shot.trimEndSec === 'number' && Number.isFinite(shot.trimEndSec)
+      ? shot.trimEndSec
+      : undefined;
+  const durationSec =
+    trimEnd !== undefined && trimEnd > trimStart ? Math.min(planned, trimEnd - trimStart) : planned;
+  return Math.max(0.2, durationSec);
+}
+
+/** Effective clip duration after voice overflow handling ('extend' lengthens the shot). */
+export function computeEffectiveShotDuration(
+  plannedDurationSec: number,
+  audioDurationSec: number,
+  audioOverflow: AudioOverflowMode,
+): number {
+  if (
+    audioOverflow === 'extend' &&
+    Number.isFinite(audioDurationSec) &&
+    audioDurationSec > plannedDurationSec
+  ) {
+    return Math.min(120, Math.ceil((audioDurationSec + 0.25) * 10) / 10);
+  }
+  return plannedDurationSec;
+}
+
 export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<EpisodeExportResult> {
   const { project, shots, outputPath, signal } = options;
   const report = (progress: number, stage: string): void => {
@@ -1084,24 +1221,11 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
       durationSec: number;
       cameraMove: CameraMove;
     }
-    const units: ExportUnit[] = shots.map((shot) => {
-      const planned = Math.min(120, Math.max(0.5, shot.durationSec || 3));
-      const trimStart =
-        typeof shot.trimStartSec === 'number' && Number.isFinite(shot.trimStartSec) && shot.trimStartSec > 0
-          ? shot.trimStartSec
-          : 0;
-      const trimEnd =
-        typeof shot.trimEndSec === 'number' && Number.isFinite(shot.trimEndSec) ? shot.trimEndSec : undefined;
-      const durationSec =
-        trimEnd !== undefined && trimEnd > trimStart
-          ? Math.min(planned, trimEnd - trimStart)
-          : planned;
-      return {
-        shot,
-        durationSec: Math.max(0.2, durationSec),
-        cameraMove: shot.cameraMove,
-      };
-    });
+    const units: ExportUnit[] = shots.map((shot) => ({
+      shot,
+      durationSec: computePlannedShotDuration(shot),
+      cameraMove: shot.cameraMove,
+    }));
     if (units.length === 0) {
       if (!options.renderTitleCard) {
         throw new Error('镜头列表为空，且未提供片头生成器');
@@ -1135,11 +1259,13 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
           console.warn('[ffmpeg-pipeline] audio preparation failed, using silent track:', error);
           audioPath = null;
         }
-        if (audioPath && existsSync(audioPath) && audioOverflow === 'extend') {
+        if (audioPath && existsSync(audioPath)) {
           const audioDuration = await probeAudioDuration(audioPath, signal);
-          if (audioDuration > unit.durationSec) {
-            effectiveDuration = Math.min(120, Math.ceil((audioDuration + 0.25) * 10) / 10);
-          }
+          effectiveDuration = computeEffectiveShotDuration(
+            unit.durationSec,
+            audioDuration,
+            audioOverflow,
+          );
         }
       }
       assertNotAborted(signal);
@@ -1161,7 +1287,7 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
               signal,
               unit.shot.trimStartSec,
             );
-            videoReady = existsSync(rawVideoPath) && (await readFile(rawVideoPath)).length > 500;
+            videoReady = existsSync(rawVideoPath) && (await stat(rawVideoPath)).size > 500;
           } catch (error) {
             if (isAbortSignalError(error) || signal?.aborted) throw error;
             console.warn('[ffmpeg-pipeline] existing shot video unusable, re-rendering:', error);
@@ -1181,7 +1307,9 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
             cameraMove: unit.cameraMove,
             resolution,
             fps,
-            transition: unit.shot.transition,
+            // In episode assembly, boundary transitions are handled by xfade;
+            // only apply the in-shot fade for standalone single-clip exports.
+            transition: units.length === 1 ? unit.shot.transition : undefined,
             signal,
           });
         } else {
@@ -1213,10 +1341,10 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
     report(0.86, '拼接整集 H.264 成片');
     const assembledPath = join(workDir, 'assembled.mp4');
     let assembledDuration = totalDuration;
+    let usedTransitions = false;
     if (clips.length === 1) {
       await copyFile(clips[0]!, assembledPath);
     } else {
-      let usedTransition = false;
       try {
         const result = await assembleClipsWithTransition(
           clips,
@@ -1226,9 +1354,9 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
           fps,
           signal,
         );
-        usedTransition = result.usedTransition;
-        if (usedTransition) assembledDuration = result.durationSec;
-        if (!usedTransition) {
+        usedTransitions = result.usedTransition;
+        if (usedTransitions) assembledDuration = result.durationSec;
+        if (!usedTransitions) {
           await assembleByConcatDemuxer(clips, workDir, assembledPath, signal);
         }
       } catch (error) {
@@ -1236,14 +1364,24 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
         console.warn('[ffmpeg-pipeline] transition assembly failed, falling back to concat copy:', error);
         await assembleByConcatDemuxer(clips, workDir, assembledPath, signal);
         assembledDuration = totalDuration;
-        usedTransition = false;
+        usedTransitions = false;
       }
       if (!existsSync(assembledPath)) {
         await assembleByConcatDemuxer(clips, workDir, assembledPath, signal);
-        assembledDuration = usedTransition ? assembledDuration : totalDuration;
+        assembledDuration = totalDuration;
+        usedTransitions = false;
       }
     }
-    totalDuration = assembledDuration;
+    const timelineTransitions = unitShots
+      .slice(1)
+      .map((_, idx) => (usedTransitions ? resolveBoundaryTransition(unitShots, idx + 1) : null));
+    const timeline = computeEpisodeTimeline(clipDurations, timelineTransitions);
+    if (timeline.length > 0) {
+      const lastSegment = timeline[timeline.length - 1]!;
+      totalDuration = lastSegment.startSec + lastSegment.durationSec;
+    } else {
+      totalDuration = assembledDuration;
+    }
 
     let currentPath = assembledPath;
 
@@ -1290,6 +1428,18 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
         await writeFile(subtitlePath, options.subtitleContent, 'utf8');
       } else if (options.subtitlePath && existsSync(options.subtitlePath)) {
         subtitlePath = options.subtitlePath;
+      } else if (options.subtitleFromShots) {
+        const srt = buildTimelineSrt(
+          units.map((unit, i) => ({
+            dialogue: unit.shot?.dialogue ?? '',
+            startSec: timeline[i]?.startSec ?? 0,
+            durationSec: timeline[i]?.durationSec ?? unit.durationSec,
+          })),
+        );
+        if (srt.trim().length > 0) {
+          subtitlePath = join(workDir, 'subtitles.srt');
+          await writeFile(subtitlePath, srt, 'utf8');
+        }
       }
       if (subtitlePath) {
         report(0.94, '烧录字幕');
@@ -1318,8 +1468,8 @@ export async function renderEpisodeMp4(options: EpisodeExportOptions): Promise<E
     if (!existsSync(outputPath)) {
       throw new Error('FFmpeg 拼接后未发现输出成片');
     }
-    const outputInfo = await readFile(outputPath);
-    if (outputInfo.length < 1000) {
+    const outputInfo = await stat(outputPath);
+    if (outputInfo.size < 1000) {
       throw new Error('FFmpeg 输出的成片文件为空');
     }
     report(1, '成片导出完成');

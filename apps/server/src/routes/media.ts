@@ -1,13 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import {
-  copyFileSync,
-  createReadStream,
-  mkdirSync,
-  renameSync,
-  statSync,
-  unlinkSync,
-} from 'node:fs';
-import os from 'node:os';
+import { createReadStream, mkdirSync } from 'node:fs';
+import { copyFile, rename, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { Router, type Request, type Response } from 'express';
 import multer from 'multer';
@@ -30,10 +23,10 @@ interface UploadedFileLike {
   size: number;
 }
 
-function unlinkSafe(filePath: string | undefined): void {
+async function unlinkSafe(filePath: string | undefined): Promise<void> {
   if (!filePath) return;
   try {
-    unlinkSync(filePath);
+    await unlink(filePath);
   } catch {
     // Already removed/moved; nothing to clean up.
   }
@@ -75,7 +68,9 @@ export function parseByteRange(header: string, size: number): ParsedRange | 'inv
 
 export function createMediaRouter(ctx: RouteContext): Router {
   const router = Router();
-  const uploadTmpDir = path.join(os.tmpdir(), 'drama-mesh-uploads');
+  // Stage uploads on the same filesystem as the media store so the final
+  // rename is atomic and never blocks the event loop on cross-device copies.
+  const uploadTmpDir = path.join(path.dirname(ctx.media.dir), 'tmp');
   mkdirSync(uploadTmpDir, { recursive: true });
   const upload = multer({
     storage: multer.diskStorage({
@@ -120,12 +115,17 @@ export function createMediaRouter(ctx: RouteContext): Router {
           const filename = `upload-${newId()}${originalExt}`;
           const destination = path.join(ctx.media.dir, filename);
           try {
-            renameSync(file.path, destination);
+            await rename(file.path, destination);
           } catch {
-            copyFileSync(file.path, destination);
-            unlinkSafe(file.path);
+            try {
+              await copyFile(file.path, destination);
+            } catch (copyError) {
+              await unlinkSafe(destination);
+              throw copyError;
+            }
+            await unlinkSafe(file.path);
           }
-          const size = statSync(destination).size;
+          const size = (await stat(destination)).size;
           res.status(201).json({
             url: ctx.media.publicUrl(filename),
             filename,
@@ -135,72 +135,81 @@ export function createMediaRouter(ctx: RouteContext): Router {
         } catch (caught) {
           next(caught);
         } finally {
-          unlinkSafe(tempPath);
+          await unlinkSafe(tempPath);
         }
       })();
     });
   });
 
-  router.get('/media/:filename', (req, res) => {
-    const filename = req.params.filename ?? '';
-    const filePath = ctx.media.resolve(filename);
-    if (!filePath) {
-      throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
-    }
-    let stats;
-    try {
-      stats = statSync(filePath);
-    } catch {
-      throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
-    }
-    if (!stats.isFile()) {
-      throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
-    }
-    const size = stats.size;
-    const contentType = mimeForFilename(filename);
-    const rangeHeader = req.header('range');
+  router.get('/media/:filename', (req, res, next) => {
+    void (async () => {
+      try {
+        const filename = req.params.filename ?? '';
+        const filePath = ctx.media.resolve(filename);
+        if (!filePath) {
+          throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
+        }
+        let stats;
+        try {
+          stats = await stat(filePath);
+        } catch {
+          throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
+        }
+        if (!stats.isFile()) {
+          throw new HttpError(404, '媒体文件不存在', 'MEDIA_NOT_FOUND');
+        }
+        const size = stats.size;
+        const contentType = mimeForFilename(filename);
+        const rangeHeader = req.header('range');
 
-    res.setHeader('Accept-Ranges', 'bytes');
-    res.setHeader('Content-Type', contentType);
-    res.setHeader(
-      'Cache-Control',
-      ctx.roomPin.isEnabled() ? 'private, no-store' : 'public, max-age=3600',
-    );
-    res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Type', contentType);
+        res.setHeader(
+          'Cache-Control',
+          ctx.roomPin.isEnabled() ? 'private, no-store' : 'public, max-age=3600',
+        );
+        res.setHeader('X-Content-Type-Options', 'nosniff');
 
-    if (rangeHeader) {
-      const parsed = parseByteRange(rangeHeader, size);
-      if (parsed === 'invalid') {
-        res.status(416);
-        res.setHeader('Content-Range', `bytes */${size}`);
-        res.json({ error: '请求范围超出文件大小', code: 'RANGE_NOT_SATISFIABLE' });
-        return;
-      }
-      if (parsed) {
-        const { start, end } = parsed;
-        res.status(206);
-        res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
-        res.setHeader('Content-Length', String(end - start + 1));
-        if (req.method === 'HEAD') {
+        if (rangeHeader) {
+          const parsed = parseByteRange(rangeHeader, size);
+          if (parsed === 'invalid') {
+            res.status(416);
+            res.setHeader('Content-Range', `bytes */${size}`);
+            res.json({ error: '请求范围超出文件大小', code: 'RANGE_NOT_SATISFIABLE' });
+            return;
+          }
+          if (parsed) {
+            const { start, end } = parsed;
+            res.status(206);
+            res.setHeader('Content-Range', `bytes ${start}-${end}/${size}`);
+            res.setHeader('Content-Length', String(end - start + 1));
+            if (req.method === 'HEAD') {
+              res.end();
+              return;
+            }
+            const stream = createReadStream(filePath, { start, end }).on('error', () =>
+              res.destroy(),
+            );
+            res.on('close', () => stream.destroy());
+            stream.pipe(res);
+            return;
+          }
+        }
+
+        res.status(200);
+        res.setHeader('Content-Length', String(size));
+        if (req.method === 'HEAD' || size === 0) {
           res.end();
           return;
         }
-        const stream = createReadStream(filePath, { start, end }).on('error', () => res.destroy());
+        const stream = createReadStream(filePath).on('error', () => res.destroy());
         res.on('close', () => stream.destroy());
         stream.pipe(res);
-        return;
+      } catch (caught) {
+        if (!res.headersSent) next(caught);
+        else res.destroy();
       }
-    }
-
-    res.status(200);
-    res.setHeader('Content-Length', String(size));
-    if (req.method === 'HEAD' || size === 0) {
-      res.end();
-      return;
-    }
-    const stream = createReadStream(filePath).on('error', () => res.destroy());
-    res.on('close', () => stream.destroy());
-    stream.pipe(res);
+    })();
   });
 
   return router;

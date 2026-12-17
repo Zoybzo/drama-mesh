@@ -2,7 +2,6 @@ import { existsSync } from 'node:fs';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
-  formatSrtTimestamp,
   type Asset,
   type BatchShotTarget,
   type Episode,
@@ -88,30 +87,16 @@ function isAbortError(error: unknown): boolean {
   );
 }
 
-function buildEpisodeSrt(shots: Shot[]): string {
-  const blocks: string[] = [];
-  let cursor = 0;
-  let index = 1;
-  for (const shot of shots) {
-    const duration = Math.max(0.5, Number.isFinite(shot.durationSec) ? shot.durationSec : 3);
-    const lines = shot.dialogue
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    if (lines.length > 0) {
-      const perLine = duration / lines.length;
-      lines.forEach((line, i) => {
-        const start = cursor + i * perLine;
-        const end = cursor + (i + 1) * perLine;
-        blocks.push(
-          `${index}\n${formatSrtTimestamp(start)} --> ${formatSrtTimestamp(end)}\n${line}\n`,
-        );
-        index += 1;
-      });
-    }
-    cursor += duration;
+const MAX_RETRY_CACHE = 200;
+
+function cacheSet<K, V>(map: Map<K, V>, key: K, value: V): void {
+  if (map.has(key)) map.delete(key);
+  map.set(key, value);
+  while (map.size > MAX_RETRY_CACHE) {
+    const oldest = map.keys().next();
+    if (oldest.done) break;
+    map.delete(oldest.value);
   }
-  return blocks.join('\n');
 }
 
 /**
@@ -159,8 +144,8 @@ export class ExportManager {
     target: BatchShotTarget,
     actor: Actor,
   ): void {
-    this.jobFailedItemIds.set(job.id, []);
-    this.jobRetryContexts.set(job.id, {
+    cacheSet(this.jobFailedItemIds, job.id, []);
+    cacheSet(this.jobRetryContexts, job.id, {
       projectId: project.id,
       episodeId: episode.id,
       kind: 'shots',
@@ -185,8 +170,8 @@ export class ExportManager {
   }
 
   startBatchAssetsJob(job: RenderJob, project: Project, assets: Asset[], actor: Actor): void {
-    this.jobFailedItemIds.set(job.id, []);
-    this.jobRetryContexts.set(job.id, {
+    cacheSet(this.jobFailedItemIds, job.id, []);
+    cacheSet(this.jobRetryContexts, job.id, {
       projectId: project.id,
       episodeId: job.episodeId ?? '',
       kind: 'assets',
@@ -210,14 +195,19 @@ export class ExportManager {
   /** Failed item ids recorded for a batch job (empty when none / unknown job). */
   getJobFailedItemIds(jobId: string): string[] {
     const ids = this.jobFailedItemIds.get(jobId);
-    return ids ? [...ids] : [];
+    if (ids) return [...ids];
+    const persisted = this.deps.store.getJob(jobId)?.failedItemIds;
+    return persisted ? [...persisted] : [];
   }
 
-  /** Attach in-memory failed item ids onto a RenderJob for API responses. */
+  /** Attach failed item ids onto a RenderJob for API responses. */
   attachFailedItemIds(job: RenderJob): RenderJob {
     const ids = this.jobFailedItemIds.get(job.id);
-    if (!ids || ids.length === 0) return job;
-    return { ...job, failedItemIds: [...ids] };
+    if (ids && ids.length > 0) return { ...job, failedItemIds: [...ids] };
+    if (job.failedItemIds && job.failedItemIds.length > 0) {
+      return { ...job, failedItemIds: [...job.failedItemIds] };
+    }
+    return job;
   }
 
   /**
@@ -226,11 +216,41 @@ export class ExportManager {
    * retry context is no longer available.
    */
   retryFailedJob(jobId: string, actor: Actor): RenderJob | null {
-    const failedIds = this.jobFailedItemIds.get(jobId);
-    if (!failedIds || failedIds.length === 0) return null;
-    const retryContext = this.jobRetryContexts.get(jobId);
-    if (!retryContext) return null;
     const { store } = this.deps;
+    const dbJob = store.getJob(jobId);
+    const failedIds = this.jobFailedItemIds.get(jobId) ?? dbJob?.failedItemIds ?? [];
+    if (failedIds.length === 0) return null;
+    let retryContext = this.jobRetryContexts.get(jobId);
+    if (!retryContext && dbJob) {
+      const episodeId = dbJob.episodeId ?? '';
+      if (dbJob.type === 'batch_assets') {
+        retryContext = {
+          projectId: dbJob.projectId,
+          episodeId,
+          kind: 'assets',
+          actor,
+        };
+      } else if (
+        dbJob.type === 'batch_frames' ||
+        dbJob.type === 'batch_videos' ||
+        dbJob.type === 'batch_audio'
+      ) {
+        const target: BatchShotTarget =
+          dbJob.type === 'batch_videos'
+            ? 'video'
+            : dbJob.type === 'batch_audio'
+              ? 'audio'
+              : 'start_frame';
+        retryContext = {
+          projectId: dbJob.projectId,
+          episodeId,
+          kind: 'shots',
+          target,
+          actor,
+        };
+      }
+    }
+    if (!retryContext) return null;
     const project = store.getProject(retryContext.projectId);
     if (!project) return null;
     const failedSet = new Set(failedIds);
@@ -290,7 +310,15 @@ export class ExportManager {
     patch: Partial<
       Pick<
         RenderJob,
-        'status' | 'progress' | 'stage' | 'outputUrl' | 'error' | 'shotId' | 'totalItems' | 'completedItems'
+        | 'status'
+        | 'progress'
+        | 'stage'
+        | 'outputUrl'
+        | 'error'
+        | 'shotId'
+        | 'totalItems'
+        | 'completedItems'
+        | 'failedItemIds'
       >
     >,
   ): RenderJob | undefined {
@@ -346,14 +374,14 @@ export class ExportManager {
 
     let release: (() => void) | null = null;
     let outputPath = '';
+    let lastProgress = 0;
+    let lastStage = '';
     try {
       release = await this.exportSemaphore.acquire(signal);
       const shots = store.listShotsByEpisode(episode.id);
       const filename = `episode-export-${episode.id}-${job.id}.mp4`;
       outputPath = path.join(media.dir, filename);
       const outputUrl = media.publicUrl(filename);
-      let lastProgress = 0;
-      let lastStage = '';
 
       const report = (progress: number, stage: string): void => {
         const pct = Math.max(lastProgress, Math.min(99, Math.round(progress * 100)));
@@ -364,9 +392,9 @@ export class ExportManager {
       };
 
       this.emit(job, { status: 'running', progress: 1, stage: '准备导出资源' });
+      lastProgress = Math.max(lastProgress, 1);
 
       const burnSubtitles = options.burnSubtitles !== false;
-      const subtitleContent = burnSubtitles ? buildEpisodeSrt(shots) : null;
       const localBgm = episode.bgmUrl ? media.localPathFromUrl(episode.bgmUrl) : null;
       const bgmPath =
         options.includeBgm !== false && localBgm && existsSync(localBgm) ? localBgm : null;
@@ -402,7 +430,7 @@ export class ExportManager {
         bgmDucking: options.bgmDucking !== false,
         includeBgm: options.includeBgm !== false,
         normalizeLoudness: options.normalizeLoudness !== false,
-        subtitleContent,
+        subtitleFromShots: burnSubtitles,
         burnSubtitles,
         signal,
       });
@@ -423,7 +451,7 @@ export class ExportManager {
       }
       this.emit(job, {
         status: 'failed',
-        progress: Math.min(99, job.progress),
+        progress: Math.min(99, Math.max(lastProgress, 1)),
         stage: isAbortError(error) ? '导出已取消' : '导出失败',
         error: message.slice(0, 500),
       });
@@ -464,9 +492,10 @@ export class ExportManager {
     let release: (() => void) | null = null;
     let completed = 0;
     let succeeded = 0;
+    let lastProgress = 0;
     const failures: string[] = [];
     const failedIds = this.jobFailedItemIds.get(job.id) ?? [];
-    this.jobFailedItemIds.set(job.id, failedIds);
+    cacheSet(this.jobFailedItemIds, job.id, failedIds);
     try {
       release = await this.exportSemaphore.acquire(signal);
       const label = `批量生成 ${total} 项`;
@@ -488,11 +517,13 @@ export class ExportManager {
           if (!signal.aborted) {
             completed += 1;
             const pct = Math.min(99, Math.round((completed / total) * 100));
+            lastProgress = Math.max(lastProgress, pct);
             this.emit(job, {
               status: 'running',
               progress: pct,
               stage: `${label} · 已完成 ${completed}/${total}`,
               completedItems: completed,
+              failedItemIds: [...failedIds],
             });
           }
         }
@@ -504,6 +535,7 @@ export class ExportManager {
           progress: 100,
           stage: '批量生成失败',
           completedItems: completed,
+          failedItemIds: [...failedIds],
           error: failures.join('; ').slice(0, 500),
         });
       } else {
@@ -514,15 +546,17 @@ export class ExportManager {
             `批量生成完成 · 成功 ${succeeded}/${total}` +
             (failures.length > 0 ? ` · 失败 ${failures.length}` : ''),
           completedItems: completed,
+          failedItemIds: [...failedIds],
           error: failures.length > 0 ? failures.join('; ').slice(0, 500) : '',
         });
       }
     } catch (error) {
       this.emit(job, {
         status: 'failed',
-        progress: Math.min(99, job.progress),
+        progress: Math.min(99, Math.max(lastProgress, 1)),
         stage: isAbortError(error) ? '批量生成已取消' : '批量生成失败',
         completedItems: completed,
+        failedItemIds: [...failedIds],
         error: (isAbortError(error) ? '任务已取消' : errorMessage(error)).slice(0, 500),
       });
     } finally {
@@ -539,7 +573,7 @@ export class ExportManager {
     signal: AbortSignal,
   ): Promise<void> {
     const { store, media, ffmpegAvailable } = this.deps;
-    const current = store.getShot(shot.id) ?? shot;
+    let current = store.getShot(shot.id) ?? shot;
     if (target === 'start_frame' || target === 'end_frame') {
       const frame = target === 'end_frame' ? 'end' : 'start';
       const produced = await produceShotFrame(store, project, current, frame, media);
@@ -567,7 +601,25 @@ export class ExportManager {
       }
       if (!startBuffer) {
         const producedFrame = await produceShotFrame(store, project, current, 'start', media);
+        if (signal.aborted) throw abortError();
+        const savedFrame = media.saveBuffer(
+          producedFrame.buffer,
+          producedFrame.extension,
+          'frame-start-',
+        );
+        const updatedWithFrame = store.appendShotMediaTake(
+          current.id,
+          {
+            kind: 'start_frame',
+            url: savedFrame.url,
+            engine: producedFrame.engine,
+            prompt: producedFrame.compiledPrompt.generationPrompt,
+          },
+          actor.name,
+        );
+        if (updatedWithFrame) current = updatedWithFrame;
         startBuffer = producedFrame.buffer;
+        this.broadcastShot(project.id, current.id, actor);
       }
       if (signal.aborted) throw abortError();
       const produced = await produceShotVideo(store, project, current, {
@@ -655,9 +707,10 @@ export class ExportManager {
     let release: (() => void) | null = null;
     let completed = 0;
     let succeeded = 0;
+    let lastProgress = 0;
     const failures: string[] = [];
     const failedIds = this.jobFailedItemIds.get(job.id) ?? [];
-    this.jobFailedItemIds.set(job.id, failedIds);
+    cacheSet(this.jobFailedItemIds, job.id, failedIds);
     try {
       release = await this.exportSemaphore.acquire(signal);
       await runPool(assets, () => this.batchConcurrency, async (asset) => {
@@ -682,11 +735,13 @@ export class ExportManager {
           if (!signal.aborted) {
             completed += 1;
             const pct = Math.min(99, Math.round((completed / total) * 100));
+            lastProgress = Math.max(lastProgress, pct);
             this.emit(job, {
               status: 'running',
               progress: pct,
               stage: `批量生成资产卡 · 已完成 ${completed}/${total}`,
               completedItems: completed,
+              failedItemIds: [...failedIds],
             });
           }
         }
@@ -698,6 +753,7 @@ export class ExportManager {
           progress: 100,
           stage: '批量生成资产失败',
           completedItems: completed,
+          failedItemIds: [...failedIds],
           error: failures.join('; ').slice(0, 500),
         });
       } else {
@@ -708,15 +764,17 @@ export class ExportManager {
             `批量生成资产完成 · 成功 ${succeeded}/${total}` +
             (failures.length > 0 ? ` · 失败 ${failures.length}` : ''),
           completedItems: completed,
+          failedItemIds: [...failedIds],
           error: failures.length > 0 ? failures.join('; ').slice(0, 500) : '',
         });
       }
     } catch (error) {
       this.emit(job, {
         status: 'failed',
-        progress: Math.min(99, job.progress),
+        progress: Math.min(99, Math.max(lastProgress, 1)),
         stage: isAbortError(error) ? '批量生成已取消' : '批量生成资产失败',
         completedItems: completed,
+        failedItemIds: [...failedIds],
         error: (isAbortError(error) ? '任务已取消' : errorMessage(error)).slice(0, 500),
       });
     } finally {

@@ -490,7 +490,8 @@ export function createShotsRouter(ctx: RouteContext): Router {
         model,
         durationSec: shot.durationSec,
         alreadyHasMedia: !isTargetMissing(shot, target),
-        estimatedUnits: 1,
+        // batch_audio rejects shots without dialogue, so do not bill them in preview.
+        estimatedUnits: target === 'audio' && !shot.dialogue.trim() ? 0 : 1,
       };
     });
     const estimatedUnits = items.reduce((sum, item) => sum + item.estimatedUnits, 0);
