@@ -22,6 +22,8 @@ import type {
   ReviewPin,
   ScriptScene,
   Shot,
+  ShotMediaKind,
+  ShotMediaTake,
   ShotSize,
   ShotStatus,
   StudioRole,
@@ -106,7 +108,7 @@ function mapProjectSummary(row: Row): ProjectSummary {
 }
 
 function mapEpisode(row: Row): Episode {
-  return {
+  const episode: Episode = {
     id: str(row, 'id'),
     projectId: str(row, 'project_id'),
     episodeNumber: num(row, 'episode_number', 1),
@@ -117,6 +119,11 @@ function mapEpisode(row: Row): Episode {
     createdAt: str(row, 'created_at'),
     updatedAt: str(row, 'updated_at'),
   };
+  const bgmUrl = optStr(row, 'bgm_url');
+  if (bgmUrl) episode.bgmUrl = bgmUrl;
+  const bgmName = optStr(row, 'bgm_name');
+  if (bgmName) episode.bgmName = bgmName;
+  return episode;
 }
 
 function mapDialogueLines(value: unknown): DialogueLine[] {
@@ -178,6 +185,32 @@ function mapAsset(row: Row): Asset {
   };
 }
 
+const SHOT_MEDIA_KINDS: ShotMediaKind[] = ['start_frame', 'end_frame', 'video', 'audio'];
+
+function mapMediaHistory(value: unknown): ShotMediaTake[] {
+  return jsonArray<Partial<ShotMediaTake>>(value)
+    .filter(
+      (item) =>
+        !!item &&
+        typeof item.id === 'string' &&
+        typeof item.url === 'string' &&
+        typeof item.kind === 'string' &&
+        (SHOT_MEDIA_KINDS as string[]).includes(item.kind),
+    )
+    .map((item) => {
+      const take: ShotMediaTake = {
+        id: item.id as string,
+        kind: item.kind as ShotMediaKind,
+        url: item.url as string,
+        createdAt: typeof item.createdAt === 'string' ? item.createdAt : '',
+      };
+      if (typeof item.engine === 'string' && item.engine) take.engine = item.engine;
+      if (typeof item.prompt === 'string' && item.prompt) take.prompt = item.prompt;
+      if (typeof item.createdBy === 'string' && item.createdBy) take.createdBy = item.createdBy;
+      return take;
+    });
+}
+
 function mapShot(row: Row): Shot {
   const shot: Shot = {
     id: str(row, 'id'),
@@ -194,12 +227,14 @@ function mapShot(row: Row): Shot {
     emotion: str(row, 'emotion'),
     boundAssetIds: jsonArray<string>(row.bound_asset_ids).filter((id) => typeof id === 'string'),
     status: str(row, 'status') as ShotStatus,
+    mediaHistory: mapMediaHistory(row.media_history),
     version: num(row, 'version', 1),
     updatedBy: str(row, 'updated_by'),
     updatedAt: str(row, 'updated_at'),
   };
   const optional: Array<[keyof Shot, string]> = [
     ['sceneId', 'scene_id'],
+    ['wardrobeId', 'wardrobe_id'],
     ['speakerAssetId', 'speaker_asset_id'],
     ['assigneeName', 'assignee_name'],
     ['assigneeRole', 'assignee_role'],
@@ -283,6 +318,14 @@ function mapJob(row: Row): RenderJob {
   if (outputUrl) job.outputUrl = outputUrl;
   const error = optStr(row, 'error');
   if (error) job.error = error;
+  const shotId = optStr(row, 'shot_id');
+  if (shotId) job.shotId = shotId;
+  if (row.total_items !== null && row.total_items !== undefined) {
+    job.totalItems = num(row, 'total_items');
+  }
+  if (row.completed_items !== null && row.completed_items !== undefined) {
+    job.completedItems = num(row, 'completed_items');
+  }
   return job;
 }
 
@@ -309,6 +352,8 @@ export const DEFAULT_PROVIDER_SETTINGS: ProviderSettings = {
     baseUrl: '',
     apiKey: '',
     model: '',
+    asyncMode: 'auto',
+    pollPath: '',
   },
   tts: {
     enabled: false,
@@ -345,6 +390,8 @@ export interface CreateEpisodeData {
   episodeNumber?: number;
   orderIndex?: number;
   bgmVolume: number;
+  bgmUrl?: string | null;
+  bgmName?: string | null;
 }
 
 export type UpdateEpisodeData = Partial<Omit<CreateEpisodeData, 'orderIndex'>> & { orderIndex?: number };
@@ -404,6 +451,7 @@ export interface CreateShotData {
   speakerAssetId?: string | null;
   emotion: string;
   boundAssetIds: string[];
+  wardrobeId?: string | null;
   orderIndex?: number;
   status: ShotStatus;
 }
@@ -421,6 +469,7 @@ export interface UpdateShotData {
   speakerAssetId?: string | null;
   emotion?: string;
   boundAssetIds?: string[];
+  wardrobeId?: string | null;
   orderIndex?: number;
   status?: ShotStatus;
   assigneeName?: string | null;
@@ -429,6 +478,14 @@ export interface UpdateShotData {
   endFrameUrl?: string | null;
   videoUrl?: string | null;
   audioUrl?: string | null;
+}
+
+export interface ShotMediaTakeInput {
+  id?: string;
+  kind: ShotMediaKind;
+  url: string;
+  engine?: string;
+  prompt?: string;
 }
 
 export interface CreatePinData {
@@ -462,6 +519,22 @@ export interface PinContext {
   pin: ReviewPin;
   shot: Shot;
   projectId: string;
+}
+
+const MAX_TAKES_PER_KIND = 20;
+
+function trimMediaHistory(history: ShotMediaTake[]): ShotMediaTake[] {
+  const counts = new Map<ShotMediaKind, number>();
+  const result: ShotMediaTake[] = [];
+  // Walk backwards so the newest takes per kind are kept, then restore order.
+  for (let i = history.length - 1; i >= 0; i -= 1) {
+    const take = history[i]!;
+    const count = counts.get(take.kind) ?? 0;
+    if (count >= MAX_TAKES_PER_KIND) continue;
+    counts.set(take.kind, count + 1);
+    result.push(take);
+  }
+  return result.reverse();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -621,8 +694,8 @@ export class StudioStore {
     const nextOrder =
       data.orderIndex ?? (existing.reduce((max, ep) => Math.max(max, ep.orderIndex), -1) + 1);
     this.db.run(
-      `INSERT INTO episodes (id, project_id, episode_number, title, synopsis, order_index, bgm_volume, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO episodes (id, project_id, episode_number, title, synopsis, order_index, bgm_volume, bgm_url, bgm_name, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       projectId,
       nextNumber,
@@ -630,6 +703,8 @@ export class StudioStore {
       data.synopsis,
       nextOrder,
       data.bgmVolume,
+      data.bgmUrl || null,
+      data.bgmName || null,
       ts,
       ts,
     );
@@ -640,13 +715,19 @@ export class StudioStore {
     const existing = this.getEpisode(id);
     if (!existing) return undefined;
     const ts = nowIso();
+    const bgmUrl =
+      data.bgmUrl !== undefined ? (data.bgmUrl || null) : (existing.bgmUrl ?? null);
+    const bgmName =
+      data.bgmName !== undefined ? (data.bgmName || null) : (existing.bgmName ?? null);
     this.db.run(
-      `UPDATE episodes SET episode_number = ?, title = ?, synopsis = ?, order_index = ?, bgm_volume = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE episodes SET episode_number = ?, title = ?, synopsis = ?, order_index = ?, bgm_volume = ?, bgm_url = ?, bgm_name = ?, updated_at = ? WHERE id = ?`,
       data.episodeNumber ?? existing.episodeNumber,
       data.title ?? existing.title,
       data.synopsis ?? existing.synopsis,
       data.orderIndex ?? existing.orderIndex,
       data.bgmVolume ?? existing.bgmVolume,
+      bgmUrl,
+      bgmName,
       ts,
       id,
     );
@@ -874,8 +955,35 @@ export class StudioStore {
   }
 
   deleteAsset(id: string): boolean {
-    const result = this.db.run('DELETE FROM assets WHERE id = ?', id);
-    return Number(result.changes) > 0;
+    const asset = this.getAsset(id);
+    if (!asset) return false;
+    return this.db.transaction(() => {
+      const rows = this.db.all<Row>(
+        `SELECT s.id, s.bound_asset_ids, s.speaker_asset_id FROM shots s JOIN episodes e ON s.episode_id = e.id
+         WHERE e.project_id = ?`,
+        asset.projectId,
+      );
+      const ts = nowIso();
+      for (const row of rows) {
+        const shotId = str(row, 'id');
+        const bound = jsonArray<string>(row.bound_asset_ids).filter((boundId) => boundId !== id);
+        const speaker = optStr(row, 'speaker_asset_id');
+        const boundChanged = bound.length !== jsonArray<string>(row.bound_asset_ids).length;
+        if (boundChanged) {
+          this.db.run(
+            'UPDATE shots SET bound_asset_ids = ?, updated_at = ? WHERE id = ?',
+            JSON.stringify(bound),
+            ts,
+            shotId,
+          );
+        }
+        if (speaker === id) {
+          this.db.run('UPDATE shots SET speaker_asset_id = NULL, updated_at = ? WHERE id = ?', ts, shotId);
+        }
+      }
+      const result = this.db.run('DELETE FROM assets WHERE id = ?', id);
+      return Number(result.changes) > 0;
+    });
   }
 
   /* ----------------------------- Shots ---------------------------------- */
@@ -912,15 +1020,41 @@ export class StudioStore {
     return { shot, episode, projectId: episode.projectId };
   }
 
+  private resolveEpisodeProject(episodeId: string): string | undefined {
+    const episode = this.getEpisode(episodeId);
+    return episode?.projectId;
+  }
+
+  private validateShotReferences(
+    episodeId: string,
+    sceneId: string | null | undefined,
+    speakerAssetId: string | null | undefined,
+  ): void {
+    if (sceneId) {
+      const scene = this.getScene(sceneId);
+      if (!scene || scene.episodeId !== episodeId) {
+        throw new StoreError('Scene does not belong to this episode', 'INVALID_REFERENCE');
+      }
+    }
+    if (speakerAssetId) {
+      const projectId = this.resolveEpisodeProject(episodeId);
+      const asset = this.getAsset(speakerAssetId);
+      if (!asset || !projectId || asset.projectId !== projectId) {
+        throw new StoreError('Speaker asset does not belong to this project', 'INVALID_REFERENCE');
+      }
+    }
+  }
+
   createShot(episodeId: string, data: CreateShotData, actorName: string): Shot {
+    this.validateShotReferences(episodeId, data.sceneId ?? null, data.speakerAssetId ?? null);
     const ts = nowIso();
     const id = newId('sht');
     const siblings = this.listShotsByEpisode(episodeId);
     const orderIndex =
       data.orderIndex ?? (siblings.reduce((max, shot) => Math.max(max, shot.orderIndex), -1) + 1);
     this.db.run(
-      `INSERT INTO shots (id, episode_id, scene_id, order_index, title, shot_size, camera_move, duration_sec, transition, visual_prompt, negative_prompt, dialogue, speaker_asset_id, emotion, bound_asset_ids, start_frame_url, end_frame_url, video_url, audio_url, status, assignee_name, assignee_role, version, updated_by, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, ?, NULL, NULL, 1, ?, ?)`,
+      `INSERT INTO shots (id, episode_id, scene_id, order_index, title, shot_size, camera_move, duration_sec, transition, visual_prompt, negative_prompt, dialogue, speaker_asset_id, emotion, wardrobe_id, bound_asset_ids, media_history, start_frame_url, end_frame_url, video_url, audio_url, status, assignee_name, assignee_role, version, updated_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, NULL, NULL, NULL, ?, NULL, NULL, 1, ?, ?)`,
       id,
       episodeId,
       data.sceneId ?? null,
@@ -935,6 +1069,7 @@ export class StudioStore {
       data.dialogue,
       data.speakerAssetId ?? null,
       data.emotion,
+      data.wardrobeId ?? null,
       JSON.stringify(data.boundAssetIds),
       data.status,
       actorName,
@@ -946,27 +1081,50 @@ export class StudioStore {
   updateShot(id: string, data: UpdateShotData, actorName: string): Shot | undefined {
     const existing = this.getShot(id);
     if (!existing) return undefined;
+    const sceneId =
+      data.sceneId !== undefined ? data.sceneId : (existing.sceneId ?? null);
+    const speakerAssetId =
+      data.speakerAssetId !== undefined ? data.speakerAssetId : (existing.speakerAssetId ?? null);
+    this.validateShotReferences(existing.episodeId, sceneId, speakerAssetId);
     const ts = nowIso();
     const pickText = <K extends keyof UpdateShotData>(key: K, fallback: string): string => {
       const value = data[key];
       return typeof value === 'string' ? value : fallback;
     };
-    const sceneId =
-      data.sceneId !== undefined ? data.sceneId : (existing.sceneId ?? null);
-    const speakerAssetId =
-      data.speakerAssetId !== undefined ? data.speakerAssetId : (existing.speakerAssetId ?? null);
     const assigneeName =
       data.assigneeName !== undefined ? data.assigneeName : (existing.assigneeName ?? null);
     const assigneeRole =
       data.assigneeRole !== undefined ? data.assigneeRole : (existing.assigneeRole ?? null);
+    const wardrobeId =
+      data.wardrobeId !== undefined ? data.wardrobeId : (existing.wardrobeId ?? null);
     const startFrameUrl =
       data.startFrameUrl !== undefined ? data.startFrameUrl : (existing.startFrameUrl ?? null);
     const endFrameUrl =
       data.endFrameUrl !== undefined ? data.endFrameUrl : (existing.endFrameUrl ?? null);
     const videoUrl = data.videoUrl !== undefined ? data.videoUrl : (existing.videoUrl ?? null);
     const audioUrl = data.audioUrl !== undefined ? data.audioUrl : (existing.audioUrl ?? null);
+    const history = [...(existing.mediaHistory ?? [])];
+    const uploadCandidates: Array<[ShotMediaKind, string | null | undefined, string | undefined, string | null | undefined]> = [
+      ['start_frame', startFrameUrl, existing.startFrameUrl, data.startFrameUrl],
+      ['end_frame', endFrameUrl, existing.endFrameUrl, data.endFrameUrl],
+      ['video', videoUrl, existing.videoUrl, data.videoUrl],
+      ['audio', audioUrl, existing.audioUrl, data.audioUrl],
+    ];
+    for (const [kind, nextUrl, previousUrl, incoming] of uploadCandidates) {
+      if (typeof incoming === 'string' && incoming.length > 0 && incoming !== previousUrl) {
+        history.push({
+          id: newId('take'),
+          kind,
+          url: nextUrl as string,
+          engine: 'upload',
+          createdAt: ts,
+          createdBy: actorName,
+        });
+      }
+    }
+    const mediaHistory = trimMediaHistory(history);
     this.db.run(
-      `UPDATE shots SET scene_id = ?, order_index = ?, title = ?, shot_size = ?, camera_move = ?, duration_sec = ?, transition = ?, visual_prompt = ?, negative_prompt = ?, dialogue = ?, speaker_asset_id = ?, emotion = ?, bound_asset_ids = ?, start_frame_url = ?, end_frame_url = ?, video_url = ?, audio_url = ?, status = ?, assignee_name = ?, assignee_role = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE shots SET scene_id = ?, order_index = ?, title = ?, shot_size = ?, camera_move = ?, duration_sec = ?, transition = ?, visual_prompt = ?, negative_prompt = ?, dialogue = ?, speaker_asset_id = ?, emotion = ?, wardrobe_id = ?, bound_asset_ids = ?, media_history = ?, start_frame_url = ?, end_frame_url = ?, video_url = ?, audio_url = ?, status = ?, assignee_name = ?, assignee_role = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
       sceneId ?? null,
       data.orderIndex ?? existing.orderIndex,
       pickText('title', existing.title),
@@ -979,7 +1137,9 @@ export class StudioStore {
       pickText('dialogue', existing.dialogue),
       speakerAssetId ?? null,
       pickText('emotion', existing.emotion),
+      wardrobeId || null,
       JSON.stringify(data.boundAssetIds ?? existing.boundAssetIds),
+      JSON.stringify(mediaHistory),
       startFrameUrl || null,
       endFrameUrl || null,
       videoUrl || null,
@@ -993,6 +1153,76 @@ export class StudioStore {
       id,
     );
     return this.getShot(id);
+  }
+
+  appendShotMediaTake(
+    shotId: string,
+    takeInput: ShotMediaTakeInput,
+    actorName: string,
+  ): Shot | undefined {
+    const existing = this.getShot(shotId);
+    if (!existing) return undefined;
+    const ts = nowIso();
+    const take: ShotMediaTake = {
+      id: takeInput.id && takeInput.id.length > 0 ? takeInput.id : newId('take'),
+      kind: takeInput.kind,
+      url: takeInput.url,
+      createdAt: ts,
+      createdBy: actorName,
+    };
+    if (takeInput.engine) take.engine = takeInput.engine;
+    if (takeInput.prompt) take.prompt = takeInput.prompt;
+    const history = trimMediaHistory([...(existing.mediaHistory ?? []), take]);
+    const columnByKind: Record<ShotMediaKind, 'start_frame_url' | 'end_frame_url' | 'video_url' | 'audio_url'> = {
+      start_frame: 'start_frame_url',
+      end_frame: 'end_frame_url',
+      video: 'video_url',
+      audio: 'audio_url',
+    };
+    const column = columnByKind[take.kind];
+    this.db.run(
+      `UPDATE shots SET ${column} = ?, media_history = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      take.url,
+      JSON.stringify(history),
+      existing.version + 1,
+      actorName,
+      ts,
+      shotId,
+    );
+    return this.getShot(shotId);
+  }
+
+  selectShotMediaTake(
+    shotId: string,
+    kind: ShotMediaKind,
+    takeId: string,
+    actorName: string,
+  ): Shot | undefined {
+    const existing = this.getShot(shotId);
+    if (!existing) return undefined;
+    const take = (existing.mediaHistory ?? []).find(
+      (item) => item.kind === kind && item.id === takeId,
+    );
+    if (!take) {
+      throw new StoreError('Media take not found for this shot', 'INVALID_TAKE');
+    }
+    const columnByKind: Record<ShotMediaKind, 'start_frame_url' | 'end_frame_url' | 'video_url' | 'audio_url'> = {
+      start_frame: 'start_frame_url',
+      end_frame: 'end_frame_url',
+      video: 'video_url',
+      audio: 'audio_url',
+    };
+    const column = columnByKind[kind];
+    const ts = nowIso();
+    this.db.run(
+      `UPDATE shots SET ${column} = ?, version = ?, updated_by = ?, updated_at = ? WHERE id = ?`,
+      take.url,
+      existing.version + 1,
+      actorName,
+      ts,
+      shotId,
+    );
+    return this.getShot(shotId);
   }
 
   claimShot(id: string, assigneeName: string, assigneeRole: StudioRole, actorName: string): Shot | undefined {
@@ -1194,16 +1424,26 @@ export class StudioStore {
 
   /* ------------------------------ Jobs ---------------------------------- */
 
-  createJob(input: { projectId: string; episodeId: string; type: RenderJobType }): RenderJob {
+  createJob(input: {
+    projectId: string;
+    episodeId?: string;
+    type: RenderJobType;
+    shotId?: string;
+    totalItems?: number;
+    completedItems?: number;
+  }): RenderJob {
     const id = newId('job');
     const ts = nowIso();
     this.db.run(
-      `INSERT INTO render_jobs (id, project_id, episode_id, type, status, progress, stage, output_url, error, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'queued', 0, '排队中', NULL, NULL, ?, ?)`,
+      `INSERT INTO render_jobs (id, project_id, episode_id, shot_id, type, status, progress, stage, total_items, completed_items, output_url, error, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'queued', 0, '排队中', ?, ?, NULL, NULL, ?, ?)`,
       id,
       input.projectId,
-      input.episodeId,
+      input.episodeId ?? '',
+      input.shotId ?? null,
       input.type,
+      input.totalItems ?? null,
+      input.completedItems ?? null,
       ts,
       ts,
     );
@@ -1212,7 +1452,19 @@ export class StudioStore {
 
   updateJob(
     id: string,
-    patch: Partial<Pick<RenderJob, 'status' | 'progress' | 'stage' | 'outputUrl' | 'error'>>,
+    patch: Partial<
+      Pick<
+        RenderJob,
+        | 'status'
+        | 'progress'
+        | 'stage'
+        | 'outputUrl'
+        | 'error'
+        | 'shotId'
+        | 'totalItems'
+        | 'completedItems'
+      >
+    >,
   ): RenderJob | undefined {
     const existing = this.getJob(id);
     if (!existing) return undefined;
@@ -1222,11 +1474,19 @@ export class StudioStore {
     const stage = patch.stage ?? existing.stage;
     const outputUrl = patch.outputUrl !== undefined ? patch.outputUrl : (existing.outputUrl ?? null);
     const error = patch.error !== undefined ? patch.error : (existing.error ?? null);
+    const shotId = patch.shotId !== undefined ? patch.shotId : (existing.shotId ?? null);
+    const totalItems =
+      patch.totalItems !== undefined ? patch.totalItems : (existing.totalItems ?? null);
+    const completedItems =
+      patch.completedItems !== undefined ? patch.completedItems : (existing.completedItems ?? null);
     this.db.run(
-      `UPDATE render_jobs SET status = ?, progress = ?, stage = ?, output_url = ?, error = ?, updated_at = ? WHERE id = ?`,
+      `UPDATE render_jobs SET status = ?, progress = ?, stage = ?, shot_id = ?, total_items = ?, completed_items = ?, output_url = ?, error = ?, updated_at = ? WHERE id = ?`,
       status,
       progress,
       stage,
+      shotId || null,
+      totalItems,
+      completedItems,
       outputUrl || null,
       error || null,
       ts,

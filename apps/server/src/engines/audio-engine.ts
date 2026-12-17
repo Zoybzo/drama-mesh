@@ -27,6 +27,7 @@ export interface GeneratedAudio {
   mimeType: string;
   engine: AudioEngineKind;
   durationSec: number;
+  fallbackReason?: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -300,6 +301,56 @@ async function convertAiffToAudio(
 }
 
 /* -------------------------------------------------------------------------- */
+/* Voice resolution                                                            */
+/* -------------------------------------------------------------------------- */
+
+const OPENAI_PRESET_VOICES = new Set([
+  'alloy',
+  'ash',
+  'coral',
+  'echo',
+  'fable',
+  'onyx',
+  'nova',
+  'sage',
+  'shimmer',
+  'verse',
+]);
+
+/**
+ * Resolves a character voice profile to a valid remote TTS voice id.
+ * Explicit provider voice ids (alloy/nova, zh-CN-*, cosyvoice-*, etc.) pass
+ * through; descriptive Chinese profiles map to OpenAI preset voices by gender
+ * and style, falling back to the configured default voice.
+ */
+export function resolveRemoteVoice(
+  voiceProfile: string | undefined,
+  defaultVoice: string | undefined,
+): string {
+  const fallback = (defaultVoice ?? '').trim() || 'alloy';
+  const profile = (voiceProfile ?? '').trim();
+  if (!profile) return fallback;
+  const lower = profile.toLowerCase();
+  if (OPENAI_PRESET_VOICES.has(lower)) return lower;
+  if (/^(zh-cn-|zh-tw-|zh-hk-|cosyvoice-|edge-|azure-|volcengine-|eleven-|minimax-)/i.test(profile)) {
+    return profile;
+  }
+  const female = /女|女性|女生|female|woman|girl|御姐|少女|清亮|温柔|柔和|甜/.test(profile);
+  const male = /男|男性|男生|male|man|低沉|冷静|克制|旁白|沉稳|浑厚|沙哑/.test(profile);
+  if (female) {
+    if (/少女|清亮|俏皮|活泼|可爱|甜/.test(profile)) return 'coral';
+    if (lower.includes('shimmer')) return 'shimmer';
+    return 'nova';
+  }
+  if (male) {
+    if (/低沉|沉稳|浑厚|酷|压迫/.test(profile)) return 'onyx';
+    return 'echo';
+  }
+  if (/童|小孩|child|kid/.test(profile)) return 'fable';
+  return fallback;
+}
+
+/* -------------------------------------------------------------------------- */
 /* Public engine                                                               */
 /* -------------------------------------------------------------------------- */
 
@@ -311,11 +362,17 @@ export async function generateVoiceAudio(
   const { settings, ffmpegAvailable } = options;
   const speakerName = options.speakerName ?? '';
   const voiceProfile = options.voiceProfile ?? '';
+  let fallbackReason: string | undefined;
 
-  // 1. Remote OpenAI-compatible TTS when configured.
-  if (settings.tts.enabled && normalizeBaseUrl(settings.tts.baseUrl).length > 0) {
+  // 1. Remote OpenAI-compatible TTS when configured in hybrid mode.
+  if (
+    settings.mode === 'hybrid' &&
+    settings.tts.enabled &&
+    normalizeBaseUrl(settings.tts.baseUrl).length > 0
+  ) {
     try {
-      const remote = await synthesizeRemoteSpeech(settings, speechText);
+      const voice = resolveRemoteVoice(voiceProfile, settings.tts.defaultVoice);
+      const remote = await synthesizeRemoteSpeech(settings, speechText, voice);
       if (remote && remote.length > 200) {
         const isRiff = remote.subarray(0, 4).toString('ascii') === 'RIFF';
         return {
@@ -326,7 +383,9 @@ export async function generateVoiceAudio(
           durationSec: estimateSpeechDuration(speechText),
         };
       }
+      fallbackReason = '远程 TTS 返回空音频，已回退本地语音合成';
     } catch (error) {
+      fallbackReason = `远程 TTS 失败：${error instanceof Error ? error.message : String(error)}`;
       console.warn('[audio-engine] remote TTS failed, falling back to local voice:', error);
     }
   }
@@ -365,6 +424,7 @@ export async function generateVoiceAudio(
               mimeType: converted.extension === 'mp3' ? 'audio/mpeg' : 'audio/wav',
               engine: 'say',
               durationSec: estimateSpeechDuration(speechText),
+              ...(fallbackReason ? { fallbackReason } : {}),
             };
           }
         }
@@ -387,6 +447,7 @@ export async function generateVoiceAudio(
     mimeType: 'audio/wav',
     engine: 'synth',
     durationSec: synth.durationSec,
+    ...(fallbackReason ? { fallbackReason } : {}),
   };
 }
 

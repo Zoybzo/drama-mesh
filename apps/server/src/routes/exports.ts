@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import { formatSrtTimestamp, type Asset, type Episode, type Project, type RenderJob, type ScriptScene, type Shot } from '@drama-mesh/shared';
-import { HttpError, queryString, type RouteContext } from './context.js';
+import { exportMp4Schema, formatSrtTimestamp, type Asset, type Episode, type Project, type RenderJob, type ScriptScene, type Shot } from '@drama-mesh/shared';
+import { HttpError, parseBody, queryString, type RouteContext } from './context.js';
 
 function resolveEpisodeBundle(
   ctx: RouteContext,
@@ -31,7 +31,9 @@ function escapeHtml(value: unknown): string {
 const esc = escapeHtml;
 
 function csvCell(value: unknown): string {
-  const text = String(value ?? '');
+  let text = String(value ?? '');
+  // Guard against spreadsheet formula injection.
+  if (/^[=+\-@\t\r]/.test(text)) text = `'${text}`;
   if (/[",\r\n]/.test(text)) return `"${text.replace(/"/g, '""')}"`;
   return text;
 }
@@ -80,14 +82,22 @@ export function createExportsRouter(ctx: RouteContext): Router {
   router.post('/api/episodes/:episodeId/export/mp4', (req, res) => {
     const episodeId = req.params.episodeId ?? '';
     const bundle = resolveEpisodeBundle(ctx, episodeId);
+    const options = parseBody(exportMp4Schema, req);
     const job: RenderJob = ctx.store.createJob({
       projectId: bundle.project.id,
       episodeId,
       type: 'episode_mp4',
     });
     ctx.hub.broadcastRenderProgress(bundle.project.id, job);
-    ctx.exportManager.startEpisodeExport(job, bundle.episode);
+    ctx.exportManager.startEpisodeExport(job, bundle.episode, options);
     res.status(202).json({ job });
+  });
+
+  router.get('/api/episodes/:episodeId/jobs', (req, res) => {
+    const episodeId = req.params.episodeId ?? '';
+    const context = ctx.store.getEpisodeContext(episodeId);
+    if (!context) throw new HttpError(404, '剧集不存在', 'EPISODE_NOT_FOUND');
+    res.json({ jobs: ctx.store.listJobsByEpisode(episodeId) });
   });
 
   router.get('/api/jobs/:jobId', (req, res) => {
@@ -263,6 +273,15 @@ export function createExportsRouter(ctx: RouteContext): Router {
       .filter((pin) => bundle.shots.some((shot) => shot.id === pin.shotId));
     const totalDuration = bundle.shots.reduce((sum, shot) => sum + shot.durationSec, 0);
     const generatedAt = new Date().toISOString();
+    const requestPin = (req.header('x-room-pin') ?? queryString(req.query.pin) ?? '').trim();
+    const validPin =
+      ctx.roomPin.isEnabled() && requestPin.length > 0 && ctx.roomPin.verify(requestPin)
+        ? requestPin
+        : '';
+    const withPin = (url: string): string => {
+      if (!validPin || !url.startsWith('/media/')) return url;
+      return `${url}${url.includes('?') ? '&' : '?'}pin=${encodeURIComponent(validPin)}`;
+    };
 
     const cards = bundle.shots
       .map((shot, index) => {
@@ -278,9 +297,9 @@ export function createExportsRouter(ctx: RouteContext): Router {
             ? `<ul class="pins">${shotPins
                 .map(
                   (pin) =>
-                    `<li>${esc(pin.frameTarget === 'end' ? '尾帧' : '首帧')} (${pin.xPercent}%, ${pin.yPercent}%)：${
-                      pin.content
-                    }${pin.resolved ? ' <span class="resolved">已解决</span>' : ''}</li>`,
+                    `<li>${esc(pin.frameTarget === 'end' ? '尾帧' : '首帧')} (${pin.xPercent}%, ${pin.yPercent}%)：${esc(
+                      pin.content,
+                    )}${pin.resolved ? ' <span class="resolved">已解决</span>' : ''}</li>`,
                 )
                 .join('')}</ul>`
             : '';
@@ -288,7 +307,7 @@ export function createExportsRouter(ctx: RouteContext): Router {
   <div class="frame-wrap">
     ${
       imageUrl
-        ? `<img src="${escapeHtml(imageUrl)}" alt="${escapeHtml(shot.title)} 首帧"/>`
+        ? `<img src="${escapeHtml(withPin(imageUrl))}" alt="${escapeHtml(shot.title)} 首帧"/>`
         : `<div class="placeholder">暂无首帧 · ${escapeHtml(shotSizeText(shot.shotSize))}</div>`
     }
     <span class="badge">SH-${String(index + 1).padStart(2, '0')}</span>

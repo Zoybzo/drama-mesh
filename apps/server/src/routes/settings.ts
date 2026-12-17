@@ -6,6 +6,7 @@ import {
   type ProviderSettingsInput,
   type ProviderSettingsPublic,
   type TtsProviderConfig,
+  type VideoProviderConfig,
 } from '@drama-mesh/shared';
 import {
   testProviderEndpoint,
@@ -24,11 +25,18 @@ function mergeEndpoint(
   existing: ProviderEndpointConfig,
   incoming: ProviderSettingsInput['llm'],
 ): ProviderEndpointConfig {
+  const trimmedKey = incoming.apiKey.trim();
+  const apiKey =
+    incoming.clearApiKey === true
+      ? ''
+      : trimmedKey.length > 0
+        ? trimmedKey
+        : existing.apiKey;
   return {
     enabled: incoming.enabled,
     baseUrl: incoming.baseUrl.trim(),
     model: incoming.model.trim(),
-    apiKey: incoming.apiKey.trim().length > 0 ? incoming.apiKey.trim() : existing.apiKey,
+    apiKey,
   };
 }
 
@@ -40,6 +48,24 @@ function mergeTtsEndpoint(
     ...mergeEndpoint(existing, incoming),
     defaultVoice: incoming.defaultVoice.trim(),
   };
+}
+
+function mergeVideoEndpoint(
+  existing: VideoProviderConfig,
+  incoming: ProviderSettingsInput['video'],
+): VideoProviderConfig {
+  const merged: VideoProviderConfig = mergeEndpoint(existing, incoming);
+  merged.asyncMode = inputAsyncMode(incoming.asyncMode, existing.asyncMode);
+  merged.pollPath =
+    incoming.pollPath !== undefined ? incoming.pollPath.trim() : (existing.pollPath ?? '');
+  return merged;
+}
+
+function inputAsyncMode(
+  incoming: VideoProviderConfig['asyncMode'] | undefined,
+  existing: VideoProviderConfig['asyncMode'] | undefined,
+): NonNullable<VideoProviderConfig['asyncMode']> {
+  return incoming ?? existing ?? 'auto';
 }
 
 export function createSettingsRouter(ctx: RouteContext): Router {
@@ -58,7 +84,7 @@ export function createSettingsRouter(ctx: RouteContext): Router {
       mode: input.mode,
       llm: mergeEndpoint(existing.llm, input.llm),
       image: mergeEndpoint(existing.image, input.image),
-      video: mergeEndpoint(existing.video, input.video),
+      video: mergeVideoEndpoint(existing.video, input.video),
       tts: mergeTtsEndpoint(existing.tts, input.tts),
     };
     const saved = ctx.store.saveSettings(merged);

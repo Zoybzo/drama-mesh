@@ -1,17 +1,37 @@
 import { readFile } from 'node:fs/promises';
 import { Router } from 'express';
 import {
+  batchGenerateShotsSchema,
   claimShotSchema,
   createShotSchema,
   generateFrameSchema,
   reorderIdsSchema,
+  selectShotTakeSchema,
   updateShotSchema,
+  type BatchShotTarget,
+  type Shot,
 } from '@drama-mesh/shared';
 import { HttpError, getActor, parseBody, requireProject, type RouteContext } from './context.js';
 import { publishProjectEvent } from './events.js';
-import { produceShotFrame, resolveBoundAssetsForShot } from '../services/frame-service.js';
-import { renderShotVideo } from '../engines/ffmpeg-pipeline.js';
+import {
+  produceShotFrame,
+  produceShotVideo,
+  resolveBoundAssetsForShot,
+} from '../services/frame-service.js';
 import { generateVoiceAudio } from '../engines/audio-engine.js';
+
+function isTargetMissing(shot: Shot, target: BatchShotTarget): boolean {
+  switch (target) {
+    case 'start_frame':
+      return !shot.startFrameUrl;
+    case 'end_frame':
+      return !shot.endFrameUrl;
+    case 'video':
+      return !shot.videoUrl;
+    case 'audio':
+      return !shot.audioUrl;
+  }
+}
 
 export function createShotsRouter(ctx: RouteContext): Router {
   const router = Router();
@@ -103,11 +123,16 @@ export function createShotsRouter(ctx: RouteContext): Router {
     const body = parseBody(generateFrameSchema, req);
     const frame = body.frame;
     const actor = getActor(req);
-    const produced = await produceShotFrame(ctx.store, project, context.shot, frame);
+    const produced = await produceShotFrame(ctx.store, project, context.shot, frame, ctx.media);
     const saved = ctx.media.saveBuffer(produced.buffer, produced.extension, `frame-${frame}-`);
-    const shot = ctx.store.updateShot(
+    const shot = ctx.store.appendShotMediaTake(
       shotId,
-      frame === 'start' ? { startFrameUrl: saved.url } : { endFrameUrl: saved.url },
+      {
+        kind: frame === 'start' ? 'start_frame' : 'end_frame',
+        url: saved.url,
+        engine: produced.engine,
+        prompt: produced.compiledPrompt.generationPrompt,
+      },
       actor.name,
     );
     if (!shot) throw new HttpError(404, '镜头不存在', 'SHOT_NOT_FOUND');
@@ -117,6 +142,8 @@ export function createShotsRouter(ctx: RouteContext): Router {
       imageUrl: saved.url,
       frame,
       compiledPrompt: produced.compiledPrompt,
+      engine: produced.engine,
+      ...(produced.fallbackReason ? { fallbackReason: produced.fallbackReason } : {}),
       revision,
     });
   });
@@ -127,82 +154,121 @@ export function createShotsRouter(ctx: RouteContext): Router {
     const shotId = req.params.shotId ?? '';
     const context = shotContextOrThrow(shotId);
     const project = requireProject(ctx, context.projectId);
-    if (!ctx.getFfmpegAvailable()) {
-      throw new HttpError(503, 'FFmpeg 不可用，无法生成镜头视频', 'FFMPEG_UNAVAILABLE');
-    }
     const actor = getActor(req);
-    const shot = context.shot;
-
-    // Ensure we have a usable start frame; render one on the fly when missing.
-    let frameBuffer: Buffer | null = null;
-    const existingLocal = ctx.media.localPathFromUrl(shot.startFrameUrl);
-    if (existingLocal) {
-      try {
-        frameBuffer = await readFile(existingLocal);
-      } catch {
-        frameBuffer = null;
-      }
-    }
-    let newStartFrameUrl: string | undefined;
-    if (!frameBuffer) {
-      const produced = await produceShotFrame(ctx.store, project, shot, 'start');
-      const savedFrame = ctx.media.saveBuffer(produced.buffer, produced.extension, 'frame-start-');
-      newStartFrameUrl = savedFrame.url;
-      frameBuffer = produced.buffer;
+    let shot = context.shot;
+    const settings = ctx.store.getSettings();
+    const remoteEnabled = settings.mode === 'hybrid' && settings.video.enabled;
+    const ffmpegAvailable = ctx.getFfmpegAvailable();
+    if (!remoteEnabled && !ffmpegAvailable) {
+      throw new HttpError(503, 'FFmpeg 不可用，无法生成镜头视频', 'FFMPEG_UNAVAILABLE');
     }
 
     const job = ctx.store.createJob({
       projectId: context.projectId,
       episodeId: shot.episodeId,
       type: 'shot_video',
+      shotId: shot.id,
     });
     publishJob(context.projectId, job.id, {
       status: 'running',
-      progress: 12,
+      progress: 10,
       stage: '准备分镜帧',
     });
 
     try {
+      // Ensure we have a usable start frame; render one on the fly when missing.
+      let frameBuffer: Buffer | null = null;
+      const existingLocal = ctx.media.localPathFromUrl(shot.startFrameUrl);
+      if (existingLocal) {
+        try {
+          frameBuffer = await readFile(existingLocal);
+        } catch {
+          frameBuffer = null;
+        }
+      }
+      if (!frameBuffer) {
+        const producedFrame = await produceShotFrame(ctx.store, project, shot, 'start', ctx.media);
+        const savedFrame = ctx.media.saveBuffer(
+          producedFrame.buffer,
+          producedFrame.extension,
+          'frame-start-',
+        );
+        const updatedWithFrame = ctx.store.appendShotMediaTake(
+          shotId,
+          {
+            kind: 'start_frame',
+            url: savedFrame.url,
+            engine: producedFrame.engine,
+            prompt: producedFrame.compiledPrompt.generationPrompt,
+          },
+          actor.name,
+        );
+        if (updatedWithFrame) shot = updatedWithFrame;
+        frameBuffer = producedFrame.buffer;
+      }
+
       publishJob(context.projectId, job.id, {
         status: 'running',
-        progress: 35,
-        stage: 'FFmpeg 运镜渲染中',
+        progress: 30,
+        stage: remoteEnabled ? '提交远程视频生成' : 'FFmpeg 运镜渲染中',
       });
-      const videoBuffer = await renderShotVideo({
-        frameBuffer,
-        durationSec: shot.durationSec,
-        aspectRatio: project.aspectRatio,
-        cameraMove: shot.cameraMove,
+
+      const produced = await produceShotVideo(ctx.store, project, shot, {
+        media: ctx.media,
+        ffmpegAvailable,
+        startFrameBuffer: frameBuffer,
+        onProgress: (progress, stage) => {
+          const pct = Math.max(30, Math.min(90, Math.round(progress)));
+          publishJob(context.projectId, job.id, { status: 'running', progress: pct, stage });
+        },
       });
+
       const savedVideo = ctx.media.saveBuffer(
-        videoBuffer,
-        '.mp4',
+        produced.buffer,
+        produced.extension,
         `shot-video-${String(shot.orderIndex + 1).padStart(2, '0')}-`,
       );
       const finishedJob =
         publishJob(context.projectId, job.id, {
           status: 'completed',
           progress: 100,
-          stage: '镜头视频生成完成',
+          stage:
+            produced.engine === 'remote' ? '远程视频生成完成' : '镜头视频生成完成',
           outputUrl: savedVideo.url,
+          error: '',
         }) ?? job;
-      const patch: Parameters<typeof ctx.store.updateShot>[1] = { videoUrl: savedVideo.url };
-      if (newStartFrameUrl) patch.startFrameUrl = newStartFrameUrl;
-      const updated = ctx.store.updateShot(shotId, patch, actor.name);
+      const updated = ctx.store.appendShotMediaTake(
+        shotId,
+        {
+          kind: 'video',
+          url: savedVideo.url,
+          engine: produced.engine,
+          prompt: produced.compiledPrompt.generationPrompt,
+        },
+        actor.name,
+      );
       if (!updated) throw new HttpError(404, '镜头不存在', 'SHOT_NOT_FOUND');
       const revision = publishProjectEvent(ctx, context.projectId, 'shot:updated', { shot: updated }, actor);
-      res.json({ shot: updated, videoUrl: savedVideo.url, job: finishedJob, revision });
+      res.json({
+        shot: updated,
+        videoUrl: savedVideo.url,
+        job: finishedJob,
+        engine: produced.engine,
+        ...(produced.fallbackReason ? { fallbackReason: produced.fallbackReason } : {}),
+        revision,
+      });
     } catch (error) {
+      if (error instanceof HttpError) throw error;
       const message = error instanceof Error ? error.message : String(error);
       const failedJob =
         publishJob(context.projectId, job.id, {
           status: 'failed',
-          progress: 35,
+          progress: 30,
           stage: '镜头视频生成失败',
           error: message.slice(0, 500),
         }) ?? job;
-      if (error instanceof HttpError) throw error;
-      throw new HttpError(500, `镜头视频生成失败: ${message}`, 'RENDER_FAILED', { job: failedJob });
+      const status = /FFmpeg 不可用/.test(message) ? 503 : 502;
+      throw new HttpError(status, `镜头视频生成失败: ${message}`, 'RENDER_FAILED', { job: failedJob });
     }
   });
 
@@ -226,10 +292,83 @@ export function createShotsRouter(ctx: RouteContext): Router {
       voiceProfile: speaker?.voiceProfile ?? '',
     });
     const saved = ctx.media.saveBuffer(audio.buffer, audio.extension, 'shot-audio-');
-    const updated = ctx.store.updateShot(shotId, { audioUrl: saved.url }, actor.name);
+    const updated = ctx.store.appendShotMediaTake(
+      shotId,
+      {
+        kind: 'audio',
+        url: saved.url,
+        engine: audio.engine,
+        prompt: text,
+      },
+      actor.name,
+    );
     if (!updated) throw new HttpError(404, '镜头不存在', 'SHOT_NOT_FOUND');
     const revision = publishProjectEvent(ctx, context.projectId, 'shot:updated', { shot: updated }, actor);
-    res.json({ shot: updated, audioUrl: saved.url, revision });
+    res.json({
+      shot: updated,
+      audioUrl: saved.url,
+      engine: audio.engine,
+      ...(audio.fallbackReason ? { fallbackReason: audio.fallbackReason } : {}),
+      revision,
+    });
+  });
+
+  /* ----------------------------- Take history ---------------------------- */
+
+  router.post('/api/shots/:shotId/takes/select', (req, res) => {
+    const shotId = req.params.shotId ?? '';
+    const context = shotContextOrThrow(shotId);
+    const body = parseBody(selectShotTakeSchema, req);
+    const actor = getActor(req);
+    const shot = ctx.store.selectShotMediaTake(shotId, body.kind, body.takeId, actor.name);
+    if (!shot) throw new HttpError(404, '镜头不存在', 'SHOT_NOT_FOUND');
+    const revision = publishProjectEvent(ctx, context.projectId, 'shot:updated', { shot }, actor);
+    res.json({ shot, revision });
+  });
+
+  /* ----------------------------- Batch generate --------------------------- */
+
+  router.post('/api/episodes/:episodeId/batch-generate', (req, res) => {
+    const episodeId = req.params.episodeId ?? '';
+    const context = ctx.store.getEpisodeContext(episodeId);
+    if (!context) throw new HttpError(404, '剧集不存在', 'EPISODE_NOT_FOUND');
+    const body = parseBody(batchGenerateShotsSchema, req);
+    const actor = getActor(req);
+    const allShots = ctx.store.listShotsByEpisode(episodeId);
+    let selected = allShots;
+    if (body.shotIds && body.shotIds.length > 0) {
+      const requested = new Set(body.shotIds);
+      const known = new Set(allShots.map((shot) => shot.id));
+      const unknown = body.shotIds.filter((id) => !known.has(id));
+      if (unknown.length > 0) {
+        throw new HttpError(400, '包含不存在的镜头 ID', 'INVALID_SHOT_IDS', { unknown });
+      }
+      selected = allShots.filter((shot) => requested.has(shot.id));
+    }
+    if (body.onlyMissing) {
+      selected = selected.filter((shot) => isTargetMissing(shot, body.target));
+    }
+    const jobType =
+      body.target === 'video' ? 'batch_videos' : body.target === 'audio' ? 'batch_audio' : 'batch_frames';
+    const job = ctx.store.createJob({
+      projectId: context.projectId,
+      episodeId,
+      type: jobType,
+      totalItems: selected.length,
+      completedItems: 0,
+    });
+    ctx.hub.broadcastRenderProgress(context.projectId, job);
+    const project = ctx.store.getProject(context.projectId);
+    if (!project) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    ctx.exportManager.startBatchShotsJob(
+      job,
+      project,
+      context.episode,
+      selected,
+      body.target,
+      actor,
+    );
+    res.status(202).json({ job });
   });
 
   return router;

@@ -1,6 +1,6 @@
 import type { SqliteDatabase } from './sqlite.js';
 
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 /**
  * Full DramaMesh SQLite schema. Every table uses TEXT nanoid primary keys and
@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS episodes (
   synopsis TEXT NOT NULL DEFAULT '',
   order_index INTEGER NOT NULL DEFAULT 0,
   bgm_volume REAL NOT NULL DEFAULT 0.8,
+  bgm_url TEXT,
+  bgm_name TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -92,7 +94,9 @@ CREATE TABLE IF NOT EXISTS shots (
   dialogue TEXT NOT NULL DEFAULT '',
   speaker_asset_id TEXT REFERENCES assets(id) ON DELETE SET NULL,
   emotion TEXT NOT NULL DEFAULT '',
+  wardrobe_id TEXT,
   bound_asset_ids TEXT NOT NULL DEFAULT '[]',
+  media_history TEXT NOT NULL DEFAULT '[]',
   start_frame_url TEXT,
   end_frame_url TEXT,
   video_url TEXT,
@@ -152,20 +156,88 @@ CREATE INDEX IF NOT EXISTS idx_chat_project ON chat_messages(project_id, created
 CREATE TABLE IF NOT EXISTS render_jobs (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  episode_id TEXT NOT NULL REFERENCES episodes(id) ON DELETE CASCADE,
+  episode_id TEXT NOT NULL DEFAULT '',
+  shot_id TEXT,
   type TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'queued',
   progress REAL NOT NULL DEFAULT 0,
   stage TEXT NOT NULL DEFAULT '',
+  total_items INTEGER,
+  completed_items INTEGER,
   output_url TEXT,
   error TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_render_jobs_project ON render_jobs(project_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_render_jobs_episode ON render_jobs(episode_id, created_at);
 `;
+
+function tableColumns(db: SqliteDatabase, table: string): Set<string> {
+  const rows = db.all<{ name: unknown }>(`PRAGMA table_info(${table})`);
+  return new Set(rows.map((row) => String(row.name)));
+}
+
+function addColumnIfMissing(db: SqliteDatabase, table: string, column: string, definition: string): void {
+  const columns = tableColumns(db, table);
+  if (columns.size === 0) return;
+  if (columns.has(column)) return;
+  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+
+/**
+ * Upgrade legacy render_jobs tables that still carry a hard foreign key on
+ * episode_id. Project-level batch jobs (batch_assets) may have no episode, so
+ * the old constraint would abort inserts. The migration rebuilds the table
+ * once, preserving existing rows and indexes.
+ */
+function migrateRenderJobsLegacyFk(db: SqliteDatabase): void {
+  const fks = db.all<Record<string, unknown>>('PRAGMA foreign_key_list(render_jobs)');
+  if (fks.length === 0) return;
+  db.transaction(() => {
+    db.exec('ALTER TABLE render_jobs RENAME TO render_jobs_legacy');
+    db.exec(`
+      CREATE TABLE render_jobs (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        episode_id TEXT NOT NULL DEFAULT '',
+        shot_id TEXT,
+        type TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued',
+        progress REAL NOT NULL DEFAULT 0,
+        stage TEXT NOT NULL DEFAULT '',
+        total_items INTEGER,
+        completed_items INTEGER,
+        output_url TEXT,
+        error TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+    `);
+    const legacyCols = tableColumns(db, 'render_jobs_legacy');
+    const pick = (name: string, fallback: string) => (legacyCols.has(name) ? name : fallback);
+    db.exec(`
+      INSERT INTO render_jobs (id, project_id, episode_id, shot_id, type, status, progress, stage, total_items, completed_items, output_url, error, created_at, updated_at)
+      SELECT id, project_id, ${pick('episode_id', "''")}, ${pick('shot_id', 'NULL')}, type, status, progress, stage,
+             ${pick('total_items', 'NULL')}, ${pick('completed_items', 'NULL')}, output_url, error, created_at, updated_at
+      FROM render_jobs_legacy;
+    `);
+    db.exec('DROP TABLE render_jobs_legacy');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_render_jobs_project ON render_jobs(project_id, created_at)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_render_jobs_episode ON render_jobs(episode_id, created_at)');
+  });
+}
 
 export function migrate(db: SqliteDatabase): void {
   db.exec(SCHEMA_SQL);
+  addColumnIfMissing(db, 'episodes', 'bgm_url', 'TEXT');
+  addColumnIfMissing(db, 'episodes', 'bgm_name', 'TEXT');
+  addColumnIfMissing(db, 'shots', 'wardrobe_id', 'TEXT');
+  addColumnIfMissing(db, 'shots', 'media_history', "TEXT NOT NULL DEFAULT '[]'");
+  migrateRenderJobsLegacyFk(db);
+  addColumnIfMissing(db, 'render_jobs', 'shot_id', 'TEXT');
+  addColumnIfMissing(db, 'render_jobs', 'total_items', 'INTEGER');
+  addColumnIfMissing(db, 'render_jobs', 'completed_items', 'INTEGER');
+  db.exec('CREATE INDEX IF NOT EXISTS idx_render_jobs_episode ON render_jobs(episode_id, created_at)');
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
 }

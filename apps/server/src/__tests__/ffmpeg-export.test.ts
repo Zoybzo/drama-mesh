@@ -1,14 +1,16 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createServer, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { isValidWav, synthesizeSoftVoiceWav } from '../engines/audio-engine.js';
+import { renderShotVideo, supportsSubtitlesFilter } from '../engines/ffmpeg-pipeline.js';
 import {
   FRAME_DIMENSIONS,
   listVisualStyleKeys,
   renderShotFrame,
 } from '../engines/visual-renderer.js';
-import { api, actorHeaders, makeTestApp, sleep, type TestApp } from './helpers.js';
+import { api, actorHeaders, makeTestApp, pollUntil, sleep, type TestApp } from './helpers.js';
 
 const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 const VISUAL_STYLES = [
@@ -229,8 +231,8 @@ describe('Visual renderer, audio synthesis and FFmpeg render/export pipeline', (
     const videoStream = probe.streams.find((stream: any) => stream.codec_type === 'video');
     expect(videoStream).toBeTruthy();
     expect(videoStream.codec_name).toBe('h264');
-    expect(videoStream.width).toBe(720);
-    expect(videoStream.height).toBe(1280);
+    expect(videoStream.width).toBe(1080);
+    expect(videoStream.height).toBe(1920);
     expect(Number(probe.format.duration)).toBeGreaterThan(0.4);
     expect(Number(probe.format.duration)).toBeLessThan(primaryShot.durationSec + 2);
 
@@ -334,8 +336,8 @@ describe('Visual renderer, audio synthesis and FFmpeg render/export pipeline', (
     const videoStream = probe.streams.find((stream: any) => stream.codec_type === 'video');
     expect(videoStream).toBeTruthy();
     expect(videoStream.codec_name).toBe('h264');
-    expect(videoStream.width).toBe(720);
-    expect(videoStream.height).toBe(1280);
+    expect(videoStream.width).toBe(1080);
+    expect(videoStream.height).toBe(1920);
     const audioStream = probe.streams.find((stream: any) => stream.codec_type === 'audio');
     expect(audioStream, 'exported episode should contain an audio track').toBeTruthy();
     const totalShotDuration = shots.reduce((sum: number, shot: any) => sum + shot.durationSec, 0);
@@ -414,5 +416,829 @@ describe('Visual renderer, audio synthesis and FFmpeg render/export pipeline', (
     if (pin?.content) {
       expect(htmlRes.text).toContain(pin.content.slice(0, 8));
     }
+  });
+});
+
+
+/* -------------------------------------------------------------------------- */
+/* Wave 2A: remote providers, batch queue, take history & export security     */
+/* -------------------------------------------------------------------------- */
+
+interface CapturedMockRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: Buffer;
+}
+
+interface MockServerHandle {
+  url: string;
+  requests: CapturedMockRequest[];
+  close: () => Promise<void>;
+}
+
+async function startMockServer(
+  handler: (req: CapturedMockRequest, res: ServerResponse) => void,
+): Promise<MockServerHandle> {
+  const requests: CapturedMockRequest[] = [];
+  const server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === 'string' ? Buffer.from(chunk) : chunk);
+    });
+    req.on('end', () => {
+      const captured: CapturedMockRequest = {
+        method: req.method ?? 'GET',
+        url: req.url ?? '/',
+        headers: req.headers,
+        body: Buffer.concat(chunks),
+      };
+      requests.push(captured);
+      try {
+        handler(captured, res);
+      } catch (error) {
+        if (!res.headersSent) {
+          res.writeHead(500, { 'content-type': 'application/json' });
+        }
+        res.end(JSON.stringify({ error: String(error) }));
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') {
+    throw new Error('mock HTTP server did not bind to a TCP port');
+  }
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    requests,
+    close: async () => {
+      server.closeAllConnections?.();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
+
+function jsonResponse(res: ServerResponse, status: number, payload: unknown): void {
+  const text = JSON.stringify(payload);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'content-length': Buffer.byteLength(text),
+  });
+  res.end(text);
+}
+
+function mockProviderSettings(
+  mockUrl: string,
+  mode: 'hybrid' | 'local_studio',
+  overrides: {
+    imageModel?: string;
+    videoModel?: string;
+    ttsModel?: string;
+    defaultVoice?: string;
+    videoAsyncMode?: 'auto' | 'sync' | 'async';
+    videoPollPath?: string;
+  } = {},
+) {
+  return {
+    mode,
+    llm: { enabled: false, baseUrl: '', apiKey: '', model: '' },
+    image: {
+      enabled: true,
+      baseUrl: mockUrl,
+      apiKey: 'image-secret-key',
+      model: overrides.imageModel ?? 'gpt-image-1',
+    },
+    video: {
+      enabled: true,
+      baseUrl: mockUrl,
+      apiKey: 'video-secret-key',
+      model: overrides.videoModel ?? 'sora-2',
+      asyncMode: overrides.videoAsyncMode ?? 'auto',
+      pollPath: overrides.videoPollPath ?? '/video/tasks/{id}',
+    },
+    tts: {
+      enabled: true,
+      baseUrl: mockUrl,
+      apiKey: 'tts-secret-key',
+      model: overrides.ttsModel ?? 'tts-1',
+      defaultVoice: overrides.defaultVoice ?? 'alloy',
+    },
+  };
+}
+
+function localProviderSettings() {
+  return {
+    mode: 'local_studio',
+    llm: { enabled: false, baseUrl: '', apiKey: '', model: '' },
+    image: { enabled: false, baseUrl: '', apiKey: '', model: '' },
+    video: { enabled: false, baseUrl: '', apiKey: '', model: '', asyncMode: 'auto', pollPath: '' },
+    tts: { enabled: false, baseUrl: '', apiKey: '', model: '', defaultVoice: '' },
+  };
+}
+
+describe('Wave 2A remote AI engines, batch queue, take history and export security', () => {
+  let t: TestApp;
+  let projectId: string;
+  let episodeId: string;
+  let bundle: any;
+  let project: any;
+  let shots: any[];
+  let assets: any[];
+  let primaryShot: any;
+  let directorHeaders: Record<string, string>;
+  let samplePng: Buffer;
+  let sampleWav: Buffer;
+  let sampleMp4: Buffer;
+
+  const saveProviderSettings = async (body: unknown) => {
+    const res = await api<any>(t.baseUrl, 'PUT', '/api/settings/providers', {
+      headers: directorHeaders,
+      body,
+    });
+    expect(res.status).toBe(200);
+    return res;
+  };
+
+  const resetLocalSettings = async (): Promise<void> => {
+    await saveProviderSettings(localProviderSettings());
+  };
+
+  const waitForJob = async (jobId: string, timeoutMs = 180_000): Promise<any> =>
+    pollUntil(
+      async () => {
+        const res = await api<any>(t.baseUrl, 'GET', `/api/jobs/${jobId}`);
+        if (res.status !== 200) return undefined;
+        const job = res.body.job;
+        if (!job) return undefined;
+        return job.status === 'completed' || job.status === 'failed' ? job : undefined;
+      },
+      { timeoutMs, intervalMs: 250, label: `job ${jobId}` },
+    );
+
+  beforeAll(async () => {
+    t = await makeTestApp({ seed: true });
+    directorHeaders = actorHeaders('总导演·林', 'director', '#F59E0B', 'wave2a-director');
+    const projectsRes = await api<any>(t.baseUrl, 'GET', '/api/projects');
+    const seed =
+      projectsRes.body.projects.find((item: any) => item.title.includes('霓虹回响')) ??
+      projectsRes.body.projects[0];
+    projectId = seed.id;
+    bundle = (await api<any>(t.baseUrl, 'GET', `/api/projects/${projectId}`)).body;
+    project = bundle.project;
+    episodeId = bundle.episodes[0].id;
+    shots = bundle.shots
+      .filter((shot: any) => shot.episodeId === episodeId)
+      .sort((a: any, b: any) => a.orderIndex - b.orderIndex || a.id.localeCompare(b.id));
+    assets = bundle.assets;
+    primaryShot =
+      shots.find((shot: any) => Boolean(shot.dialogue && shot.dialogue.trim())) ?? shots[0];
+    expect(shots.length).toBeGreaterThanOrEqual(2);
+    expect(primaryShot.startFrameUrl).toBeTruthy();
+
+    samplePng = readFileSync(mediaFilePath(t, primaryShot.startFrameUrl));
+    sampleWav = synthesizeSoftVoiceWav('远程测试对白').buffer;
+    sampleMp4 = await renderShotVideo({
+      frameBuffer: samplePng,
+      durationSec: 0.6,
+      aspectRatio: '9:16',
+      cameraMove: 'static',
+      transition: 'cut',
+      resolution: '720p',
+    });
+    expect(sampleMp4.length).toBeGreaterThan(1000);
+  });
+
+  afterAll(async () => {
+    await t?.cleanup();
+  });
+
+  it('external image provider honors aspect ratio, seed, references and reports local fallback reasons', async () => {
+    let imageMode: 'success' | 'failure' = 'success';
+    const mock = await startMockServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/images/edits') {
+        jsonResponse(res, 501, { error: 'edits not supported by mock' });
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/images/generations') {
+        if (imageMode === 'failure') {
+          jsonResponse(res, 500, { error: 'mock image backend down' });
+          return;
+        }
+        jsonResponse(res, 200, { data: [{ b64_json: samplePng.toString('base64') }] });
+        return;
+      }
+      jsonResponse(res, 404, { error: 'not found' });
+    });
+    try {
+      await saveProviderSettings(mockProviderSettings(mock.url, 'hybrid', { imageModel: 'gpt-image-1' }));
+
+      const targetShot = shots[0];
+      const patchRes = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${targetShot.id}`, {
+        headers: directorHeaders,
+        body: { negativePrompt: '避免水印、文字和低清晰度', visualPrompt: '霓虹雨夜中的特写镜头' },
+      });
+      expect(patchRes.status).toBe(200);
+
+      const genRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/shots/${targetShot.id}/generate-frame`,
+        { headers: directorHeaders, body: { frame: 'start' } },
+      );
+      expect(genRes.status).toBe(200);
+      expect(genRes.body.engine).toBe('remote');
+      expect(genRes.body.fallbackReason).toBeUndefined();
+      expect(genRes.body.imageUrl).toMatch(/^\/media\/.+\.png$/);
+      expect(genRes.body.compiledPrompt.numericSeed).toBeGreaterThan(0);
+      expect(genRes.body.compiledPrompt.negativePrompt.length).toBeGreaterThan(0);
+      expect(
+        genRes.body.shot.mediaHistory.some(
+          (take: any) => take.url === genRes.body.imageUrl && take.engine === 'remote',
+        ),
+      ).toBe(true);
+
+      // Reference images trigger an /images/edits multipart attempt first.
+      expect(mock.requests.some((req) => req.url === '/images/edits')).toBe(true);
+      const generationRequests = mock.requests.filter(
+        (req) => req.method === 'POST' && req.url === '/images/generations',
+      );
+      expect(generationRequests).toHaveLength(1);
+      expect(generationRequests[0]!.headers.authorization).toBe('Bearer image-secret-key');
+      const sent = JSON.parse(generationRequests[0]!.body.toString('utf8'));
+      expect(sent.size).toBe('1024x1536');
+      expect(sent.seed).toBe(genRes.body.compiledPrompt.numericSeed);
+      expect(sent.negative_prompt).toBe(genRes.body.compiledPrompt.negativePrompt);
+      expect(Array.isArray(sent.reference_images)).toBe(true);
+      expect(sent.reference_images.length).toBeGreaterThan(0);
+      expect(sent.response_format).toBe('b64_json');
+
+      // Asset cards map character/prop to 3:4.
+      const character = assets.find((asset: any) => asset.type === 'character') ?? assets[0];
+      const assetRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/assets/${character.id}/generate-image`,
+        { headers: directorHeaders, body: {} },
+      );
+      expect(assetRes.status).toBe(200);
+      expect(assetRes.body.imageUrl).toMatch(/^\/media\/.+\.png$/);
+      const allGenerationRequests = mock.requests.filter(
+        (req) => req.method === 'POST' && req.url === '/images/generations',
+      );
+      const assetPayload = JSON.parse(
+        allGenerationRequests[allGenerationRequests.length - 1]!.body.toString('utf8'),
+      );
+      expect(assetPayload.size).toBe('1024x1365');
+
+      // Remote failure must surface a fallback reason instead of silent SVG fallback.
+      imageMode = 'failure';
+      const fallbackRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/shots/${targetShot.id}/generate-frame`,
+        { headers: directorHeaders, body: { frame: 'start' } },
+      );
+      expect(fallbackRes.status).toBe(200);
+      expect(fallbackRes.body.engine).toBe('local_studio');
+      expect(fallbackRes.body.fallbackReason).toContain('远程生图失败');
+      expect(fallbackRes.body.imageUrl).toMatch(/^\/media\/.+\.png$/);
+      const fallbackPng = inspectPng(
+        readFileSync(mediaFilePath(t, fallbackRes.body.imageUrl)),
+        'fallback local frame',
+      );
+      expect({ width: fallbackPng.width, height: fallbackPng.height }).toEqual({
+        width: 540,
+        height: 960,
+      });
+      expect(
+        fallbackRes.body.shot.mediaHistory.some(
+          (take: any) => take.url === fallbackRes.body.imageUrl && take.engine === 'local_studio',
+        ),
+      ).toBe(true);
+    } finally {
+      await mock.close();
+      await resetLocalSettings();
+    }
+  });
+
+  it('external video provider submits async jobs, polls them and stores the take history', async () => {
+    let pollCount = 0;
+    let mockUrl = '';
+    const mock = await startMockServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/video/generations') {
+        jsonResponse(res, 202, { id: 'vid-task-42', status: 'queued' });
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/video/tasks/vid-task-42') {
+        pollCount += 1;
+        if (pollCount === 1) {
+          jsonResponse(res, 200, { id: 'vid-task-42', status: 'processing', progress: 46 });
+          return;
+        }
+        jsonResponse(res, 200, {
+          id: 'vid-task-42',
+          status: 'completed',
+          progress: 100,
+          video_url: `${mockUrl}/files/result.mp4`,
+        });
+        return;
+      }
+      if (req.method === 'GET' && req.url === '/files/result.mp4') {
+        res.writeHead(200, {
+          'content-type': 'video/mp4',
+          'content-length': sampleMp4.length,
+        });
+        res.end(sampleMp4);
+        return;
+      }
+      jsonResponse(res, 404, { error: 'not found' });
+    });
+    mockUrl = mock.url;
+    try {
+      await saveProviderSettings(
+        mockProviderSettings(mock.url, 'hybrid', {
+          videoModel: 'sora-2',
+          videoAsyncMode: 'auto',
+          videoPollPath: '/video/tasks/{id}',
+        }),
+      );
+      const videoShot = shots[0];
+      const res = await api<any>(t.baseUrl, 'POST', `/api/shots/${videoShot.id}/generate-video`, {
+        headers: directorHeaders,
+        body: {},
+      });
+      expect(res.status, JSON.stringify(res.body)).toBe(200);
+      expect(res.body.engine).toBe('remote');
+      expect(res.body.fallbackReason).toBeUndefined();
+      expect(res.body.videoUrl).toMatch(/^\/media\/.+\.mp4$/);
+      expect(res.body.shot.videoUrl).toBe(res.body.videoUrl);
+      expect(res.body.job.type).toBe('shot_video');
+      expect(res.body.job.shotId).toBe(videoShot.id);
+      expect(res.body.job.status).toBe('completed');
+      expect(res.body.job.progress).toBe(100);
+      expect(res.body.job.outputUrl).toBe(res.body.videoUrl);
+      expect(
+        res.body.shot.mediaHistory.some(
+          (take: any) =>
+            take.kind === 'video' &&
+            take.url === res.body.videoUrl &&
+            take.engine === 'remote',
+        ),
+      ).toBe(true);
+
+      const submit = mock.requests.find(
+        (req) => req.method === 'POST' && req.url === '/video/generations',
+      );
+      expect(submit).toBeDefined();
+      expect(submit!.headers.authorization).toBe('Bearer video-secret-key');
+      const sent = JSON.parse(submit!.body.toString('utf8'));
+      expect(sent.model).toBe('sora-2');
+      expect(sent.aspect_ratio).toBe('9:16');
+      expect(sent.prompt.length).toBeGreaterThan(20);
+      expect(sent.duration).toBeGreaterThan(0);
+      expect(sent.camera_move).toBeTruthy();
+      expect(typeof sent.seed).toBe('number');
+      expect(String(sent.image)).toMatch(/^data:image\/png;base64,/);
+      expect(String(sent.first_frame_image)).toBe(sent.image);
+      expect(pollCount).toBeGreaterThanOrEqual(2);
+      expect(
+        mock.requests.filter((req) => req.method === 'GET' && req.url.startsWith('/video/tasks/vid-task-42')).length,
+      ).toBeGreaterThanOrEqual(2);
+
+      const savedPath = mediaFilePath(t, res.body.videoUrl);
+      expect(readFileSync(savedPath).equals(sampleMp4)).toBe(true);
+      const probe = probeMedia(savedPath);
+      const videoStream = probe.streams.find((stream: any) => stream.codec_type === 'video');
+      expect(videoStream.codec_name).toBe('h264');
+    } finally {
+      await mock.close();
+      await resetLocalSettings();
+    }
+  });
+
+  it('remote TTS is skipped in local_studio mode and uses resolved character voices in hybrid mode', async () => {
+    const mock = await startMockServer((req, res) => {
+      if (req.method === 'POST' && req.url === '/audio/speech') {
+        res.writeHead(200, {
+          'content-type': 'audio/wav',
+          'content-length': sampleWav.length,
+        });
+        res.end(sampleWav);
+        return;
+      }
+      jsonResponse(res, 404, { error: 'not found' });
+    });
+    try {
+      const femaleCharacter =
+        assets.find(
+          (asset: any) =>
+            asset.type === 'character' && /女声|女性|少女|御姐/.test(asset.voiceProfile ?? ''),
+        ) ?? assets.find((asset: any) => asset.type === 'character') ?? assets[0];
+      const voiceShot = shots.find((shot: any) => shot.dialogue.trim().length > 0) ?? shots[0];
+      const dialogue = '你终于来了，今晚的雨比预想中更大。';
+      const patchRes = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${voiceShot.id}`, {
+        headers: directorHeaders,
+        body: {
+          dialogue,
+          speakerAssetId: femaleCharacter.id,
+          boundAssetIds: Array.from(new Set([...(voiceShot.boundAssetIds ?? []), femaleCharacter.id])),
+        },
+      });
+      expect(patchRes.status).toBe(200);
+
+      // local_studio mode with TTS configured: never calls the remote endpoint.
+      const localWithTts = mockProviderSettings(mock.url, 'hybrid', { defaultVoice: 'alloy' });
+      localWithTts.mode = 'local_studio';
+      await saveProviderSettings(localWithTts);
+      const localRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/shots/${voiceShot.id}/generate-audio`,
+        { headers: directorHeaders, body: {} },
+      );
+      expect(localRes.status).toBe(200);
+      expect(mock.requests).toHaveLength(0);
+      expect(localRes.body.engine).not.toBe('remote');
+      expect(['say', 'synth']).toContain(localRes.body.engine);
+      expect(localRes.body.fallbackReason).toBeUndefined();
+      expect(localRes.body.audioUrl).toMatch(/^\/media\/.+\.(wav|mp3)$/);
+
+      // hybrid mode: voiceProfile resolves to a provider preset (not the raw Chinese text).
+      await saveProviderSettings(
+        mockProviderSettings(mock.url, 'hybrid', { defaultVoice: 'alloy' }),
+      );
+      const remoteRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/shots/${voiceShot.id}/generate-audio`,
+        { headers: directorHeaders, body: {} },
+      );
+      expect(remoteRes.status).toBe(200);
+      expect(remoteRes.body.engine).toBe('remote');
+      expect(remoteRes.body.fallbackReason).toBeUndefined();
+      expect(remoteRes.body.audioUrl).toMatch(/^\/media\/.+\.wav$/);
+      expect(
+        remoteRes.body.shot.mediaHistory.some(
+          (take: any) =>
+            take.kind === 'audio' && take.url === remoteRes.body.audioUrl && take.engine === 'remote',
+        ),
+      ).toBe(true);
+      const speechRequests = mock.requests.filter((req) => req.url === '/audio/speech');
+      expect(speechRequests).toHaveLength(1);
+      expect(speechRequests[0]!.headers.authorization).toBe('Bearer tts-secret-key');
+      const sent = JSON.parse(speechRequests[0]!.body.toString('utf8'));
+      expect(sent.model).toBe('tts-1');
+      expect(sent.input).toContain('今晚的雨');
+      expect(sent.response_format).toBe('mp3');
+      // The seeded female character profile resolves to OpenAI's 'nova' voice.
+      expect(sent.voice).toBe('nova');
+      expect(
+        readFileSync(mediaFilePath(t, remoteRes.body.audioUrl)).equals(sampleWav),
+      ).toBe(true);
+    } finally {
+      await mock.close();
+      await resetLocalSettings();
+    }
+  });
+
+  it('PUT /api/settings/providers clears saved api keys and preserves video async config', async () => {
+    const initial = mockProviderSettings('https://provider.example.test', 'hybrid', {
+      videoAsyncMode: 'async',
+      videoPollPath: '/custom/tasks/{id}',
+      defaultVoice: 'shimmer',
+    });
+    const first = await saveProviderSettings(initial);
+    expect(first.body.image.hasApiKey).toBe(true);
+    expect(first.body.image.apiKeyMasked).toContain('••••');
+    expect(first.body.video.hasApiKey).toBe(true);
+    expect(first.body.video.asyncMode).toBe('async');
+    expect(first.body.video.pollPath).toBe('/custom/tasks/{id}');
+    expect(first.body.tts.hasApiKey).toBe(true);
+    expect(first.body.tts.defaultVoice).toBe('shimmer');
+
+    const cleared = {
+      ...initial,
+      image: { ...initial.image, enabled: false, baseUrl: 'https://images.example.test', apiKey: '', clearApiKey: true },
+      video: {
+        ...initial.video,
+        enabled: false,
+        apiKey: '',
+        clearApiKey: true,
+        asyncMode: 'auto',
+        pollPath: '/v2/poll/{id}',
+      },
+      tts: { ...initial.tts, apiKey: '', clearApiKey: true },
+    };
+    const second = await saveProviderSettings(cleared);
+    expect(second.body.image.hasApiKey).toBe(false);
+    expect(second.body.image.apiKeyMasked).toBe('');
+    expect(second.body.image.baseUrl).toBe('https://images.example.test');
+    expect(second.body.video.hasApiKey).toBe(false);
+    expect(second.body.video.asyncMode).toBe('auto');
+    expect(second.body.video.pollPath).toBe('/v2/poll/{id}');
+    expect(second.body.tts.hasApiKey).toBe(false);
+    expect(second.body.tts.defaultVoice).toBe('shimmer');
+
+    const fetched = await api<any>(t.baseUrl, 'GET', '/api/settings/providers');
+    expect(fetched.status).toBe(200);
+    expect(fetched.body.image.hasApiKey).toBe(false);
+    expect(fetched.body.video.hasApiKey).toBe(false);
+    expect(fetched.body.video.asyncMode).toBe('auto');
+    expect(fetched.body.video.pollPath).toBe('/v2/poll/{id}');
+    expect(fetched.body.tts.hasApiKey).toBe(false);
+
+    await resetLocalSettings();
+  });
+
+  it('switch active media takes through POST /api/shots/:shotId/takes/select', async () => {
+    await resetLocalSettings();
+    const targetShot = shots[1] ?? shots[0];
+    const firstRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/shots/${targetShot.id}/generate-frame`,
+      { headers: directorHeaders, body: { frame: 'start' } },
+    );
+    expect(firstRes.status).toBe(200);
+    const firstTakes = firstRes.body.shot.mediaHistory.filter(
+      (take: any) => take.kind === 'start_frame',
+    );
+    const takeOne = firstTakes[firstTakes.length - 1];
+    expect(takeOne).toBeDefined();
+
+    const secondRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/shots/${targetShot.id}/generate-frame`,
+      { headers: directorHeaders, body: { frame: 'start' } },
+    );
+    expect(secondRes.status).toBe(200);
+    const secondTakes = secondRes.body.shot.mediaHistory.filter(
+      (take: any) => take.kind === 'start_frame',
+    );
+    const takeTwo = secondTakes[secondTakes.length - 1];
+    expect(takeTwo.id).not.toBe(takeOne.id);
+    expect(takeTwo.url).not.toBe(takeOne.url);
+    expect(secondRes.body.shot.startFrameUrl).toBe(takeTwo.url);
+
+    const selected = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/shots/${targetShot.id}/takes/select`,
+      { headers: directorHeaders, body: { kind: 'start_frame', takeId: takeOne.id } },
+    );
+    expect(selected.status).toBe(200);
+    expect(selected.body.shot.startFrameUrl).toBe(takeOne.url);
+    expect(selected.body.shot.version).toBe(secondRes.body.shot.version + 1);
+    expect(selected.body.revision).toBeGreaterThan(secondRes.body.revision);
+    expect(
+      selected.body.shot.mediaHistory.filter((take: any) => take.kind === 'start_frame').length,
+    ).toBeGreaterThanOrEqual(2);
+
+    const reselected = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/shots/${targetShot.id}/takes/select`,
+      { headers: directorHeaders, body: { kind: 'start_frame', takeId: takeTwo.id } },
+    );
+    expect(reselected.status).toBe(200);
+    expect(reselected.body.shot.startFrameUrl).toBe(takeTwo.url);
+
+    const bad = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/shots/${targetShot.id}/takes/select`,
+      { headers: directorHeaders, body: { kind: 'start_frame', takeId: 'take_missing' } },
+    );
+    expect(bad.status).toBe(400);
+    expect(bad.body.code).toBe('INVALID_TAKE');
+  });
+
+  it('runs batch shot and batch asset generation jobs to completion', async () => {
+    await resetLocalSettings();
+    const beforeCounts = new Map<string, number>();
+    for (const shot of shots.slice(0, 2)) {
+      const current = t.instance.store.getShot(shot.id);
+      beforeCounts.set(
+        shot.id,
+        (current?.mediaHistory ?? []).filter((take) => take.kind === 'start_frame').length,
+      );
+    }
+
+    const batchRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/episodes/${episodeId}/batch-generate`,
+      {
+        headers: directorHeaders,
+        body: {
+          target: 'start_frame',
+          shotIds: shots.slice(0, 2).map((shot) => shot.id),
+          onlyMissing: false,
+        },
+      },
+    );
+    expect(batchRes.status).toBe(202);
+    expect(batchRes.body.job.type).toBe('batch_frames');
+    expect(batchRes.body.job.totalItems).toBe(2);
+    expect(batchRes.body.job.completedItems).toBe(0);
+    const completedJob = await waitForJob(batchRes.body.job.id, 60_000);
+    expect(completedJob.status).toBe('completed');
+    expect(completedJob.progress).toBe(100);
+    expect(completedJob.completedItems).toBe(2);
+    expect(completedJob.totalItems).toBe(2);
+
+    for (const shot of shots.slice(0, 2)) {
+      const updated = t.instance.store.getShot(shot.id);
+      expect(updated).toBeTruthy();
+      const nextCount = (updated?.mediaHistory ?? []).filter(
+        (take) => take.kind === 'start_frame',
+      ).length;
+      expect(nextCount).toBeGreaterThan(beforeCounts.get(shot.id) ?? 0);
+      expect(updated?.startFrameUrl).toMatch(/^\/media\/.+\.png$/);
+    }
+
+    const targetAsset = assets[0];
+    const beforeAsset = t.instance.store.getAsset(targetAsset.id);
+    const assetBatchRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/projects/${projectId}/assets/batch-generate`,
+      {
+        headers: directorHeaders,
+        body: { assetIds: [targetAsset.id], onlyMissing: false },
+      },
+    );
+    expect(assetBatchRes.status).toBe(202);
+    expect(assetBatchRes.body.job.type).toBe('batch_assets');
+    expect(assetBatchRes.body.job.totalItems).toBe(1);
+    const assetJob = await waitForJob(assetBatchRes.body.job.id, 60_000);
+    expect(assetJob.status).toBe('completed');
+    expect(assetJob.progress).toBe(100);
+    expect(assetJob.completedItems).toBe(1);
+    const updatedAsset = t.instance.store.getAsset(targetAsset.id);
+    expect(updatedAsset?.referenceImageUrl).toMatch(/^\/media\/.+\.png$/);
+    expect(updatedAsset?.referenceImageUrl).not.toBe(beforeAsset?.referenceImageUrl);
+    inspectPng(
+      readFileSync(mediaFilePath(t, updatedAsset!.referenceImageUrl)),
+      'batch generated asset card',
+    );
+
+    const jobsRes = await api<any>(t.baseUrl, 'GET', `/api/episodes/${episodeId}/jobs`);
+    expect(jobsRes.status).toBe(200);
+    expect(jobsRes.body.jobs.some((job: any) => job.id === batchRes.body.job.id)).toBe(true);
+  });
+
+  it('exports 1080p/30fps MP4 with BGM, subtitles, transitions and reports episode jobs', async () => {
+    await resetLocalSettings();
+
+    const transitionPlan = ['dissolve', 'wipe', 'whip_pan'];
+    for (let index = 0; index < Math.min(transitionPlan.length, shots.length); index += 1) {
+      const patchRes = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${shots[index].id}`, {
+        headers: directorHeaders,
+        body: { transition: transitionPlan[index] },
+      });
+      expect(patchRes.status).toBe(200);
+    }
+    // Guarantee at least one dialogue line so the SRT contains subtitle cues.
+    if (!shots[0].dialogue || !shots[0].dialogue.trim()) {
+      const patchRes = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${shots[0].id}`, {
+        headers: directorHeaders,
+        body: { dialogue: '雨夜里的契约，从这一刻开始生效。' },
+      });
+      expect(patchRes.status).toBe(200);
+    }
+
+    const bgm = synthesizeSoftVoiceWav('轻缓的背景配乐旋律循环测试', { sampleRate: 22050 });
+    const savedBgm = t.instance.media.saveBuffer(bgm.buffer, '.wav', 'bgm-');
+    const episodePatch = await api<any>(t.baseUrl, 'PATCH', `/api/episodes/${episodeId}`, {
+      headers: directorHeaders,
+      body: { bgmUrl: savedBgm.url, bgmName: '雨夜配乐.wav', bgmVolume: 0.45 },
+    });
+    expect(episodePatch.status).toBe(200);
+    expect(episodePatch.body.episode.bgmUrl).toBe(savedBgm.url);
+    expect(episodePatch.body.episode.bgmName).toBe('雨夜配乐.wav');
+    expect(episodePatch.body.episode.bgmVolume).toBe(0.45);
+
+    const exportRes = await api<any>(
+      t.baseUrl,
+      'POST',
+      `/api/episodes/${episodeId}/export/mp4`,
+      {
+        headers: directorHeaders,
+        body: {
+          resolution: '1080p',
+          fps: 30,
+          burnSubtitles: true,
+          includeBgm: true,
+          bgmDucking: true,
+          audioOverflow: 'extend',
+        },
+      },
+    );
+    expect(exportRes.status).toBe(202);
+    expect(exportRes.body.job.type).toBe('episode_mp4');
+    const job = await waitForJob(exportRes.body.job.id, 180_000);
+    expect(job.status, job.error).toBe('completed');
+    expect(job.progress).toBe(100);
+    expect(job.outputUrl).toMatch(/^\/media\/.+\.mp4$/);
+    expect(job.stage).toContain('成片导出完成');
+
+    const outputPath = mediaFilePath(t, job.outputUrl);
+    const probe = probeMedia(outputPath);
+    const videoStream = probe.streams.find((stream: any) => stream.codec_type === 'video');
+    const audioStream = probe.streams.find((stream: any) => stream.codec_type === 'audio');
+    expect(videoStream.codec_name).toBe('h264');
+    expect(videoStream.width).toBe(1080);
+    expect(videoStream.height).toBe(1920);
+    const rateText = String(videoStream.avg_frame_rate || videoStream.r_frame_rate || '0/1');
+    const [rateNum, rateDen] = rateText.split('/').map((part: string) => Number(part));
+    const actualFps = rateDen ? rateNum / rateDen : rateNum;
+    expect(Math.abs(actualFps - 30)).toBeLessThan(0.6);
+    expect(audioStream).toBeDefined();
+    const duration = Number(probe.format.duration);
+    expect(duration).toBeGreaterThan(2);
+
+    const subtitleStream = probe.streams.find((stream: any) => stream.codec_type === 'subtitle');
+    if (await supportsSubtitlesFilter()) {
+      // libass present: subtitles either burned into video or degraded to mov_text.
+      if (subtitleStream) expect(subtitleStream.codec_name).toBe('mov_text');
+    } else {
+      // No libass: must degrade gracefully to a soft mov_text track.
+      expect(subtitleStream).toBeDefined();
+      expect(subtitleStream.codec_name).toBe('mov_text');
+    }
+
+    const jobsRes = await api<any>(t.baseUrl, 'GET', `/api/episodes/${episodeId}/jobs`);
+    expect(jobsRes.status).toBe(200);
+    expect(Array.isArray(jobsRes.body.jobs)).toBe(true);
+    expect(
+      jobsRes.body.jobs.some((item: any) => item.id === exportRes.body.job.id && item.status === 'completed'),
+    ).toBe(true);
+  });
+
+  it('escapes pin XSS in storyboard HTML and blocks CSV formula injection', async () => {
+    const payload = '<script>alert("xss")</script>';
+    const existingPin = bundle.pins[0];
+    let pinId: string;
+    if (existingPin) {
+      const pinRes = await api<any>(t.baseUrl, 'PATCH', `/api/pins/${existingPin.id}`, {
+        headers: directorHeaders,
+        body: { content: payload },
+      });
+      expect(pinRes.status).toBe(200);
+      expect(pinRes.body.pin.content).toBe(payload);
+      pinId = existingPin.id;
+    } else {
+      const pinRes = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/shots/${shots[0].id}/pins`,
+        {
+          headers: directorHeaders,
+          body: { frameTarget: 'start', xPercent: 12, yPercent: 24, content: payload },
+        },
+      );
+      expect(pinRes.status).toBe(201);
+      pinId = pinRes.body.pin.id;
+    }
+    expect(pinId).toBeTruthy();
+
+    const patchShot = await api<any>(t.baseUrl, 'PATCH', `/api/shots/${shots[shots.length - 1].id}`, {
+      headers: directorHeaders,
+      body: { title: '=CMD()', dialogue: '+SUM(1,2)' },
+    });
+    expect(patchShot.status).toBe(200);
+
+    const htmlRes = await api<any>(
+      t.baseUrl,
+      'GET',
+      `/api/episodes/${episodeId}/export/storyboard-html`,
+    );
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get('content-type')).toContain('text/html');
+    expect(htmlRes.text).not.toContain(payload);
+    expect(htmlRes.text).not.toContain('<script>alert');
+    expect(htmlRes.text).toContain('&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;');
+
+    const csvRes = await api<any>(
+      t.baseUrl,
+      'GET',
+      `/api/episodes/${episodeId}/export/shotlist`,
+    );
+    expect(csvRes.status).toBe(200);
+    expect(csvRes.headers.get('content-type')).toContain('text/csv');
+    const csvText = csvRes.text.replace(/^\uFEFF/, '');
+    const formulaRow = csvText
+      .split(/\r?\n/)
+      .find((line: string) => line.includes('CMD'));
+    expect(formulaRow).toBeDefined();
+    expect(formulaRow).toContain("'=CMD()");
+    expect(formulaRow).not.toContain(',=CMD(),');
+    expect(formulaRow).toContain("\"'+SUM(1,2)\"");
   });
 });

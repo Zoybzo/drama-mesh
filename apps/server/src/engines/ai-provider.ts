@@ -4,6 +4,7 @@ import type {
   ProviderSettingsPublic,
   PublicProviderEndpointConfig,
   PublicTtsProviderConfig,
+  PublicVideoProviderConfig,
 } from '@drama-mesh/shared';
 
 /* -------------------------------------------------------------------------- */
@@ -31,7 +32,12 @@ function toPublicEndpoint(endpoint: ProviderEndpointConfig): PublicProviderEndpo
 export function toPublicProviderSettings(settings: ProviderSettings): ProviderSettingsPublic {
   const llm = toPublicEndpoint(settings.llm);
   const image = toPublicEndpoint(settings.image);
-  const video = toPublicEndpoint(settings.video);
+  const videoBase = toPublicEndpoint(settings.video);
+  const video: PublicVideoProviderConfig = {
+    ...videoBase,
+    asyncMode: settings.video.asyncMode ?? 'auto',
+    pollPath: settings.video.pollPath ?? '',
+  };
   const tts: PublicTtsProviderConfig = {
     ...toPublicEndpoint(settings.tts),
     defaultVoice: settings.tts.defaultVoice ?? '',
@@ -58,6 +64,126 @@ function endpointReady(endpoint: ProviderEndpointConfig): boolean {
 function authHeaders(apiKey: string): Record<string, string> {
   const key = (apiKey ?? '').trim();
   return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
+/* -------------------------------------------------------------------------- */
+/* SSRF protection                                                             */
+/* -------------------------------------------------------------------------- */
+
+export interface ExternalUrlOptions {
+  /** Explicitly allow loopback hosts (used by tests / local model integrations). */
+  allowLoopback?: boolean;
+}
+
+const LOCAL_MODEL_PORTS = new Set(['11434', '8188', '7860']);
+
+function envAllowsLocalAi(): boolean {
+  const flag = (process.env.DRAMA_MESH_ALLOW_LOCAL_AI ?? '').trim().toLowerCase();
+  return flag === '1' || flag === 'true' || flag === 'yes';
+}
+
+function isTestEnv(): boolean {
+  return process.env.NODE_ENV === 'test' || Boolean(process.env.VITEST);
+}
+
+function ipv4Parts(host: string): number[] | null {
+  const match = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (!match) return null;
+  const parts = match.slice(1).map(Number);
+  if (parts.some((part) => part < 0 || part > 255)) return null;
+  return parts;
+}
+
+function isMetadataHost(host: string): boolean {
+  return (
+    host === 'metadata.google.internal' ||
+    host.endsWith('.metadata.google.internal') ||
+    host === 'metadata' ||
+    host === '169.254.169.254' ||
+    host === 'fd00:ec2::254'
+  );
+}
+
+function isLoopbackHost(host: string): boolean {
+  if (host === 'localhost' || host.endsWith('.localhost')) return true;
+  if (host === '::1' || host === '0:0:0:0:0:0:0:1') return true;
+  const v4 = ipv4Parts(host);
+  if (v4 && v4[0] === 127) return true;
+  if (host.startsWith('::ffff:')) {
+    const mapped = host.slice(7);
+    const mappedV4 = ipv4Parts(mapped);
+    if (mappedV4 && mappedV4[0] === 127) return true;
+  }
+  return false;
+}
+
+function isPrivateOrReservedHost(host: string): boolean {
+  if (isMetadataHost(host) || isLoopbackHost(host)) return true;
+  if (host === '0.0.0.0' || host === '::' || host === '[::]') return true;
+  const v4 = ipv4Parts(host);
+  if (v4) {
+    const [a, b] = v4;
+    if (a === 10) return true;
+    if (a === 172 && b! >= 16 && b! <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b! >= 64 && b! <= 127) return true;
+    if (a === 127) return true;
+    return false;
+  }
+  if (host.startsWith('::ffff:')) {
+    const mapped = ipv4Parts(host.slice(7));
+    if (mapped) return isPrivateOrReservedHost(host.slice(7));
+  }
+  if (host.startsWith('fc') || host.startsWith('fd')) return true;
+  if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Validates that a URL is safe to call from the server: http(s) only, never
+ * cloud metadata endpoints, and no private/loopback hosts unless they are an
+ * explicitly allowed local model port, the test environment, or opted in via
+ * DRAMA_MESH_ALLOW_LOCAL_AI=1.
+ */
+export function validateExternalUrl(rawUrl: string, options: ExternalUrlOptions = {}): string {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    throw new Error('外部 URL 不能为空');
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`外部 URL 格式无效：${rawUrl.slice(0, 80)}`);
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`外部 URL 仅允许 http/https 协议：${parsed.protocol}`);
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!host) throw new Error('外部 URL 缺少主机名');
+  if (isMetadataHost(host)) {
+    throw new Error('已阻止访问云元数据地址');
+  }
+  const allowAllLocal = envAllowsLocalAi();
+  const allowLoopback =
+    allowAllLocal || options.allowLoopback === true || isTestEnv();
+
+  if (isLoopbackHost(host)) {
+    if (allowLoopback) return rawUrl.trim();
+    if (LOCAL_MODEL_PORTS.has(parsed.port)) return rawUrl.trim();
+    throw new Error(
+      '已阻止访问本机回环地址（仅允许 11434/8188/7860 本地模型端口，或设置 DRAMA_MESH_ALLOW_LOCAL_AI=1）',
+    );
+  }
+
+  if (isPrivateOrReservedHost(host)) {
+    if (allowAllLocal) return rawUrl.trim();
+    throw new Error('已阻止访问内网/保留网段地址');
+  }
+
+  return rawUrl.trim();
 }
 
 /* -------------------------------------------------------------------------- */
@@ -148,6 +274,10 @@ function describeFetchError(error: unknown): string {
   return String(error).slice(0, 200);
 }
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 /* -------------------------------------------------------------------------- */
 /* LLM chat completions                                                        */
 /* -------------------------------------------------------------------------- */
@@ -194,6 +324,7 @@ export async function tryLlmChat(
   if (!llmReady(settings)) return null;
   const endpoint = settings.llm;
   const base = normalizeBaseUrl(endpoint.baseUrl);
+  validateExternalUrl(base);
   const url = `${base}/chat/completions`;
   const model = endpoint.model.trim() || 'gpt-4o-mini';
   const body: Record<string, unknown> = {
@@ -230,60 +361,513 @@ export async function tryLlmChat(
 }
 
 /* -------------------------------------------------------------------------- */
-/* Image generation                                                            */
+/* Image format detection + generation                                         */
 /* -------------------------------------------------------------------------- */
+
+export interface DetectedImageFormat {
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  extension: '.png' | '.jpg' | '.webp';
+}
+
+export function detectImageFormat(buffer: Buffer): DetectedImageFormat | null {
+  if (!buffer || buffer.length < 12) return null;
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return { mimeType: 'image/png', extension: '.png' };
+  }
+  if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { mimeType: 'image/jpeg', extension: '.jpg' };
+  }
+  if (
+    buffer.toString('ascii', 0, 4) === 'RIFF' &&
+    buffer.toString('ascii', 8, 12) === 'WEBP'
+  ) {
+    return { mimeType: 'image/webp', extension: '.webp' };
+  }
+  return null;
+}
+
+export interface ProviderImageReference {
+  buffer: Buffer;
+  mimeType: string;
+  filename: string;
+}
+
+/** Backwards/forwards-compatible alias used by frame-service references. */
+export type ReferenceImageInput = ProviderImageReference;
+
+export interface ProviderImageOptions {
+  aspectRatio?: string;
+  negativePrompt?: string;
+  seed?: number;
+  referenceImageBuffers?: ProviderImageReference[];
+  timeoutMs?: number;
+}
+
+interface ImageSizePair {
+  primary: string;
+  fallback: string;
+}
+
+function imageSizeForAspect(aspectRatio: string | undefined): ImageSizePair {
+  switch ((aspectRatio ?? '').trim()) {
+    case '9:16':
+      return { primary: '1024x1536', fallback: '1024x1792' };
+    case '16:9':
+      return { primary: '1536x1024', fallback: '1792x1024' };
+    case '3:4':
+      return { primary: '1024x1365', fallback: '1024x1024' };
+    case '4:3':
+      return { primary: '1365x1024', fallback: '1024x1024' };
+    case '1:1':
+      return { primary: '1024x1024', fallback: '1024x1024' };
+    default:
+      return { primary: '1024x1024', fallback: '1024x1024' };
+  }
+}
+
+/** Maps an aspect ratio to a standard external image API size (primary + fallback). */
+export function getProviderImageSize(aspectRatio: string | undefined): ImageSizePair {
+  return imageSizeForAspect(aspectRatio);
+}
+
+function extractImageCandidate(payload: unknown): { b64?: string; url?: string } | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  const arrays = [obj.data, obj.images, obj.result, obj.output];
+  for (const candidate of arrays) {
+    if (Array.isArray(candidate) && candidate.length > 0) {
+      const first = candidate[0];
+      if (first && typeof first === 'object') {
+        const item = first as Record<string, unknown>;
+        if (typeof item.b64_json === 'string' && item.b64_json) return { b64: item.b64_json };
+        if (typeof item.base64 === 'string' && item.base64) return { b64: item.base64 };
+        if (typeof item.url === 'string' && item.url) return { url: item.url };
+      } else if (typeof first === 'string' && first.length > 64) {
+        return { b64: first };
+      }
+    } else if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+      const item = candidate as Record<string, unknown>;
+      if (typeof item.b64_json === 'string' && item.b64_json) return { b64: item.b64_json };
+      if (typeof item.url === 'string' && item.url) return { url: item.url };
+    }
+  }
+  if (typeof obj.b64_json === 'string' && obj.b64_json) return { b64: obj.b64_json };
+  if (typeof obj.url === 'string' && obj.url) return { url: obj.url };
+  if (typeof obj.image === 'string' && obj.image) {
+    return obj.image.startsWith('http') ? { url: obj.image } : { b64: obj.image };
+  }
+  return null;
+}
+
+function decodeBase64Image(value: string): Buffer | null {
+  const cleaned = value.replace(/^data:[^;]+;base64,/i, '').trim();
+  if (!cleaned) return null;
+  const buffer = Buffer.from(cleaned, 'base64');
+  return buffer.length > 64 ? buffer : null;
+}
+
+async function downloadImageUrl(url: string, timeoutMs: number): Promise<Buffer | null> {
+  validateExternalUrl(url);
+  const response = await fetchWithTimeout(url, { method: 'GET' }, timeoutMs);
+  if (!response.ok) return null;
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.length <= 64) return null;
+  const format = detectImageFormat(buffer);
+  if (!format && /text\/html/i.test(response.headers.get('content-type') ?? '')) return null;
+  return buffer;
+}
+
+async function parseImageResponse(response: Response, timeoutMs: number): Promise<Buffer | null> {
+  const contentType = response.headers.get('content-type') ?? '';
+  if (/^image\//i.test(contentType) || /application\/octet-stream/i.test(contentType)) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    return buffer.length > 64 ? buffer : null;
+  }
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    return null;
+  }
+  const candidate = extractImageCandidate(payload);
+  if (!candidate) return null;
+  if (candidate.b64) return decodeBase64Image(candidate.b64);
+  if (candidate.url) return downloadImageUrl(candidate.url, timeoutMs);
+  return null;
+}
 
 export async function generateImageWithProvider(
   settings: ProviderSettings,
   prompt: string,
-  options: { timeoutMs?: number } = {},
+  options: ProviderImageOptions = {},
 ): Promise<Buffer | null> {
   const endpoint = settings.image;
   if (!endpointReady(endpoint)) return null;
   const base = normalizeBaseUrl(endpoint.baseUrl);
-  const url = `${base}/images/generations`;
-  const body = {
-    model: endpoint.model.trim() || 'gpt-image-1',
-    prompt,
-    n: 1,
-    size: '1024x1024',
-    response_format: 'b64_json',
-  };
-  const response = await fetchWithTimeout(
-    url,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', ...authHeaders(endpoint.apiKey) },
-      body: JSON.stringify(body),
-    },
-    options.timeoutMs ?? 45000,
+  validateExternalUrl(base);
+  const timeoutMs = options.timeoutMs ?? 90000;
+  const model = endpoint.model.trim() || 'gpt-image-1';
+  const sizes = imageSizeForAspect(options.aspectRatio);
+  const refs = options.referenceImageBuffers ?? [];
+  const headers = { ...authHeaders(endpoint.apiKey) };
+
+  const referenceImagesJson = refs.map(
+    (ref) => `data:${ref.mimeType || 'image/png'};base64,${ref.buffer.toString('base64')}`,
   );
+
+  const buildGenerationBody = (): Record<string, unknown> => {
+    const body: Record<string, unknown> = {
+      model,
+      prompt,
+      n: 1,
+      size: sizes.primary,
+      response_format: 'b64_json',
+    };
+    if (typeof options.seed === 'number' && Number.isFinite(options.seed)) body.seed = options.seed;
+    if (options.negativePrompt && options.negativePrompt.trim().length > 0) {
+      body.negative_prompt = options.negativePrompt.trim();
+    }
+    if (referenceImagesJson.length > 0) body.reference_images = referenceImagesJson;
+    return body;
+  };
+
+  const postGeneration = async (body: Record<string, unknown>): Promise<Response> =>
+    fetchWithTimeout(
+      `${base}/images/generations`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify(body),
+      },
+      timeoutMs,
+    );
+
+  // Prefer /images/edits multipart when reference images are supplied.
+  if (refs.length > 0) {
+    const tryEdits = async (size: string): Promise<Response> => {
+      const form = new FormData();
+      form.append('model', model);
+      form.append('prompt', prompt);
+      form.append('size', size);
+      form.append('n', '1');
+      for (const ref of refs) {
+        const blob = new Blob([new Uint8Array(ref.buffer)], {
+          type: ref.mimeType || 'image/png',
+        });
+        form.append('image[]', blob, ref.filename || 'reference.png');
+      }
+      return fetchWithTimeout(
+        `${base}/images/edits`,
+        { method: 'POST', headers, body: form },
+        timeoutMs,
+      );
+    };
+    let editsResponse = await tryEdits(sizes.primary);
+    if (editsResponse.status === 400) {
+      const snippet = await readErrorSnippet(editsResponse);
+      if (/size|尺寸|resolution|分辨/i.test(snippet) || sizes.primary !== sizes.fallback) {
+        editsResponse = await tryEdits(sizes.fallback);
+      }
+    }
+    if (editsResponse.ok) {
+      return parseImageResponse(editsResponse, Math.min(timeoutMs, 30000));
+    }
+    if (![404, 405, 501].includes(editsResponse.status)) {
+      const snippet = await readErrorSnippet(editsResponse);
+      throw new Error(
+        `Image API 请求失败（HTTP ${editsResponse.status}）${snippet ? `：${snippet}` : ''}`,
+      );
+    }
+    // 404/405/501: fall through to /images/generations.
+  }
+
+  const generationBody = buildGenerationBody();
+  let response = await postGeneration(generationBody);
+  if (response.status === 400) {
+    const snippet = await readErrorSnippet(response);
+    const lower = snippet.toLowerCase();
+    const retryBody: Record<string, unknown> = { ...generationBody };
+    // gpt-image-1 rejects response_format on some deployments — drop it and decode b64/url.
+    delete retryBody.response_format;
+    if (
+      /size|尺寸|resolution|分辨|1024x|1024×/.test(lower) ||
+      (generationBody.size !== sizes.fallback &&
+        /invalid|unsupported|不支持|must be|allowed/i.test(lower) &&
+        !/response_format|seed|negative/i.test(lower))
+    ) {
+      retryBody.size = sizes.fallback;
+    }
+    if (/reference_images|reference images/i.test(lower)) {
+      delete retryBody.reference_images;
+    }
+    response = await postGeneration(retryBody);
+  }
   if (!response.ok) {
     const snippet = await readErrorSnippet(response);
     throw new Error(`Image API 请求失败（HTTP ${response.status}）${snippet ? `：${snippet}` : ''}`);
   }
-  const contentType = response.headers.get('content-type') ?? '';
-  if (/^image\//i.test(contentType)) {
-    const arrayBuffer = await response.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-    return buffer.length > 100 ? buffer : null;
+  return parseImageResponse(response, Math.min(timeoutMs, 30000));
+}
+
+/* -------------------------------------------------------------------------- */
+/* Image-to-video generation (sync + async polling)                            */
+/* -------------------------------------------------------------------------- */
+
+export type VideoAsyncModeOption = 'auto' | 'sync' | 'async';
+
+export interface ProviderVideoInput {
+  prompt: string;
+  durationSec?: number;
+  aspectRatio?: string;
+  cameraMove?: string;
+  seed?: number;
+  startFrameDataUrl?: string;
+  endFrameDataUrl?: string;
+}
+
+export interface VideoProgressInfo {
+  status: string;
+  progress?: number;
+  attempt: number;
+  jobId?: string;
+}
+
+export interface ProviderVideoOptions {
+  timeoutMs?: number;
+  asyncMode?: VideoAsyncModeOption;
+  pollPath?: string;
+  pollIntervalMs?: number;
+  pollTimeoutMs?: number;
+  onProgress?: (info: VideoProgressInfo) => void;
+}
+
+const VIDEO_POLL_INTERVAL_MS = 2000;
+const VIDEO_POLL_TIMEOUT_MS = 180000;
+
+function extractVideoDirect(payload: unknown): { b64?: string; url?: string; id?: string; status?: string; error?: string } {
+  if (!payload || typeof payload !== 'object') return {};
+  const obj = payload as Record<string, unknown>;
+  const data = obj.data;
+  const item =
+    data && !Array.isArray(data) && typeof data === 'object'
+      ? (data as Record<string, unknown>)
+      : Array.isArray(data) && data.length > 0 && data[0] && typeof data[0] === 'object'
+        ? (data[0] as Record<string, unknown>)
+        : {};
+  const result: { b64?: string; url?: string; id?: string; status?: string; error?: string } = {};
+  const b64 =
+    typeof obj.b64_json === 'string'
+      ? obj.b64_json
+      : typeof item.b64_json === 'string'
+        ? item.b64_json
+        : undefined;
+  if (b64) result.b64 = b64;
+  const urlCandidate = [
+    obj.video_url,
+    obj.url,
+    typeof obj.output === 'object' && obj.output ? (obj.output as Record<string, unknown>).url : undefined,
+    typeof obj.video === 'object' && obj.video ? (obj.video as Record<string, unknown>).url : undefined,
+    item.video_url,
+    item.url,
+    typeof item.output === 'object' && item.output ? (item.output as Record<string, unknown>).url : undefined,
+  ].find((value) => typeof value === 'string' && value.length > 0);
+  if (typeof urlCandidate === 'string') result.url = urlCandidate;
+  const idCandidate = [obj.id, obj.task_id, obj.job_id, item.id, item.task_id, item.job_id].find(
+    (value) => typeof value === 'string' && value.length > 0,
+  );
+  if (typeof idCandidate === 'string') result.id = idCandidate;
+  const statusCandidate = [obj.status, obj.state, item.status, item.state].find(
+    (value) => typeof value === 'string' && value.length > 0,
+  );
+  if (typeof statusCandidate === 'string') result.status = statusCandidate.toLowerCase();
+  const errorCandidate = [obj.error, obj.fail_reason, obj.message, item.error, item.message].find(
+    (value) => typeof value === 'string' && value.length > 0,
+  );
+  if (typeof errorCandidate === 'string') result.error = errorCandidate;
+  return result;
+}
+
+async function downloadVideoUrl(url: string, timeoutMs: number): Promise<Buffer> {
+  validateExternalUrl(url);
+  const response = await fetchWithTimeout(url, { method: 'GET' }, timeoutMs);
+  if (!response.ok) {
+    const snippet = await readErrorSnippet(response);
+    throw new Error(`视频下载失败（HTTP ${response.status}）${snippet ? `：${snippet}` : ''}`);
   }
-  const payload = (await response.json()) as {
-    data?: Array<{ b64_json?: string; url?: string }>;
-    images?: Array<{ b64_json?: string; url?: string }>;
+  const buffer = Buffer.from(await response.arrayBuffer());
+  if (buffer.length === 0) throw new Error('视频下载失败：返回空内容');
+  return buffer;
+}
+
+function decodeBase64Video(value: string): Buffer {
+  const cleaned = value.replace(/^data:[^;]+;base64,/i, '').trim();
+  const buffer = Buffer.from(cleaned, 'base64');
+  if (buffer.length === 0) throw new Error('视频解码失败：base64 内容为空');
+  return buffer;
+}
+
+function resolvePollUrl(base: string, pollPath: string | undefined, jobId: string): string {
+  const template = (pollPath ?? '').trim() || '/video/generations/{id}';
+  const encoded = encodeURIComponent(jobId);
+  if (template.includes('{id}')) {
+    const path = template.replace(/\{id\}/g, encoded);
+    return /^https?:\/\//i.test(path) ? path : `${base}${path.startsWith('/') ? '' : '/'}${path}`;
+  }
+  const path = `${template.startsWith('/') ? '' : '/'}${template}`;
+  if (path.includes('?')) {
+    const separator = path.endsWith('?') || path.endsWith('&') ? '' : '&';
+    return `${base}${path}${separator}id=${encoded}`;
+  }
+  return `${base}${path.replace(/\/+$/, '')}/${encoded}`;
+}
+
+function isFailedStatus(status: string | undefined): boolean {
+  return Boolean(status && /^(failed|failure|error|cancelled|canceled)$/i.test(status));
+}
+
+function isSucceededStatus(status: string | undefined): boolean {
+  return Boolean(status && /^(succeeded|completed|complete|success|done|finished)$/i.test(status));
+}
+
+/**
+ * Generates an image-to-video clip via an OpenAI-compatible video endpoint.
+ * Supports providers that return video bytes/URLs synchronously AND providers
+ * that return a task id which must be polled until completion.
+ */
+export async function generateVideoWithProvider(
+  settings: ProviderSettings,
+  input: ProviderVideoInput,
+  options: ProviderVideoOptions = {},
+): Promise<Buffer | null> {
+  const endpoint = settings.video;
+  if (!endpointReady(endpoint)) return null;
+  const base = normalizeBaseUrl(endpoint.baseUrl);
+  validateExternalUrl(base);
+  const model = endpoint.model.trim() || 'sora-2';
+  const timeoutMs = options.timeoutMs ?? 90000;
+  const asyncMode: VideoAsyncModeOption =
+    (options.asyncMode as VideoAsyncModeOption | undefined) ??
+    (endpoint.asyncMode as VideoAsyncModeOption | undefined) ??
+    'auto';
+  const pollPath = options.pollPath !== undefined ? options.pollPath : endpoint.pollPath;
+  const headers = { 'Content-Type': 'application/json', ...authHeaders(endpoint.apiKey) };
+
+  const body: Record<string, unknown> = {
+    model,
+    prompt: input.prompt,
+    duration: input.durationSec ?? 4,
+    aspect_ratio: input.aspectRatio ?? '9:16',
   };
-  const first = payload.data?.[0] ?? payload.images?.[0];
-  if (first?.b64_json) {
-    const buffer = Buffer.from(first.b64_json, 'base64');
-    return buffer.length > 100 ? buffer : null;
+  if (input.cameraMove) body.camera_move = input.cameraMove;
+  if (typeof input.seed === 'number' && Number.isFinite(input.seed)) body.seed = input.seed;
+  if (input.startFrameDataUrl) {
+    body.image = input.startFrameDataUrl;
+    body.first_frame_image = input.startFrameDataUrl;
   }
-  if (first?.url) {
-    const imageResponse = await fetchWithTimeout(first.url, { method: 'GET' }, options.timeoutMs ?? 30000);
-    if (!imageResponse.ok) return null;
-    const buffer = Buffer.from(await imageResponse.arrayBuffer());
-    return buffer.length > 100 ? buffer : null;
+  if (input.endFrameDataUrl) {
+    body.last_frame_image = input.endFrameDataUrl;
   }
-  return null;
+
+  const response = await fetchWithTimeout(
+    `${base}/video/generations`,
+    { method: 'POST', headers, body: JSON.stringify(body) },
+    timeoutMs,
+  );
+  if (!response.ok) {
+    const snippet = await readErrorSnippet(response);
+    throw new Error(`Video API 请求失败（HTTP ${response.status}）${snippet ? `：${snippet}` : ''}`);
+  }
+
+  const contentType = response.headers.get('content-type') ?? '';
+  if (/^video\//i.test(contentType) || /application\/octet-stream/i.test(contentType)) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length < 128) throw new Error('Video API 返回了无效的视频内容');
+    return buffer;
+  }
+
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    // Some providers mislabel binary MP4 responses; try reading as bytes.
+    throw new Error('Video API 返回了无法解析的响应');
+  }
+
+  let direct = extractVideoDirect(payload);
+  if (direct.url && !direct.b64) {
+    return downloadVideoUrl(direct.url, Math.min(timeoutMs, 60000));
+  }
+  if (direct.b64) return decodeBase64Video(direct.b64);
+  if (isFailedStatus(direct.status)) {
+    throw new Error(`Video 生成失败${direct.error ? `：${direct.error}` : ''}`);
+  }
+  if (!direct.id) {
+    throw new Error('Video API 响应缺少视频地址或任务 ID');
+  }
+  if (asyncMode === 'sync') {
+    // Sync mode expects a direct URL/bytes; still accept a completed payload with URL.
+    throw new Error('Video API 未返回同步视频结果（缺少 video_url/url/b64_json）');
+  }
+
+  const jobId = direct.id;
+  const intervalMs = Math.max(10, options.pollIntervalMs ?? VIDEO_POLL_INTERVAL_MS);
+  const pollTimeoutMs = Math.max(intervalMs, options.pollTimeoutMs ?? VIDEO_POLL_TIMEOUT_MS);
+  const deadline = Date.now() + pollTimeoutMs;
+  let attempt = 0;
+  let lastStatus = direct.status ?? 'queued';
+  options.onProgress?.({ status: lastStatus, attempt, jobId });
+
+  while (Date.now() < deadline) {
+    await sleep(Math.min(intervalMs, Math.max(0, deadline - Date.now())));
+    attempt += 1;
+    const pollUrl = resolvePollUrl(base, pollPath, jobId);
+    validateExternalUrl(pollUrl);
+    const pollResponse = await fetchWithTimeout(
+      pollUrl,
+      { method: 'GET', headers: authHeaders(endpoint.apiKey) },
+      timeoutMs,
+    );
+    if (!pollResponse.ok) {
+      const snippet = await readErrorSnippet(pollResponse);
+      throw new Error(`Video 轮询失败（HTTP ${pollResponse.status}）${snippet ? `：${snippet}` : ''}`);
+    }
+    const pollContentType = pollResponse.headers.get('content-type') ?? '';
+    if (/^video\//i.test(pollContentType)) {
+      const buffer = Buffer.from(await pollResponse.arrayBuffer());
+      if (buffer.length < 128) throw new Error('Video 轮询返回了无效的视频内容');
+      return buffer;
+    }
+    const pollPayload = (await pollResponse.json()) as unknown;
+    direct = extractVideoDirect(pollPayload);
+    lastStatus = direct.status ?? lastStatus;
+    const pollProgress =
+      pollPayload && typeof pollPayload === 'object' && typeof (pollPayload as { progress?: unknown }).progress === 'number'
+        ? (pollPayload as { progress: number }).progress
+        : undefined;
+    options.onProgress?.({ status: lastStatus, progress: pollProgress, attempt, jobId });
+    if (isFailedStatus(lastStatus)) {
+      throw new Error(`Video 生成失败${direct.error ? `：${direct.error}` : ''}`);
+    }
+    if (direct.url) {
+      return downloadVideoUrl(direct.url, Math.min(timeoutMs, 60000));
+    }
+    if (direct.b64) return decodeBase64Video(direct.b64);
+    if (isSucceededStatus(lastStatus)) {
+      if (direct.error) throw new Error(`Video 生成失败：${direct.error}`);
+      throw new Error('Video 任务已完成但未返回视频地址');
+    }
+  }
+  throw new Error(`Video 生成轮询超时（任务 ${jobId}，状态 ${lastStatus}）`);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -299,6 +883,7 @@ export async function synthesizeRemoteSpeech(
   const endpoint = settings.tts;
   if (!endpointReady(endpoint)) return null;
   const base = normalizeBaseUrl(endpoint.baseUrl);
+  validateExternalUrl(base);
   const url = `${base}/audio/speech`;
   const body: Record<string, unknown> = {
     model: endpoint.model.trim() || 'tts-1',
@@ -398,8 +983,7 @@ function testBody(
             model: model || 'gpt-image-1',
             prompt: 'a small red circle, minimal flat icon',
             n: 1,
-            size: '512x512',
-            response_format: 'b64_json',
+            size: '1024x1024',
           }),
         },
       };
@@ -413,6 +997,7 @@ function testBody(
             model: model || 'sora-2',
             prompt: 'a slow camera push in on a rainy neon street',
             duration: 2,
+            aspect_ratio: '9:16',
           }),
         },
       };
@@ -458,6 +1043,15 @@ export async function testProviderEndpoint(
     };
   }
   try {
+    validateExternalUrl(base);
+  } catch (error) {
+    return {
+      ok: false,
+      message: `${KIND_LABEL[kind]} Base URL 被安全策略拒绝：${describeFetchError(error)}`,
+      latencyMs: Date.now() - startedAt,
+    };
+  }
+  try {
     const { url, init } = testBody(base, endpoint, kind);
     const response = await fetchWithTimeout(url, init, 8000);
     const latencyMs = Date.now() - startedAt;
@@ -469,7 +1063,7 @@ export async function testProviderEndpoint(
         latencyMs,
       };
     }
-    // Consume body to avoid dangling sockets, and validate image/tts payloads lightly.
+    // Consume body to avoid dangling sockets, and validate image/tts/video payloads lightly.
     if (kind === 'tts') {
       const buffer = Buffer.from(await response.arrayBuffer());
       if (buffer.length < 64) {
@@ -478,12 +1072,50 @@ export async function testProviderEndpoint(
     } else if (kind === 'image') {
       const contentType = response.headers.get('content-type') ?? '';
       if (/application\/json/i.test(contentType)) {
-        const payload = (await response.json()) as { data?: Array<{ b64_json?: string; url?: string }> };
-        if (!payload.data?.[0]?.b64_json && !payload.data?.[0]?.url) {
+        const payload = (await response.json()) as unknown;
+        if (!extractImageCandidate(payload)) {
           return { ok: false, message: `${KIND_LABEL[kind]} 返回 JSON 但缺少 data[0]，请确认兼容 OpenAI Images API`, latencyMs };
         }
+      } else if (/^image\//i.test(contentType)) {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length < 64) {
+          return { ok: false, message: `${KIND_LABEL[kind]} 返回内容为空，未检测到有效图片`, latencyMs };
+        }
       } else {
-        await response.arrayBuffer();
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length < 64) {
+          return { ok: false, message: `${KIND_LABEL[kind]} 返回内容为空`, latencyMs };
+        }
+      }
+    } else if (kind === 'video') {
+      const contentType = response.headers.get('content-type') ?? '';
+      if (/^video\//i.test(contentType) || /application\/octet-stream/i.test(contentType)) {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length < 128) {
+          return { ok: false, message: `${KIND_LABEL[kind]} 返回视频内容为空`, latencyMs };
+        }
+      } else if (/application\/json/i.test(contentType)) {
+        const payload = (await response.json()) as unknown;
+        const parsed = extractVideoDirect(payload);
+        if (isFailedStatus(parsed.status)) {
+          return {
+            ok: false,
+            message: `${KIND_LABEL[kind]} 任务失败${parsed.error ? `：${parsed.error}` : ''}`,
+            latencyMs,
+          };
+        }
+        if (!parsed.id && !parsed.url && !parsed.b64) {
+          return {
+            ok: false,
+            message: `${KIND_LABEL[kind]} 返回 JSON 但缺少任务 ID 或视频 URL，请确认兼容 Video API`,
+            latencyMs,
+          };
+        }
+      } else {
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length < 32) {
+          return { ok: false, message: `${KIND_LABEL[kind]} 返回内容为空`, latencyMs };
+        }
       }
     } else {
       await response.text();
