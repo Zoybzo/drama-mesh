@@ -38,12 +38,13 @@ export default function ProjectEditModal({
   }, [project]);
 
   useEffect(() => {
+    if (!project) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !submitting) onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose, submitting]);
+  }, [onClose, project, submitting]);
 
   if (!project) return null;
 
@@ -107,7 +108,7 @@ export default function ProjectEditModal({
               maxLength={60}
               autoFocus
               placeholder="例如：雨夜霓虹"
-              className="field"
+              className="studio-input"
             />
           </div>
 
@@ -119,7 +120,7 @@ export default function ProjectEditModal({
               rows={1}
               maxLength={240}
               placeholder="用一句话说清主角、目标与反转"
-              className="field min-h-[76px] resize-none"
+              className="studio-input min-h-[76px] resize-none"
             />
           </div>
 
@@ -129,7 +130,7 @@ export default function ProjectEditModal({
               value={genre}
               onChange={(event) => setGenre(event.target.value)}
               maxLength={30}
-              className="field"
+              className="studio-input"
             />
             <div className="mt-2 flex flex-wrap gap-1.5">
               {GENRE_SUGGESTIONS.map((item) => (

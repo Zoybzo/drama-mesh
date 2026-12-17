@@ -201,7 +201,10 @@ export default function ProjectHall() {
                 DramaMesh · 局域网协作短剧制作平台
               </div>
               <h1 className="mt-2 text-3xl font-black tracking-tight text-white sm:text-[38px] sm:leading-[1.15]">
-                把灵感，拍成<span className="text-gradient-amber">一部好短剧</span>。
+                把灵感，拍成
+                <span className="bg-gradient-to-r from-amber-300 via-amber-400 to-orange-400 bg-clip-text text-transparent">
+                  一部好短剧
+                </span>。
               </h1>
               <p className="mt-3 max-w-xl text-sm leading-6 text-slate-400">
                 从剧本 AI 拆解、角色定妆、分镜导演台到时间轴预演与成片导出——全剧组在同一局域网内实时协作，零配置即可开机。

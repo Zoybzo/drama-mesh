@@ -7,7 +7,7 @@
     "dev": "concurrently -n server,web -c cyan,amber \"pnpm --filter @drama-mesh/server dev\" \"pnpm --filter @drama-mesh/web dev\"",
     "build": "pnpm --filter @drama-mesh/shared build && pnpm --filter @drama-mesh/server build && pnpm --filter @drama-mesh/web build",
     "start": "pnpm --filter @drama-mesh/server start",
-    "test": "pnpm --filter @drama-mesh/shared test && pnpm --filter @drama-mesh/server test",
+    "test": "pnpm --filter @drama-mesh/shared test && pnpm --filter @drama-mesh/server test && pnpm --filter @drama-mesh/web test",
     "typecheck": "pnpm --filter @drama-mesh/shared typecheck && pnpm --filter @drama-mesh/server typecheck && pnpm --filter @drama-mesh/web typecheck"
   },
   "devDependencies": {

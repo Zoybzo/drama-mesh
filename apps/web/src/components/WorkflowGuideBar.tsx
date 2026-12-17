@@ -31,7 +31,6 @@ export default function WorkflowGuideBar() {
   const activeEpisodeId = useStudioStore((state) => state.activeEpisodeId);
   const activeTab = useStudioStore((state) => state.activeTab);
   const providers = useStudioStore((state) => state.providers);
-  const episodes = useStudioStore((state) => state.bundle?.episodes ?? []);
   const setActiveTab = useStudioStore((state) => state.setActiveTab);
   const setActiveEpisodeId = useStudioStore((state) => state.setActiveEpisodeId);
   const setSettingsModalOpen = useStudioStore((state) => state.setSettingsModalOpen);
