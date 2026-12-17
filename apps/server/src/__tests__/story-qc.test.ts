@@ -510,12 +510,18 @@ describe('Wave 4A: outline, script, quality gate and multi-view anchors', () => 
         dialogue: longDialogue,
         speakerAssetId: null,
         emotion: '紧张',
-        boundAssetIds: ['ghost-asset-id'],
+        boundAssetIds: [],
         orderIndex: 1,
         status: 'draft',
         motionPrompt: '',
       },
       '测试导演',
+    );
+    // Simulate a legacy/corrupt row with a dangling binding that the quality gate should repair.
+    t.instance.db.run(
+      'UPDATE shots SET bound_asset_ids = ? WHERE id = ?',
+      JSON.stringify(['ghost-asset-id']),
+      shotB.id,
     );
 
     const checkRes = await api<any>(t.baseUrl, 'GET', `/api/episodes/${episode.id}/quality-check`);

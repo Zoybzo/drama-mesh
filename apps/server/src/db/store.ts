@@ -769,6 +769,58 @@ export class StudioStore {
     return Number(result.changes) > 0;
   }
 
+  /**
+   * Returns the subset of candidate media URLs still referenced by any row in
+   * the database. Used after project deletion to avoid unlinking media files
+   * that another project still points at.
+   */
+  findReferencedMediaUrls(candidates: Iterable<string>): Set<string> {
+    const wanted = new Set(candidates);
+    const referenced = new Set<string>();
+    if (wanted.size === 0) return referenced;
+    const add = (value: unknown): void => {
+      if (typeof value === 'string' && wanted.has(value)) referenced.add(value);
+    };
+    const scalarRows = this.db.all<Row>(
+      `SELECT reference_image_url AS url FROM assets WHERE reference_image_url != ''
+       UNION ALL
+       SELECT start_frame_url AS url FROM shots WHERE start_frame_url IS NOT NULL AND start_frame_url != ''
+       UNION ALL
+       SELECT end_frame_url AS url FROM shots WHERE end_frame_url IS NOT NULL AND end_frame_url != ''
+       UNION ALL
+       SELECT video_url AS url FROM shots WHERE video_url IS NOT NULL AND video_url != ''
+       UNION ALL
+       SELECT audio_url AS url FROM shots WHERE audio_url IS NOT NULL AND audio_url != ''
+       UNION ALL
+       SELECT output_url AS url FROM render_jobs WHERE output_url IS NOT NULL AND output_url != ''
+       UNION ALL
+       SELECT bgm_url AS url FROM episodes WHERE bgm_url IS NOT NULL AND bgm_url != ''`,
+    );
+    for (const row of scalarRows) add(row.url);
+    for (const row of this.db.all<Row>(
+      `SELECT wardrobes FROM assets WHERE wardrobes != '[]'`,
+    )) {
+      for (const item of jsonArray<Record<string, unknown>>(row.wardrobes)) {
+        if (item && typeof item === 'object') add(item.imageUrl);
+      }
+    }
+    for (const row of this.db.all<Row>(
+      `SELECT reference_views FROM assets WHERE reference_views != '[]'`,
+    )) {
+      for (const item of jsonArray<Record<string, unknown>>(row.reference_views)) {
+        if (item && typeof item === 'object') add(item.imageUrl);
+      }
+    }
+    for (const row of this.db.all<Row>(
+      `SELECT media_history FROM shots WHERE media_history != '[]'`,
+    )) {
+      for (const item of jsonArray<Record<string, unknown>>(row.media_history)) {
+        if (item && typeof item === 'object') add(item.url);
+      }
+    }
+    return referenced;
+  }
+
   bumpRevision(projectId: string): number | undefined {
     const ts = nowIso();
     const result = this.db.run(
@@ -1006,7 +1058,11 @@ export class StudioStore {
     return this.db.transaction(() => {
       const existing = this.listScenesByEpisode(episodeId);
       const existingIds = new Set(existing.map((scene) => scene.id));
-      if (ids.length !== existing.length || ids.some((id) => !existingIds.has(id))) {
+      if (
+        ids.length !== existing.length ||
+        ids.some((id) => !existingIds.has(id)) ||
+        new Set(ids).size !== existing.length
+      ) {
         throw new StoreError('Scene ids do not match the episode scenes', 'INVALID_REORDER');
       }
       const ts = nowIso();
@@ -1142,6 +1198,9 @@ export class StudioStore {
       data.lightingVariants !== undefined
         ? data.lightingVariants
         : (existing.lightingVariants ?? []);
+    const referenceImageChanged =
+      data.referenceImageUrl !== undefined &&
+      data.referenceImageUrl !== existing.referenceImageUrl;
     const referenceViews = this.normalizeReferenceViews(
       data.referenceViews !== undefined
         ? data.referenceViews
@@ -1150,7 +1209,15 @@ export class StudioStore {
     );
     let referenceImageUrl = data.referenceImageUrl ?? existing.referenceImageUrl;
     const front = referenceViews.find((view) => view.kind === 'front_anchor');
-    if (front) {
+    if (referenceImageChanged && data.referenceViews === undefined) {
+      for (const view of referenceViews) {
+        if (view.kind === 'front_anchor') {
+          view.imageUrl = referenceImageUrl;
+        } else {
+          view.stale = true;
+        }
+      }
+    } else if (front) {
       if (data.referenceImageUrl !== undefined) {
         front.imageUrl = referenceImageUrl;
       } else if (front.imageUrl) {
@@ -1182,12 +1249,17 @@ export class StudioStore {
     const asset = this.getAsset(id);
     if (!asset) return false;
     return this.db.transaction(() => {
+      const ts = nowIso();
+      const wardrobeIds = new Set(
+        (asset.wardrobes ?? [])
+          .map((wardrobe) => wardrobe.id)
+          .filter((wardrobeId) => wardrobeId.length > 0),
+      );
       const rows = this.db.all<Row>(
-        `SELECT s.id, s.bound_asset_ids, s.speaker_asset_id FROM shots s JOIN episodes e ON s.episode_id = e.id
+        `SELECT s.id, s.bound_asset_ids, s.speaker_asset_id, s.wardrobe_id FROM shots s JOIN episodes e ON s.episode_id = e.id
          WHERE e.project_id = ?`,
         asset.projectId,
       );
-      const ts = nowIso();
       for (const row of rows) {
         const shotId = str(row, 'id');
         const bound = jsonArray<string>(row.bound_asset_ids).filter((boundId) => boundId !== id);
@@ -1204,6 +1276,42 @@ export class StudioStore {
         if (speaker === id) {
           this.db.run('UPDATE shots SET speaker_asset_id = NULL, updated_at = ? WHERE id = ?', ts, shotId);
         }
+        const wardrobeId = optStr(row, 'wardrobe_id');
+        if (wardrobeId && wardrobeIds.has(wardrobeId)) {
+          this.db.run('UPDATE shots SET wardrobe_id = NULL, updated_at = ? WHERE id = ?', ts, shotId);
+        }
+      }
+      const sceneRows = this.db.all<Row>(
+        `SELECT sc.id, sc.staging FROM scenes sc JOIN episodes e ON sc.episode_id = e.id
+         WHERE e.project_id = ? AND sc.staging IS NOT NULL`,
+        asset.projectId,
+      );
+      for (const row of sceneRows) {
+        const rawStaging = row.staging;
+        if (typeof rawStaging !== 'string' || rawStaging.trim().length === 0) continue;
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawStaging);
+        } catch {
+          continue;
+        }
+        if (
+          !parsed ||
+          typeof parsed !== 'object' ||
+          !Array.isArray((parsed as { placements?: unknown }).placements)
+        ) {
+          continue;
+        }
+        const staging = parsed as SceneStaging;
+        const placements = staging.placements.filter((placement) => placement?.assetId !== id);
+        if (placements.length === staging.placements.length) continue;
+        const nextStaging: SceneStaging = { ...staging, placements, updatedAt: ts };
+        this.db.run(
+          'UPDATE scenes SET staging = ?, updated_at = ? WHERE id = ?',
+          JSON.stringify(nextStaging),
+          ts,
+          str(row, 'id'),
+        );
       }
       const result = this.db.run('DELETE FROM assets WHERE id = ?', id);
       return Number(result.changes) > 0;
@@ -1253,6 +1361,7 @@ export class StudioStore {
     episodeId: string,
     sceneId: string | null | undefined,
     speakerAssetId: string | null | undefined,
+    boundAssetIds: readonly string[] | null | undefined = [],
   ): void {
     if (sceneId) {
       const scene = this.getScene(sceneId);
@@ -1260,17 +1369,46 @@ export class StudioStore {
         throw new StoreError('Scene does not belong to this episode', 'INVALID_REFERENCE');
       }
     }
+    const projectId = this.resolveEpisodeProject(episodeId);
     if (speakerAssetId) {
-      const projectId = this.resolveEpisodeProject(episodeId);
       const asset = this.getAsset(speakerAssetId);
       if (!asset || !projectId || asset.projectId !== projectId) {
         throw new StoreError('Speaker asset does not belong to this project', 'INVALID_REFERENCE');
       }
     }
+    const boundIds = [
+      ...new Set(
+        (boundAssetIds ?? []).filter(
+          (boundId): boundId is string => typeof boundId === 'string' && boundId.length > 0,
+        ),
+      ),
+    ];
+    if (boundIds.length === 0) return;
+    if (!projectId) {
+      throw new StoreError('Bound assets do not belong to this project', 'INVALID_REFERENCE');
+    }
+    const placeholders = boundIds.map(() => '?').join(', ');
+    const rows = this.db.all<Row>(
+      `SELECT id, project_id FROM assets WHERE id IN (${placeholders})`,
+      ...boundIds,
+    );
+    const validIds = new Set(
+      rows
+        .filter((row) => str(row, 'project_id') === projectId)
+        .map((row) => str(row, 'id')),
+    );
+    if (boundIds.some((boundId) => !validIds.has(boundId))) {
+      throw new StoreError('Bound asset does not belong to this project', 'INVALID_REFERENCE');
+    }
   }
 
   createShot(episodeId: string, data: CreateShotData, actorName: string): Shot {
-    this.validateShotReferences(episodeId, data.sceneId ?? null, data.speakerAssetId ?? null);
+    this.validateShotReferences(
+      episodeId,
+      data.sceneId ?? null,
+      data.speakerAssetId ?? null,
+      data.boundAssetIds,
+    );
     const ts = nowIso();
     const id = newId('sht');
     const siblings = this.listShotsByEpisode(episodeId);
@@ -1315,7 +1453,9 @@ export class StudioStore {
       data.sceneId !== undefined ? data.sceneId : (existing.sceneId ?? null);
     const speakerAssetId =
       data.speakerAssetId !== undefined ? data.speakerAssetId : (existing.speakerAssetId ?? null);
-    this.validateShotReferences(existing.episodeId, sceneId, speakerAssetId);
+    const boundAssetIds =
+      data.boundAssetIds !== undefined ? data.boundAssetIds : existing.boundAssetIds;
+    this.validateShotReferences(existing.episodeId, sceneId, speakerAssetId, boundAssetIds);
     const ts = nowIso();
     const pickText = <K extends keyof UpdateShotData>(key: K, fallback: string): string => {
       const value = data[key];
@@ -1494,7 +1634,11 @@ export class StudioStore {
     return this.db.transaction(() => {
       const existing = this.listShotsByEpisode(episodeId);
       const existingIds = new Set(existing.map((shot) => shot.id));
-      if (ids.length !== existing.length || ids.some((id) => !existingIds.has(id))) {
+      if (
+        ids.length !== existing.length ||
+        ids.some((id) => !existingIds.has(id)) ||
+        new Set(ids).size !== existing.length
+      ) {
         throw new StoreError('Shot ids do not match the episode shots', 'INVALID_REORDER');
       }
       const ts = nowIso();
