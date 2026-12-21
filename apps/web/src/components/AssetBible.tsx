@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Save,
   Search,
+  ShieldCheck,
   Shirt,
   Sparkles,
   Sun,
@@ -31,6 +32,7 @@ import {
   ASSET_TYPES,
   REFERENCE_VIEW_KINDS,
   type Asset,
+  type BatchDryRunPreview,
   type AssetReferenceView,
   type AssetType,
   type ReferenceViewKind,
@@ -38,8 +40,10 @@ import {
   type WardrobeItemInput,
 } from '@drama-mesh/shared';
 import { mediaUrl } from '../lib/api';
+import { previewBatchAssets } from '../lib/api-director';
 import { generateAssetView } from '../lib/api-preprod';
 import { useStudioStore } from '../store/useStudioStore';
+import BatchDryRunModal from './BatchDryRunModal';
 import {
   assetTypeLabel,
   cn,
@@ -122,6 +126,14 @@ const TYPE_STYLE: Record<
   },
 };
 
+type IssueFilter = 'all' | 'missing_image' | 'missing_lock' | 'stale_views';
+
+const ISSUE_FILTER_LABEL: Record<Exclude<IssueFilter, 'all'>, string> = {
+  missing_image: '缺定妆图',
+  missing_lock: '缺连戏词',
+  stale_views: '视图过期',
+};
+
 interface WardrobeDraft {
   key: string;
   id?: string;
@@ -202,14 +214,46 @@ export default function AssetBible() {
 
   const [query, setQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | AssetType>('all');
+  const [issueFilter, setIssueFilter] = useState<IssueFilter>('all');
   const [selectedAssetId, setSelectedAssetId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
   const [batchStarting, setBatchStarting] = useState(false);
+  const [dryRunLoading, setDryRunLoading] = useState(false);
+  const [batchDryRun, setBatchDryRun] = useState<BatchDryRunPreview | null>(null);
 
   const assets = bundle?.assets ?? [];
   const shots = bundle?.shots ?? [];
   const assetsWithImage = assets.filter((asset) => Boolean(asset.referenceImageUrl)).length;
   const missingImageCount = assets.length - assetsWithImage;
+  const missingLockPhraseCount = assets.filter(
+    (asset) => asset.type === 'character' && !asset.lockPhrase?.trim(),
+  ).length;
+  const staleViewCount = assets.filter((asset) =>
+    Boolean(asset.referenceViews?.some((view) => view.stale)),
+  ).length;
+
+  const toggleIssueFilter = (
+    filter: Exclude<IssueFilter, 'all'>,
+    count: number,
+    emptyMessage: string,
+  ) => {
+    if (count === 0) {
+      pushToast({ tone: 'info', message: emptyMessage });
+      return;
+    }
+    if (issueFilter === filter) {
+      setIssueFilter('all');
+      return;
+    }
+    setIssueFilter(filter);
+    setTypeFilter('all');
+  };
+
+  const resetFilters = () => {
+    setQuery('');
+    setTypeFilter('all');
+    setIssueFilter('all');
+  };
 
   const activeBatchJob = useMemo(() => {
     const projectId = bundle?.project.id;
@@ -226,19 +270,49 @@ export default function AssetBible() {
   const batchBusy = batchStarting || Boolean(activeBatchJob);
 
   const handleBatchGenerate = async () => {
-    if (batchStarting || activeBatchJob) return;
+    if (!bundle || batchBusy || dryRunLoading) return;
     if (assets.length === 0) {
-      pushToast({ tone: 'info', message: '还没有资产，请先在 Step 1 拆解剧本或手动新建资产。' });
+      pushToast({ tone: 'info', message: '还没有资产，请先在剧本工坊拆解剧本或手动新建资产。' });
       return;
     }
     if (missingImageCount === 0) {
       pushToast({ tone: 'info', message: '所有资产均已有定妆参考图，无需批量生成。' });
       return;
     }
+    setDryRunLoading(true);
+    try {
+      const { preview } = await previewBatchAssets(bundle.project.id, { onlyMissing: true });
+      if (preview.items.length === 0) {
+        pushToast({ tone: 'info', message: '本次预演没有需要补生成的定妆卡，未产生任何消耗。' });
+        return;
+      }
+      setBatchDryRun(preview);
+    } catch (error) {
+      pushToast({
+        tone: 'error',
+        title: '预算预览失败',
+        message: messageOf(error, '无法获取批量定妆预览，请稍后重试'),
+      });
+    } finally {
+      setDryRunLoading(false);
+    }
+  };
+
+  const handleConfirmBatchGenerate = async () => {
+    if (!batchDryRun || batchStarting) return;
     setBatchStarting(true);
-    const job = await startBatchGenerateAssets({ onlyMissing: true });
-    setBatchStarting(false);
-    if (!job) return;
+    try {
+      const job = await startBatchGenerateAssets({ onlyMissing: true });
+      if (job) setBatchDryRun(null);
+    } catch (error) {
+      pushToast({
+        tone: 'error',
+        title: '提交批量任务失败',
+        message: messageOf(error, '请稍后重试'),
+      });
+    } finally {
+      setBatchStarting(false);
+    }
   };
 
   useEffect(() => {
@@ -279,6 +353,16 @@ export default function AssetBible() {
     return assets
       .filter((asset) => typeFilter === 'all' || asset.type === typeFilter)
       .filter((asset) => {
+        if (issueFilter === 'missing_image') return !asset.referenceImageUrl;
+        if (issueFilter === 'missing_lock') {
+          return asset.type === 'character' && !asset.lockPhrase?.trim();
+        }
+        if (issueFilter === 'stale_views') {
+          return Boolean(asset.referenceViews?.some((view) => view.stale));
+        }
+        return true;
+      })
+      .filter((asset) => {
         if (!keyword) return true;
         return (
           asset.name.toLowerCase().includes(keyword) ||
@@ -288,7 +372,7 @@ export default function AssetBible() {
         );
       })
       .sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
-  }, [assets, typeFilter, query]);
+  }, [assets, typeFilter, issueFilter, query]);
 
   if (!bundle) return null;
 
@@ -299,24 +383,26 @@ export default function AssetBible() {
   return (
     <div className="flex h-full flex-col overflow-hidden">
       {/* Header */}
-      <header className="shrink-0 border-b border-studio-border/70 bg-studio-bg/60 px-4 pt-4 pb-3 backdrop-blur sm:px-6">
+      <header className="shrink-0 border-b border-white/[0.07] bg-[#161618] px-4 pt-4 pb-3 sm:px-6">
         <div className="mx-auto max-w-[1500px]">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
-              <div className="eyebrow">STEP 2 / 4 · Asset Bible · 资产定妆库</div>
-              <h1 className="mt-1 flex items-center gap-2.5 text-xl font-bold tracking-tight text-white">
+              <div className="text-[10px] font-semibold tracking-[0.18em] text-zinc-500 uppercase">
+                Asset Bible · 资产定妆库
+              </div>
+              <h1 className="mt-1 flex items-center gap-2.5 text-xl font-semibold tracking-tight text-zinc-100">
                 角色 · 场景 · 道具定妆库
-                <span className="timecode rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] font-semibold text-slate-400">
+                <span className="rounded-md border border-white/[0.07] bg-[#1C1C1F] px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-400">
                   {assets.length} ASSETS
                 </span>
               </h1>
-              <p className="mt-1 text-[11px] text-slate-400">
-                第 2 步目标：为角色 / 场景 / 道具定妆并锁定参考图与 Consistency Seed，保证每一镜外观一致。
+              <p className="mt-1 text-[11px] text-zinc-500">
+                为角色 / 场景 / 道具定妆并锁定参考图与 Consistency Seed，保证每一镜外观一致。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <div className="relative">
-                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-zinc-500" />
                 <input
                   type="search"
                   value={query}
@@ -337,61 +423,140 @@ export default function AssetBible() {
             </div>
           </div>
 
-          {/* 定妆进度与步骤操作 */}
-          <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-studio-border-soft bg-black/20 px-3 py-2">
-            <div className="flex min-w-[180px] flex-1 items-center gap-2">
-              <span className="flex items-center gap-1 text-[11px] font-semibold text-slate-300">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
-                已定妆 <span className="timecode text-emerald-300">{assetsWithImage}/{assets.length}</span>
-              </span>
-              <div className="h-1.5 min-w-[80px] flex-1 overflow-hidden rounded-full bg-black/50">
-                <div
-                  className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-cyan-400 transition-all duration-500"
-                  style={{ width: `${assets.length > 0 ? Math.round((assetsWithImage / assets.length) * 100) : 0}%` }}
+          {/* 定妆就绪度与步骤操作 */}
+          <div className="mt-3 rounded-xl border border-white/[0.07] bg-[#1C1C1F] px-3 py-2.5">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+              <div className="flex min-w-[200px] flex-1 items-center gap-2.5">
+                <StatusMetric
+                  active={issueFilter === 'missing_image'}
+                  label="已定妆"
+                  value={`${assetsWithImage}/${assets.length}`}
+                  hint="点击筛选尚未定妆的资产"
+                  icon={
+                    <CheckCircle2
+                      className={cn(
+                        'h-3.5 w-3.5',
+                        assets.length > 0 && missingImageCount === 0
+                          ? 'text-[#4EA87E]'
+                          : 'text-zinc-500',
+                      )}
+                    />
+                  }
+                  onClick={() =>
+                    toggleIssueFilter(
+                      'missing_image',
+                      missingImageCount,
+                      '所有资产均已定妆，无需补图。',
+                    )
+                  }
+                />
+                <div className="h-1.5 min-w-[80px] flex-1 overflow-hidden rounded-full bg-white/[0.06]">
+                  <div
+                    className="h-full rounded-full transition-all duration-500"
+                    style={{
+                      width: `${assets.length > 0 ? Math.round((assetsWithImage / assets.length) * 100) : 0}%`,
+                      backgroundColor: '#4EA87E',
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                <StatusMetric
+                  active={issueFilter === 'missing_lock'}
+                  label="缺连戏词"
+                  value={String(missingLockPhraseCount)}
+                  hint="仅统计尚未填写连戏锁定词的角色资产，点击筛选"
+                  icon={
+                    <LockOpen
+                      className={cn(
+                        'h-3.5 w-3.5',
+                        missingLockPhraseCount > 0 ? 'text-amber-300/75' : 'text-zinc-600',
+                      )}
+                    />
+                  }
+                  onClick={() =>
+                    toggleIssueFilter(
+                      'missing_lock',
+                      missingLockPhraseCount,
+                      '所有角色均已填写连戏锁定词。',
+                    )
+                  }
+                />
+                <StatusMetric
+                  active={issueFilter === 'stale_views'}
+                  label="视图过期"
+                  value={String(staleViewCount)}
+                  hint="统计参考多视图已过期的资产，点击筛选"
+                  icon={
+                    <AlertTriangle
+                      className={cn(
+                        'h-3.5 w-3.5',
+                        staleViewCount > 0 ? 'text-amber-300/75' : 'text-zinc-600',
+                      )}
+                    />
+                  }
+                  onClick={() =>
+                    toggleIssueFilter(
+                      'stale_views',
+                      staleViewCount,
+                      '暂无过期视图，多视图锚点均为最新。',
+                    )
+                  }
                 />
               </div>
-              {missingImageCount > 0 ? (
-                <span className="rounded-full border border-amber-400/35 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
-                  {missingImageCount} 个待定妆
-                </span>
-              ) : assets.length > 0 ? (
-                <span className="rounded-full border border-emerald-400/35 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold text-emerald-200">
-                  全部已定妆
-                </span>
-              ) : null}
-            </div>
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => void handleBatchGenerate()}
-                disabled={batchBusy || missingImageCount === 0 || assets.length === 0}
-                className="btn btn-secondary btn-xs"
-                title={
-                  activeBatchJob
-                    ? '后台批量定妆任务进行中，完成前请勿重复提交'
-                    : '为所有尚无参考图的资产批量生成定妆视觉卡'
-                }
-              >
-                {batchBusy ? (
-                  <Loader2 className="h-3 w-3 animate-spin" />
-                ) : (
-                  <Wand2 className="h-3 w-3 text-amber-300" />
-                )}
-                {batchStarting
-                  ? '正在提交批量任务…'
-                  : activeBatchJob
-                    ? `批量定妆进行中 ${activeBatchJob.completedItems ?? 0}/${activeBatchJob.totalItems ?? assets.length} · ${Math.round(Math.min(100, Math.max(0, activeBatchJob.progress)))}%`
-                    : `一键生成全部缺失定妆卡${missingImageCount > 0 ? ` (${missingImageCount})` : ''}`}
-              </button>
-              <button
-                type="button"
-                onClick={() => setActiveTab('storyboard')}
-                disabled={assets.length === 0}
-                className="btn btn-primary btn-xs"
-              >
-                下一步：进入分镜导演台 (Step 3)
-                <ArrowRight className="h-3 w-3" />
-              </button>
+              <div className="flex flex-wrap items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => void handleBatchGenerate()}
+                  disabled={
+                    dryRunLoading || batchBusy || missingImageCount === 0 || assets.length === 0
+                  }
+                  className="btn btn-secondary btn-xs"
+                  title={
+                    activeBatchJob
+                      ? '后台批量定妆任务进行中，完成前请勿重复提交'
+                      : '先预演预算确认单，确认后再为缺失定妆卡的资产生成视觉卡'
+                  }
+                >
+                  {dryRunLoading || batchBusy ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Wand2 className="h-3 w-3 text-zinc-400" />
+                  )}
+                  {dryRunLoading
+                    ? '正在预演预算…'
+                    : batchStarting
+                      ? '正在提交批量任务…'
+                      : activeBatchJob
+                        ? `批量定妆进行中 ${activeBatchJob.completedItems ?? 0}/${activeBatchJob.totalItems ?? assets.length} · ${Math.round(Math.min(100, Math.max(0, activeBatchJob.progress)))}%`
+                        : `批量生成缺失定妆卡${missingImageCount > 0 ? ` (${missingImageCount})` : ''}`}
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    window.dispatchEvent(
+                      new CustomEvent('drama:open-quality-gate', {
+                        detail: { stage: 'assets' },
+                      }),
+                    )
+                  }
+                  className="btn btn-secondary btn-xs"
+                  title="打开资产质量门，检查缺定妆图、缺连戏词与过期视图"
+                >
+                  <ShieldCheck className="h-3 w-3" />
+                  资产质检
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('storyboard')}
+                  disabled={assets.length === 0}
+                  className="btn btn-primary btn-xs"
+                >
+                  下一步：去剧本场次 / 分镜
+                  <ArrowRight className="h-3 w-3" />
+                </button>
+              </div>
             </div>
           </div>
 
@@ -418,8 +583,19 @@ export default function AssetBible() {
                 />
               );
             })}
-            <span className="ml-auto hidden items-center gap-1.5 text-[10px] text-slate-600 sm:flex">
-              <Users className="h-3 w-3 text-emerald-400/80" />
+            {issueFilter !== 'all' ? (
+              <button
+                type="button"
+                onClick={() => setIssueFilter('all')}
+                className="inline-flex items-center gap-1.5 rounded-full border border-white/[0.14] bg-white/[0.06] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-white/[0.1]"
+                title="清除一致性筛选"
+              >
+                筛选：{ISSUE_FILTER_LABEL[issueFilter]}
+                <X className="h-3 w-3" />
+              </button>
+            ) : null}
+            <span className="ml-auto hidden items-center gap-1.5 text-[10px] text-zinc-600 sm:flex">
+              <Users className="h-3 w-3 text-[#4EA87E]/80" />
               {peers.length} 位成员在线协作 · 点击卡片编辑会申请资产软锁
             </span>
           </div>
@@ -444,7 +620,9 @@ export default function AssetBible() {
               <p className="max-w-md text-xs leading-5 text-slate-400">
                 {assets.length === 0
                   ? '新建角色、场景或道具资产，或在剧本工坊使用「AI 一键拆解」自动提取角色与关键场景。'
-                  : '换一个关键词，或切换到其他资产类型分类看看。'}
+                  : issueFilter !== 'all'
+                    ? '当前一致性筛选下没有匹配的资产，可清除筛选查看全部。'
+                    : '换一个关键词，或切换到其他资产类型分类看看。'}
               </p>
               {assets.length === 0 ? (
                 <button
@@ -458,10 +636,7 @@ export default function AssetBible() {
               ) : (
                 <button
                   type="button"
-                  onClick={() => {
-                    setQuery('');
-                    setTypeFilter('all');
-                  }}
+                  onClick={resetFilters}
                   className="btn btn-secondary btn-sm mt-1"
                 >
                   清除筛选
@@ -492,7 +667,7 @@ export default function AssetBible() {
                   '';
                 const missingReference = !asset.referenceImageUrl;
                 const refCount = referenceCounts.get(asset.id) ?? 0;
-                const staleViewCount = (asset.referenceViews ?? []).filter(
+                const assetStaleViewCount = (asset.referenceViews ?? []).filter(
                   (view) => view.stale,
                 ).length;
                 return (
@@ -555,7 +730,7 @@ export default function AssetBible() {
                             {assetTypeLabel(asset.type)}
                           </span>
                           {missingReference ? (
-                            <span className="inline-flex items-center gap-1 rounded-full border border-amber-300/60 bg-amber-400/20 px-2 py-0.5 text-[10px] font-bold text-amber-100 shadow-[0_0_18px_-4px_rgba(251,191,36,0.7)] backdrop-blur">
+                            <span className="inline-flex items-center gap-1 rounded-full border border-amber-300/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-bold text-amber-100 backdrop-blur">
                               <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-amber-300" />
                               待定妆
                             </span>
@@ -639,13 +814,13 @@ export default function AssetBible() {
                             {asset.lightingVariants?.length} 光照变体
                           </span>
                         ) : null}
-                        {staleViewCount > 0 ? (
+                        {assetStaleViewCount > 0 ? (
                           <span
                             className="inline-flex items-center gap-1 rounded-full border border-amber-400/55 bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200"
                             title="有衍生多视图已过期，建议重新生成"
                           >
                             <AlertTriangle className="h-2.5 w-2.5" />
-                            {staleViewCount} 视图过期
+                            {assetStaleViewCount} 视图过期
                           </span>
                         ) : null}
                         {asset.tags.slice(0, 2).map((tag) => (
@@ -683,6 +858,17 @@ export default function AssetBible() {
           onClose={() => setSelectedAssetId(null)}
         />
       ) : null}
+
+      {batchDryRun ? (
+        <BatchDryRunModal
+          preview={batchDryRun}
+          busy={batchStarting}
+          onCancel={() => {
+            if (!batchStarting) setBatchDryRun(null);
+          }}
+          onConfirm={() => void handleConfirmBatchGenerate()}
+        />
+      ) : null}
     </div>
   );
 }
@@ -707,8 +893,8 @@ function FilterPill({
       className={cn(
         'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition',
         active
-          ? 'border-amber-400/55 bg-amber-400/12 text-amber-200'
-          : 'border-studio-border bg-studio-panel/50 text-slate-400 hover:border-studio-border-strong hover:text-slate-200',
+          ? 'border-white/[0.14] bg-white/[0.07] text-zinc-100'
+          : 'border-white/[0.07] bg-[#1C1C1F] text-zinc-400 hover:border-white/[0.12] hover:text-zinc-200',
       )}
     >
       {icon}
@@ -716,11 +902,46 @@ function FilterPill({
       <span
         className={cn(
           'timecode rounded-full px-1 text-[10px]',
-          active ? 'bg-amber-400/20 text-amber-100' : 'bg-black/30 text-slate-500',
+          active ? 'bg-white/[0.08] text-zinc-300' : 'bg-black/30 text-zinc-500',
         )}
       >
         {count}
       </span>
+    </button>
+  );
+}
+
+function StatusMetric({
+  active,
+  label,
+  value,
+  hint,
+  icon,
+  onClick,
+}: {
+  active: boolean;
+  label: string;
+  value: string;
+  hint: string;
+  icon: React.ReactNode;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      title={hint}
+      aria-pressed={active}
+      className={cn(
+        'inline-flex items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] font-medium transition',
+        active
+          ? 'border-white/[0.16] bg-white/[0.08] text-zinc-100'
+          : 'border-white/[0.07] bg-[#161618] text-zinc-400 hover:border-white/[0.12] hover:text-zinc-200',
+      )}
+    >
+      {icon}
+      <span>{label}</span>{' '}
+      <span className="font-mono text-[11px] text-zinc-200">{value}</span>
     </button>
   );
 }

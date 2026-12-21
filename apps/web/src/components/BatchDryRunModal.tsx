@@ -34,6 +34,11 @@ function targetLabel(target: string): string {
       return '视频';
     case 'audio':
       return '配音';
+    case 'asset':
+    case 'assets':
+    case 'asset_card':
+    case 'reference_card':
+      return '定妆卡';
     default:
       return target;
   }
