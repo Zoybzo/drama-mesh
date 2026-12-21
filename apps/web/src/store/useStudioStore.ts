@@ -61,6 +61,12 @@ import {
 } from '../lib/identity';
 import { messageOf, roleLabel } from '../lib/ui';
 import {
+  defaultStageForTab,
+  isStoryboardStage,
+  stageToTab,
+  type WorkflowStage,
+} from '../lib/workflow';
+import {
   StudioWsClient,
   type WsStatus,
 } from '../lib/ws-client';
@@ -92,6 +98,7 @@ export interface StudioState {
   bundle: ProjectBundle | null;
   bundleLoading: boolean;
   activeTab: StudioTab;
+  activeStage: WorkflowStage;
   activeEpisodeId: string | null;
   selectedShotId: string | null;
   activeEntity: { type: EntityType; id: string } | null;
@@ -138,6 +145,7 @@ export interface StudioState {
   deleteProject: (projectId: string) => Promise<boolean>;
 
   setActiveTab: (tab: StudioTab) => void;
+  setActiveStage: (stage: WorkflowStage) => void;
   setActiveEpisodeId: (episodeId: string) => void;
   selectShot: (shotId: string | null) => void;
   setActiveEntity: (type: EntityType | null, id: string | null) => void;
@@ -1167,15 +1175,42 @@ export const useStudioStore = create<StudioState>((set, get) => {
     }
   };
 
+  const consumeEntryStage = (): 'outline' | 'script' | null => {
+    try {
+      const raw = window.sessionStorage.getItem('dramamesh.entry_stage');
+      if (raw === null) return null;
+      window.sessionStorage.removeItem('dramamesh.entry_stage');
+      return raw === 'outline' || raw === 'script' ? raw : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const resolveEntryStage = (bundle: ProjectBundle, tab: StudioTab): WorkflowStage => {
+    const entryStage = consumeEntryStage();
+    if (entryStage) return entryStage;
+    if (tab !== 'script' && tab !== 'hall') {
+      return defaultStageForTab(tab, null);
+    }
+    const hasOutline = Boolean(
+      bundle.project.outline && bundle.project.outline.episodes.length > 0,
+    );
+    if (bundle.scenes.length > 0) return 'script';
+    if (!hasOutline && bundle.episodes.length === 0) return 'outline';
+    return 'script';
+  };
+
   const activateBundle = (rawBundle: ProjectBundle, tab: StudioTab) => {
     clearPendingLockConflict();
     stopWs();
     pendingLockRequests.clear();
     resetHeldLocks();
     const bundle = normalizeBundle(rawBundle);
+    const activeStage = resolveEntryStage(bundle, tab);
     set({
       bundle,
-      activeTab: tab === 'hall' ? 'script' : tab,
+      activeTab: stageToTab(activeStage),
+      activeStage,
       activeEpisodeId: bundle.episodes[0]?.id ?? null,
       selectedShotId: null,
       activeEntity: null,
@@ -1203,6 +1238,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
     bundle: null as ProjectBundle | null,
     bundleLoading: false,
     activeTab: 'hall' as StudioTab,
+    activeStage: 'outline' as WorkflowStage,
     activeEpisodeId: null as string | null,
     selectedShotId: null as string | null,
     activeEntity: null as { type: EntityType; id: string } | null,
@@ -1331,6 +1367,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
         bundle: null,
         bundleLoading: false,
         activeTab: 'hall',
+        activeStage: 'outline',
         activeEpisodeId: null,
         selectedShotId: null,
         activeEntity: null,
@@ -1402,7 +1439,14 @@ export const useStudioStore = create<StudioState>((set, get) => {
         return;
       }
       if (!get().bundle) return;
-      set({ activeTab: tab });
+      const activeStage = defaultStageForTab(tab, get().activeStage);
+      set({ activeTab: tab, activeStage });
+      sendPresenceUpdate();
+    },
+
+    setActiveStage: (stage) => {
+      if (!get().bundle) return;
+      set({ activeStage: stage, activeTab: stageToTab(stage) });
       sendPresenceUpdate();
     },
 
@@ -1451,6 +1495,7 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
       set({
         activeTab: 'storyboard',
+        activeStage: isStoryboardStage(state.activeStage) ? state.activeStage : 'keyframes',
         activeEpisodeId: shot.episodeId,
       });
       sendPresenceUpdate();

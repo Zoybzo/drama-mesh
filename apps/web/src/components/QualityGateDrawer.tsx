@@ -16,27 +16,43 @@ import type {
   QualityIssue,
   QualitySeverity,
   QualityStage,
-  StudioTab,
 } from '@drama-mesh/shared';
 import { autoFixEpisodeQuality, getEpisodeQualityCheck } from '../lib/api-preprod';
 import { cn, formatRelativeTime, messageOf } from '../lib/ui';
+import type { WorkflowStage } from '../lib/workflow';
 import { useStudioStore } from '../store/useStudioStore';
-
-const STAGE_TAB: Record<QualityStage, StudioTab> = {
-  outline: 'script',
-  script: 'script',
-  assets: 'assets',
-  storyboard: 'storyboard',
-  timeline: 'timeline',
-};
 
 const STAGE_LABEL: Record<QualityStage, string> = {
   outline: '大纲',
   script: '剧本',
   assets: '资产',
   storyboard: '分镜',
-  timeline: '时间线',
+  timeline: '导出',
 };
+
+const STAGE_FILTERS: Array<{ key: QualityStage | 'all'; label: string }> = [
+  { key: 'all', label: '全部' },
+  { key: 'outline', label: '大纲' },
+  { key: 'script', label: '剧本' },
+  { key: 'assets', label: '资产' },
+  { key: 'storyboard', label: '分镜' },
+  { key: 'timeline', label: '导出' },
+];
+
+function workflowStageForQuality(stage: QualityStage): WorkflowStage {
+  switch (stage) {
+    case 'outline':
+      return 'outline';
+    case 'script':
+      return 'script';
+    case 'assets':
+      return 'assets';
+    case 'storyboard':
+      return 'storyboard_design';
+    case 'timeline':
+      return 'timeline';
+  }
+}
 
 const SEVERITY_META: Record<
   QualitySeverity,
@@ -116,17 +132,20 @@ export interface QualityGateDrawerProps {
   open: boolean;
   episodeId: string | null;
   onClose: () => void;
+  /** Optional stage filter applied whenever the drawer opens. */
+  initialStage?: QualityStage | 'all';
 }
 
 export default function QualityGateDrawer({
   open,
   episodeId,
   onClose,
+  initialStage = 'all',
 }: QualityGateDrawerProps) {
   const bundle = useStudioStore((state) => state.bundle);
   const pushToast = useStudioStore((state) => state.pushToast);
   const refreshBundle = useStudioStore((state) => state.refreshBundle);
-  const setActiveTab = useStudioStore((state) => state.setActiveTab);
+  const setActiveStage = useStudioStore((state) => state.setActiveStage);
   const setActiveEpisodeId = useStudioStore((state) => state.setActiveEpisodeId);
   const setActiveEntity = useStudioStore((state) => state.setActiveEntity);
   const jumpToShot = useStudioStore((state) => state.jumpToShot);
@@ -140,6 +159,7 @@ export default function QualityGateDrawer({
   const [fixing, setFixing] = useState(false);
   const [error, setError] = useState('');
   const [severityFilter, setSeverityFilter] = useState<'all' | QualitySeverity>('all');
+  const [stageFilter, setStageFilter] = useState<QualityStage | 'all'>(initialStage);
   const requestSeqRef = useRef(0);
 
   const fetchReport = async () => {
@@ -174,6 +194,11 @@ export default function QualityGateDrawer({
 
   useEffect(() => {
     if (!open) return;
+    setStageFilter(initialStage);
+  }, [open, initialStage]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !fixing) onClose();
     };
@@ -182,10 +207,16 @@ export default function QualityGateDrawer({
   }, [open, fixing, onClose]);
 
   const issues = report?.issues ?? [];
-  const filteredIssues =
+  const severityFilteredIssues =
     severityFilter === 'all'
       ? issues
       : issues.filter((issue) => issue.severity === severityFilter);
+  const filteredIssues =
+    stageFilter === 'all'
+      ? severityFilteredIssues
+      : severityFilteredIssues.filter((issue) => issue.stage === stageFilter);
+  const stageIssueCount = (stage: QualityStage | 'all') =>
+    stage === 'all' ? issues.length : issues.filter((issue) => issue.stage === stage).length;
   const autoFixableIssues = issues.filter((issue) => issue.autoFixable);
   const errorCount = report?.errorCount ?? issues.filter((i) => i.severity === 'error').length;
   const warningCount =
@@ -227,12 +258,15 @@ export default function QualityGateDrawer({
     const entityType = issue.entityType;
     const entityId = issue.entityId;
     if (entityType === 'shot' && entityId) {
+      setActiveStage(
+        issue.stage === 'storyboard' ? 'storyboard_design' : 'keyframes',
+      );
       jumpToShot(entityId);
       onClose();
       return;
     }
     if (entityType === 'asset' && entityId) {
-      setActiveTab('assets');
+      setActiveStage('assets');
       setActiveEntity('asset', entityId);
       onClose();
       return;
@@ -240,18 +274,18 @@ export default function QualityGateDrawer({
     if (entityType === 'scene' && entityId) {
       const scene = bundle?.scenes.find((item) => item.id === entityId);
       if (scene) setActiveEpisodeId(scene.episodeId);
-      setActiveTab('script');
+      setActiveStage('script');
       setActiveEntity('scene', entityId);
       onClose();
       return;
     }
     if (entityType === 'episode' && entityId) {
       setActiveEpisodeId(entityId);
-      setActiveTab(STAGE_TAB[issue.stage] ?? 'script');
+      setActiveStage(workflowStageForQuality(issue.stage));
       onClose();
       return;
     }
-    setActiveTab(STAGE_TAB[issue.stage] ?? 'script');
+    setActiveStage(workflowStageForQuality(issue.stage));
     onClose();
   };
 
@@ -423,31 +457,53 @@ export default function QualityGateDrawer({
                 </div>
               ) : null}
 
-              {/* Severity filter */}
+              {/* Stage + severity filters */}
               {report ? (
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {(
-                    [
-                      { key: 'all', label: `全部 ${issues.length}` },
-                      { key: 'error', label: `阻断 ${errorCount}` },
-                      { key: 'warning', label: `建议 ${warningCount}` },
-                      { key: 'info', label: `提示 ${infoCount}` },
-                    ] as Array<{ key: 'all' | QualitySeverity; label: string }>
-                  ).map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      onClick={() => setSeverityFilter(item.key)}
-                      className={cn(
-                        'rounded-full border px-2.5 py-1 text-[11px] font-semibold transition',
-                        severityFilter === item.key
-                          ? 'border-emerald-400/50 bg-emerald-400/12 text-emerald-200'
-                          : 'border-studio-border bg-studio-panel/50 text-slate-400 hover:text-slate-200',
-                      )}
-                    >
-                      {item.label}
-                    </button>
-                  ))}
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {STAGE_FILTERS.map((item) => (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => setStageFilter(item.key)}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition',
+                          stageFilter === item.key
+                            ? 'border-[#D99B38]/50 bg-[#D99B38]/10 text-[#D99B38]'
+                            : 'border-white/[0.07] bg-[#161618] text-[#A1A1AA] hover:border-white/[0.12] hover:text-[#EAEAE6]',
+                        )}
+                      >
+                        {item.label}
+                        <span className="font-mono text-[10px] tabular-nums opacity-70">
+                          {stageIssueCount(item.key)}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        { key: 'all', label: `全部级别 ${issues.length}` },
+                        { key: 'error', label: `阻断 ${errorCount}` },
+                        { key: 'warning', label: `建议 ${warningCount}` },
+                        { key: 'info', label: `提示 ${infoCount}` },
+                      ] as Array<{ key: 'all' | QualitySeverity; label: string }>
+                    ).map((item) => (
+                      <button
+                        key={item.key}
+                        type="button"
+                        onClick={() => setSeverityFilter(item.key)}
+                        className={cn(
+                          'rounded-full border px-2.5 py-1 text-[11px] font-medium transition',
+                          severityFilter === item.key
+                            ? 'border-emerald-400/45 bg-emerald-400/10 text-emerald-200'
+                            : 'border-studio-border bg-studio-panel/50 text-slate-400 hover:text-slate-200',
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               ) : null}
 
@@ -463,12 +519,12 @@ export default function QualityGateDrawer({
                   <p className="text-xs font-semibold text-emerald-200">
                     {issues.length === 0
                       ? '恭喜，全部 15 道质量门均已通过！'
-                      : '当前筛选级别下没有问题'}
+                      : '当前筛选条件下没有问题'}
                   </p>
                   <p className="text-[11px] text-slate-500">
                     {issues.length === 0
                       ? '可继续前往分镜导演台生成镜头与视频。'
-                      : '切换筛选条件查看其他级别的体检问题。'}
+                      : '切换阶段或级别筛选查看其他体检问题。'}
                   </p>
                 </div>
               ) : (

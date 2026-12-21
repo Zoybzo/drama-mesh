@@ -10,7 +10,6 @@ import {
   Clock3,
   FileText,
   Flame,
-  Layers,
   Loader2,
   Lock,
   LockOpen,
@@ -36,8 +35,7 @@ import type {
   UpdateSceneInput,
 } from '@drama-mesh/shared';
 import { useStudioStore } from '../store/useStudioStore';
-import OutlineWorkshopModal from './OutlineWorkshopModal';
-import QualityGateDrawer from './QualityGateDrawer';
+import { StageHeader } from './StageHeader';
 import StagingCanvasModal from './StagingCanvasModal';
 import {
   cn,
@@ -100,7 +98,7 @@ export default function ScriptStudio() {
   const bundle = useStudioStore((state) => state.bundle);
   const activeEpisodeId = useStudioStore((state) => state.activeEpisodeId);
   const setActiveEpisodeId = useStudioStore((state) => state.setActiveEpisodeId);
-  const setActiveTab = useStudioStore((state) => state.setActiveTab);
+  const setActiveStage = useStudioStore((state) => state.setActiveStage);
   const createEpisode = useStudioStore((state) => state.createEpisode);
   const updateEpisode = useStudioStore((state) => state.updateEpisode);
   const deleteEpisode = useStudioStore((state) => state.deleteEpisode);
@@ -123,8 +121,6 @@ export default function ScriptStudio() {
   const [deleteEpisodeTarget, setDeleteEpisodeTarget] = useState<Episode | null>(null);
   const [deletingEpisode, setDeletingEpisode] = useState(false);
   const [breakdownOpen, setBreakdownOpen] = useState(false);
-  const [outlineOpen, setOutlineOpen] = useState(false);
-  const [qualityOpen, setQualityOpen] = useState(false);
   const [stagingSceneId, setStagingSceneId] = useState<string | null>(null);
   const [creatingScene, setCreatingScene] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
@@ -150,6 +146,17 @@ export default function ScriptStudio() {
       }
     };
   }, [releaseLock, clearActiveEntity]);
+
+  useEffect(() => {
+    const handleOpenBreakdown = (event: Event) => {
+      const detail = (event as CustomEvent<{ episodeId?: string }>).detail;
+      if (detail?.episodeId) setActiveEpisodeId(detail.episodeId);
+      setBreakdownOpen(true);
+    };
+    window.addEventListener('drama:open-episode-breakdown', handleOpenBreakdown);
+    return () =>
+      window.removeEventListener('drama:open-episode-breakdown', handleOpenBreakdown);
+  }, [setActiveEpisodeId]);
 
   const episodes = useMemo(() => {
     if (!bundle) return [];
@@ -493,187 +500,113 @@ export default function ScriptStudio() {
 
       {/* Main script area */}
       <section className="flex min-w-0 flex-1 flex-col">
-        {/* Episode header */}
-        <header className="shrink-0 border-b border-studio-border/70 bg-studio-bg/60 px-4 py-3 backdrop-blur sm:px-6">
-          <div className="mx-auto flex max-w-5xl flex-col gap-3">
-            <div className="flex flex-wrap items-start justify-between gap-3">
-              <div className="min-w-0">
-                <div className="eyebrow flex flex-wrap items-center gap-2">
-                  <span className="text-amber-300">STEP 1 / 4 · 剧本拆解</span>
-                  <span className="text-slate-600">/</span>
-                  <span>Script Studio · 剧本工坊</span>
-                  {activeEpisode ? (
-                    <span className="timecode rounded bg-amber-400/15 px-1.5 py-0.5 text-[10px] font-bold text-amber-200">
-                      EP {String(activeEpisode.episodeNumber).padStart(2, '0')}
-                    </span>
-                  ) : null}
-                </div>
-                <p className="mt-1 max-w-2xl text-[11px] leading-5 text-slate-400">
-                  第 1 步目标：粘贴或编写剧本 → AI 拆解出结构化场次、角色/场景资产与分镜镜头。
-                </p>
-                <div className="mt-1 flex flex-wrap items-center gap-2">
-                  <h1 className="truncate text-xl font-bold tracking-tight text-white">
-                    {activeEpisode ? activeEpisode.title : '尚未创建分集'}
-                  </h1>
-                  {activeEpisode ? (
-                    <>
-                      <span className="chip !py-0.5 !text-[10px]">
-                        <Layers className="h-3 w-3" />
-                        {scenes.length} 场
-                      </span>
-                      <span className="chip !py-0.5 !text-[10px]">
-                        <Clapperboard className="h-3 w-3" />
-                        {activeStats?.count ?? 0} 镜 ·{' '}
-                        {activeStats && activeStats.count > 0
-                          ? formatShortDuration(activeStats.duration)
-                          : '待分镜'}
-                      </span>
-                      <span className="chip !py-0.5 !text-[10px]">
-                        <Flame className="h-3 w-3 text-amber-300" />
-                        {totalHookScenes} 场带钩子标签
-                      </span>
-                    </>
-                  ) : null}
-                  {projectOutline ? (
-                    <button
-                      type="button"
-                      onClick={() => setOutlineOpen(true)}
-                      className="inline-flex items-center gap-1 rounded-full border border-amber-400/40 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200 transition hover:bg-amber-400/20"
-                      title="查看项目短剧大纲五件套"
-                    >
-                      <BookOpenText className="h-3 w-3" />
-                      大纲已就绪 · {projectOutline.episodes.length} 集
-                    </button>
-                  ) : null}
-                </div>
-                {activeEpisode?.synopsis ? (
-                  <p className="mt-1 max-w-2xl text-[11px] leading-5 text-slate-400">
-                    {activeEpisode.synopsis}
-                  </p>
-                ) : null}
-              </div>
-              <div className="flex shrink-0 flex-wrap items-center gap-2">
+        {/* Stage header */}
+        <StageHeader
+          step={3}
+          title={activeEpisode ? `剧本场次 · ${activeEpisode.title}` : '剧本场次'}
+          subtitle="输入：分集梗概 / 小说原文 → 产出：结构化场次、对白与钩子标签"
+          badge={
+            <div className="flex flex-wrap items-center gap-1.5">
+              {activeEpisode ? (
+                <>
+                  <span className="rounded bg-[#D99B38]/10 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[#D99B38]">
+                    EP {String(activeEpisode.episodeNumber).padStart(2, '0')}
+                  </span>
+                  <span className="text-[11px] tabular-nums text-[#A1A1AA]">
+                    {scenes.length} 场
+                  </span>
+                  <span className="text-[11px] tabular-nums text-[#A1A1AA]">
+                    {activeStats?.count ?? 0} 镜 ·{' '}
+                    {activeStats && activeStats.count > 0
+                      ? formatShortDuration(activeStats.duration)
+                      : '待分镜'}
+                  </span>
+                  <span className="text-[11px] tabular-nums text-[#6E6E76]">
+                    {totalHookScenes} 钩子
+                  </span>
+                </>
+              ) : (
+                <span className="text-[11px] text-[#6E6E76]">尚未创建分集</span>
+              )}
+              {projectOutline ? (
                 <button
                   type="button"
-                  onClick={() => setOutlineOpen(true)}
-                  className="btn btn-secondary btn-sm !border-amber-400/40 !text-amber-200"
-                  title="输入一句话灵感或粘贴小说原文，一键生成短剧大纲五件套与分集梗概"
+                  onClick={() => setActiveStage('outline')}
+                  className="inline-flex items-center gap-1 rounded border border-[#D99B38]/25 bg-[#D99B38]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15"
+                  title="打开故事大纲五件套"
                 >
-                  <BookOpenText className="h-3.5 w-3.5" />
-                  小说/创意大纲
+                  <BookOpenText className="h-3 w-3" />
+                  大纲 · {projectOutline.episodes.length} 集
                 </button>
-                <button
-                  type="button"
-                  onClick={() => setQualityOpen(true)}
-                  disabled={!activeEpisode}
-                  className={cn(
-                    'btn btn-secondary btn-sm !border-emerald-400/40 !text-emerald-200',
-                    !activeEpisode && 'opacity-40',
-                  )}
-                  title={activeEpisode ? '运行 15 道短剧质量门体检并支持一键自动修复' : '先创建或选择一集后再体检'}
-                >
-                  <ShieldCheck className="h-3.5 w-3.5" />
-                  质量门体检
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveTab('assets')}
-                  disabled={scenes.length === 0}
-                  className={cn(
-                    'btn btn-sm',
-                    scenes.length > 0
-                      ? 'btn-secondary !border-emerald-400/40 !text-emerald-200'
-                      : 'btn-secondary opacity-40',
-                  )}
-                  title={scenes.length > 0 ? '进入第 2 步：为角色与场景生成定妆视觉卡' : '先完成剧本拆解或新增场次'}
-                >
-                  下一步：去资产定妆 (Step 2)
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBreakdownOpen(true)}
-                  disabled={!activeEpisode && episodes.length > 0}
-                  className="btn btn-primary btn-sm"
-                  title="AI 一键拆解剧本为场次、资产与分镜"
-                >
-                  <Wand2 className="h-3.5 w-3.5" />
-                  AI 一键拆解
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleAddScene()}
-                  disabled={!activeEpisode || creatingScene || Boolean(editingSceneId)}
-                  className="btn btn-secondary btn-sm"
-                  title="新增场次"
-                >
-                  {creatingScene ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Plus className="h-3.5 w-3.5" />
-                  )}
-                  新增场次
-                </button>
-              </div>
+              ) : null}
             </div>
-
-            {/* Mobile episode switcher with edit / delete actions */}
-            {episodes.length > 0 ? (
-              <div className="-mx-1 flex gap-2 overflow-x-auto px-1 pb-0.5 md:hidden">
-                {episodes.map((episode) => {
-                  const isActive = episode.id === activeEpisode?.id;
-                  return (
-                    <div
-                      key={episode.id}
-                      className={cn(
-                        'flex shrink-0 items-center gap-1 rounded-full border pr-1 pl-0.5 transition',
-                        isActive
-                          ? 'border-amber-400/60 bg-amber-400/15'
-                          : 'border-studio-border bg-studio-panel',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleSelectEpisode(episode.id)}
-                        className={cn(
-                          'rounded-full px-2 py-1 text-[11px] font-medium',
-                          isActive ? 'text-amber-200' : 'text-slate-400',
-                        )}
-                      >
-                        第{episode.episodeNumber}集 · {episode.title}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEpisodeDialog({ mode: 'edit', episode })}
-                        className="rounded-full p-1 text-slate-400 hover:bg-black/30 hover:text-amber-200"
-                        title="编辑分集信息"
-                        aria-label={`编辑第 ${episode.episodeNumber} 集`}
-                      >
-                        <Pencil className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDeleteEpisodeTarget(episode)}
-                        className="rounded-full p-1 text-slate-400 hover:bg-black/30 hover:text-rose-300"
-                        title="删除分集"
-                        aria-label={`删除第 ${episode.episodeNumber} 集`}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
-                    </div>
-                  );
-                })}
-                <button
-                  type="button"
-                  onClick={() => setEpisodeDialog({ mode: 'create' })}
-                  className="shrink-0 rounded-full border border-dashed border-studio-border px-2.5 py-1 text-[11px] text-slate-400"
-                >
-                  + 新分集
-                </button>
-              </div>
-            ) : null}
-          </div>
-        </header>
+          }
+          secondaryActions={
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveStage('outline')}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.07] bg-[#1C1C1F] px-2 text-[11px] text-[#A1A1AA] transition hover:border-white/[0.12] hover:text-[#EAEAE6]"
+                title="打开故事大纲五件套"
+              >
+                <BookOpenText className="h-3.5 w-3.5" />
+                大纲五件套
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  window.dispatchEvent(
+                    new CustomEvent('drama:open-quality-gate', {
+                      detail: { stage: 'script' },
+                    }),
+                  )
+                }
+                disabled={!activeEpisode}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.07] bg-[#1C1C1F] px-2 text-[11px] text-[#A1A1AA] transition hover:border-white/[0.12] hover:text-[#EAEAE6] disabled:cursor-not-allowed disabled:opacity-40"
+                title={activeEpisode ? '运行 15 道短剧质量门体检' : '先创建或选择一集后再体检'}
+              >
+                <ShieldCheck className="h-3.5 w-3.5" />
+                质量门
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleAddScene()}
+                disabled={!activeEpisode || creatingScene || Boolean(editingSceneId)}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.07] bg-[#1C1C1F] px-2 text-[11px] text-[#A1A1AA] transition hover:border-white/[0.12] hover:text-[#EAEAE6] disabled:cursor-not-allowed disabled:opacity-40"
+                title="新增场次"
+              >
+                {creatingScene ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Plus className="h-3.5 w-3.5" />
+                )}
+                新增场次
+              </button>
+              <button
+                type="button"
+                onClick={() => setBreakdownOpen(true)}
+                disabled={!activeEpisode && episodes.length > 0}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[#D99B38]/30 bg-[#D99B38]/10 px-2 text-[11px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15 disabled:cursor-not-allowed disabled:opacity-40"
+                title="AI 一键拆解剧本为场次、资产与分镜"
+              >
+                <Wand2 className="h-3.5 w-3.5" />
+                AI 一键拆解
+              </button>
+            </>
+          }
+          primaryAction={
+            <button
+              type="button"
+              onClick={() => setActiveStage('storyboard_design')}
+              disabled={scenes.length === 0}
+              className="inline-flex h-7 items-center gap-1 rounded-md bg-[#D99B38] px-2.5 text-[11px] font-medium text-[#141416] transition hover:bg-[#E3AA4B] disabled:cursor-not-allowed disabled:opacity-40"
+              title={scenes.length > 0 ? '进入 4. 分镜设计' : '先完成剧本拆解或新增场次'}
+            >
+              进入分镜设计
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          }
+        />
 
         {/* Scene list */}
         <div className="min-h-0 flex-1 overflow-y-auto">
@@ -773,10 +706,10 @@ export default function ScriptStudio() {
                   </button>
                   <button
                     type="button"
-                    onClick={() => setActiveTab('assets')}
-                    className="btn btn-secondary btn-xs !border-emerald-400/40 !text-emerald-200"
+                    onClick={() => setActiveStage('storyboard_design')}
+                    className="btn btn-secondary btn-xs !border-[#D99B38]/35 !text-[#D99B38]"
                   >
-                    下一步：去资产定妆 (Step 2)
+                    进入分镜设计 (4)
                     <ArrowRight className="h-3 w-3" />
                   </button>
                 </div>
@@ -863,12 +796,6 @@ export default function ScriptStudio() {
         />
       ) : null}
 
-      <OutlineWorkshopModal open={outlineOpen} onClose={() => setOutlineOpen(false)} />
-      <QualityGateDrawer
-        open={qualityOpen}
-        episodeId={activeEpisode?.id ?? null}
-        onClose={() => setQualityOpen(false)}
-      />
       <StagingCanvasModal
         open={Boolean(stagingSceneId)}
         scene={scenes.find((item) => item.id === stagingSceneId) ?? null}
@@ -1909,7 +1836,7 @@ function BreakdownModal({
   const bundle = useStudioStore((state) => state.bundle);
   const runBreakdown = useStudioStore((state) => state.runBreakdown);
   const polishScript = useStudioStore((state) => state.polishScript);
-  const setActiveTab = useStudioStore((state) => state.setActiveTab);
+  const setActiveStage = useStudioStore((state) => state.setActiveStage);
 
   const nextNumber = useMemo(() => {
     const max = bundle?.episodes.reduce((acc, episode) => Math.max(acc, episode.episodeNumber), 0) ?? 0;
@@ -1999,7 +1926,7 @@ function BreakdownModal({
             </div>
             <h2 className="mt-3 text-base font-bold text-white">剧本拆解完成</h2>
             <p className="mt-1.5 max-w-sm text-xs leading-5 text-slate-400">
-              已拆解出结构化场次、角色/场景资产与分镜镜头，并实时同步给全剧组。下一步先去资产定妆库补全角色与场景视觉卡。
+              已拆解出结构化场次、角色/场景资产与分镜镜头，并实时同步给全剧组。下一步进入 4. 分镜设计，先零算力核对提示词与景别。
             </p>
             <div className="mt-4 grid w-full grid-cols-3 gap-2">
               <div className="rounded-xl border border-studio-border-soft bg-black/20 px-2 py-2.5">
@@ -2023,12 +1950,12 @@ function BreakdownModal({
             <button
               type="button"
               onClick={() => {
-                setActiveTab('assets');
+                setActiveStage('storyboard_design');
                 onClose();
               }}
               className="btn btn-primary btn-sm"
             >
-              下一步：去资产定妆 (Step 2)
+              下一步：进入分镜设计 (4)
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>
