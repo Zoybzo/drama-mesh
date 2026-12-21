@@ -23,6 +23,7 @@ import {
   Mic,
   Network,
   Plus,
+  ShieldCheck,
   Sparkles,
   Table2,
   UserCheck,
@@ -70,9 +71,37 @@ import {
 import BatchDryRunModal from './BatchDryRunModal';
 import InfiniteCanvasView from './InfiniteCanvasView';
 import ShotInspector from './ShotInspector';
+import { StageHeader } from './StageHeader';
 
 type ViewMode = 'grid' | 'canvas' | 'table' | 'kanban';
 type StatusFilter = 'all' | ShotStatus;
+export type StoryboardStageMode = 'design' | 'keyframes' | 'video';
+
+export interface StoryboardDeskProps {
+  /** Workflow stage this desk serves; defaults to the high-cost video/audio stage. */
+  stageMode?: StoryboardStageMode;
+}
+
+const STAGE_COPY: Record<
+  StoryboardStageMode,
+  { step: number; title: string; subtitle: string }
+> = {
+  design: {
+    step: 4,
+    title: '分镜设计',
+    subtitle: '零算力核对景别 / 运镜 / 静态提示词 / 对白与 2D 调度',
+  },
+  keyframes: {
+    step: 5,
+    title: '首尾帧',
+    subtitle: '低成本生成首尾帧参考图，先确认构图、角色与场景一致性',
+  },
+  video: {
+    step: 6,
+    title: '视频配音',
+    subtitle: '高成本生成镜头视频与配音，逐镜审片通过后再进入合成',
+  },
+};
 
 const VIEWS: Array<{ value: ViewMode; label: string; icon: typeof LayoutGrid }> = [
   { value: 'grid', label: '九宫格', icon: LayoutGrid },
@@ -82,9 +111,9 @@ const VIEWS: Array<{ value: ViewMode; label: string; icon: typeof LayoutGrid }> 
 ];
 
 const ASSET_ACCENT: Record<AssetType, string> = {
-  character: '#F59E0B',
-  scene: '#22D3EE',
-  prop: '#A78BFA',
+  character: '#D99B38',
+  scene: '#6E9BC5',
+  prop: '#8E8A9E',
 };
 
 const TRANSITIONS = [
@@ -113,7 +142,7 @@ function assigneeKey(shot: Shot): string {
     : 'unassigned';
 }
 
-export default function StoryboardDesk() {
+export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskProps) {
   const bundle = useStudioStore((state) => state.bundle);
   const activeEpisodeId = useStudioStore((state) => state.activeEpisodeId);
   const selectedShotId = useStudioStore((state) => state.selectedShotId);
@@ -123,6 +152,7 @@ export default function StoryboardDesk() {
 
   const selectShot = useStudioStore((state) => state.selectShot);
   const setActiveEpisodeId = useStudioStore((state) => state.setActiveEpisodeId);
+  const setActiveStage = useStudioStore((state) => state.setActiveStage);
   const setActiveTab = useStudioStore((state) => state.setActiveTab);
   const createShot = useStudioStore((state) => state.createShot);
   const updateShot = useStudioStore((state) => state.updateShot);
@@ -143,7 +173,9 @@ export default function StoryboardDesk() {
   } | null>(null);
   const [retryingJobId, setRetryingJobId] = useState<string | null>(null);
 
-  const [view, setView] = useState<ViewMode>('grid');
+  const [view, setView] = useState<ViewMode>(
+    stageMode === 'design' ? 'table' : 'grid',
+  );
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
   const [createOpen, setCreateOpen] = useState(false);
@@ -173,6 +205,11 @@ export default function StoryboardDesk() {
       setStatusFilter('all');
     }
   }, [view, statusFilter]);
+
+  // Each workflow stage opens on its natural default view (once per stage change).
+  useEffect(() => {
+    setView(stageMode === 'design' ? 'table' : 'grid');
+  }, [stageMode]);
 
   const episodeShots = useMemo(() => {
     if (!bundle || !episode) return [];
@@ -302,6 +339,7 @@ export default function StoryboardDesk() {
     const totalDuration = episodeShots.reduce((sum, shot) => sum + shot.durationSec, 0);
     const approved = episodeShots.filter((shot) => shot.status === 'approved').length;
     const frames = episodeShots.filter((shot) => Boolean(shot.startFrameUrl)).length;
+    const endFrames = episodeShots.filter((shot) => Boolean(shot.endFrameUrl)).length;
     const videos = episodeShots.filter((shot) => Boolean(shot.videoUrl)).length;
     const audios = episodeShots.filter(
       (shot) => Boolean(shot.audioUrl) || !shot.dialogue.trim(),
@@ -318,6 +356,7 @@ export default function StoryboardDesk() {
       approvalRate,
       unresolvedPins,
       frames,
+      endFrames,
       videos,
       audios,
     };
@@ -387,6 +426,33 @@ export default function StoryboardDesk() {
     await retryFailedRenderJob(jobId);
     setRetryingJobId(null);
   };
+
+  const handleRetryAllFailedJobs = async () => {
+    if (retryingJobId) return;
+    for (const job of failedBatchJobs) {
+      if ((job.failedItemIds?.length ?? 0) <= 0) continue;
+      setRetryingJobId(job.id);
+      await retryFailedRenderJob(job.id);
+    }
+    setRetryingJobId(null);
+  };
+
+  const openQualityGate = () => {
+    window.dispatchEvent(
+      new CustomEvent('drama:open-quality-gate', {
+        detail: { stage: 'storyboard' },
+      }),
+    );
+  };
+
+  const openBenchmark = () => {
+    window.dispatchEvent(new CustomEvent('drama:open-benchmark'));
+  };
+
+  const failedItemCount = failedBatchJobs.reduce(
+    (sum, job) => sum + (job.failedItemIds?.length ?? 0),
+    0,
+  );
 
   const handleClaim = async (event: ReactMouseEvent, shot: Shot) => {
     event.stopPropagation();
@@ -532,7 +598,7 @@ export default function StoryboardDesk() {
             <button
               type="button"
               onClick={(event) => void handleTakeover(event, shot)}
-              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-white/15 bg-black/30 px-1 py-0.5 text-[9px] font-bold text-white hover:bg-black/50"
+              className="inline-flex shrink-0 items-center gap-0.5 rounded border border-white/15 bg-black/30 px-1 py-0.5 text-[9px] font-bold text-[#EAEAE6] hover:bg-black/50"
               title="导演强制接管此镜头编辑锁"
             >
               <LockOpen className="h-2.5 w-2.5" />
@@ -548,11 +614,11 @@ export default function StoryboardDesk() {
       return (
         <div
           className={cn(
-            'flex items-center gap-1.5 border-b border-cyan-400/15 bg-cyan-400/[0.05] px-2.5 text-cyan-200/85',
+            'flex items-center gap-1.5 border-b border-[#6E9BC5]/15 bg-[#6E9BC5]/[0.05] px-2.5 text-[#6E9BC5]/85',
             compact ? 'py-1 text-[9px]' : 'py-1.5 text-[10px]',
           )}
         >
-          <span className="live-dot shrink-0 bg-cyan-400" />
+          <span className="live-dot shrink-0 bg-[#6E9BC5]" />
           <span className="min-w-0 truncate">
             {viewers
               .slice(0, 2)
@@ -569,8 +635,8 @@ export default function StoryboardDesk() {
   const renderAssignee = (shot: Shot, compact = false) => {
     if (!shot.assigneeName) {
       return (
-        <span className="inline-flex items-center gap-1 text-[10px] text-slate-500">
-          <span className="flex h-4 w-4 items-center justify-center rounded-full border border-dashed border-studio-border text-[8px] text-slate-600">
+        <span className="inline-flex items-center gap-1 text-[10px] text-[#6E6E76]">
+          <span className="flex h-4 w-4 items-center justify-center rounded-full border border-dashed border-studio-border text-[8px] text-[#6E6E76]">
             ?
           </span>
           未认领
@@ -610,7 +676,7 @@ export default function StoryboardDesk() {
       return (
         <span
           className={cn(
-            'inline-flex shrink-0 items-center gap-1 font-semibold text-emerald-300',
+            'inline-flex shrink-0 items-center gap-1 font-semibold text-[#4EA87E]',
             small ? 'text-[9px]' : 'text-[10px]',
           )}
         >
@@ -626,7 +692,7 @@ export default function StoryboardDesk() {
         disabled={busy || locked}
         title={locked ? '镜头正被他人锁定，无法认领' : '认领此镜头'}
         className={cn(
-          'inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400/40 bg-amber-400/10 font-semibold text-amber-200 transition hover:bg-amber-400/20 disabled:cursor-not-allowed disabled:opacity-40',
+          'inline-flex shrink-0 items-center gap-1 rounded-md border border-[#D99B38]/40 bg-[#D99B38]/10 font-semibold text-[#D99B38] transition hover:bg-[#D99B38]/20 disabled:cursor-not-allowed disabled:opacity-40',
           small ? 'px-1.5 py-0.5 text-[9px]' : 'px-2 py-0.5 text-[10px]',
         )}
       >
@@ -662,9 +728,9 @@ export default function StoryboardDesk() {
             onClick={() => openShot(shot)}
             className={cn(
               'group relative flex cursor-pointer flex-col overflow-hidden rounded-2xl border bg-studio-panel/85 shadow-[0_14px_36px_-24px_rgba(0,0,0,0.95)] transition duration-200 hover:-translate-y-0.5 hover:bg-studio-raised/80',
-              lock ? '' : 'border-studio-border/85 hover:border-amber-400/45',
+              lock ? '' : 'border-studio-border/85 hover:border-[#D99B38]/45',
               isDragging ? 'scale-[0.98] opacity-35' : '',
-              isDragOver ? 'ring-2 ring-amber-400/75 ring-offset-2 ring-offset-studio-bg' : '',
+              isDragOver ? 'ring-2 ring-[#D99B38]/75 ring-offset-2 ring-offset-studio-bg' : '',
             )}
             style={
               lock
@@ -688,9 +754,9 @@ export default function StoryboardDesk() {
                   className="h-full w-full object-cover transition duration-500 group-hover:scale-[1.04]"
                 />
               ) : (
-                <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-[radial-gradient(circle_at_50%_28%,rgba(245,158,11,0.14),transparent_62%),linear-gradient(160deg,#0b0f17,#171d2c)] text-slate-600">
+                <div className="flex h-full w-full flex-col items-center justify-center gap-1.5 bg-[#0B0B0D] text-[#6E6E76]">
                   <Clapperboard className="h-7 w-7 opacity-55" />
-                  <span className="text-[9px] tracking-[0.2em] text-slate-600 uppercase">
+                  <span className="text-[9px] tracking-[0.2em] text-[#6E6E76] uppercase">
                     No Frame
                   </span>
                 </div>
@@ -700,23 +766,23 @@ export default function StoryboardDesk() {
 
               <div className="absolute top-2 left-2 flex items-center gap-1.5">
                 <span className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-black/65 px-1.5 py-0.5 backdrop-blur-sm">
-                  <GripVertical className="h-3 w-3 text-slate-500" />
-                  <span className="timecode text-[10px] font-bold text-amber-200">
+                  <GripVertical className="h-3 w-3 text-[#6E6E76]" />
+                  <span className="timecode text-[10px] font-bold text-[#D99B38]">
                     #{String(shotNumber).padStart(2, '0')}
                   </span>
                 </span>
                 {shot.groupId ? (
                   <span
-                    className="inline-flex items-center gap-1 rounded-md border border-violet-400/50 bg-violet-500/25 px-1.5 py-0.5 font-mono text-[9px] font-bold text-violet-100 backdrop-blur-sm"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#8E8A9E]/50 bg-[#8E8A9E]/20 px-1.5 py-0.5 font-mono text-[9px] font-bold text-[#EAEAE6] backdrop-blur-sm"
                     title={`多镜合生分组 ${shot.groupId}`}
                   >
-                    <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#A1A1AA]" />
                     {shot.groupId}
                   </span>
                 ) : null}
                 {shot.videoUrl ? (
                   <span
-                    className="inline-flex items-center gap-1 rounded-md border border-cyan-400/35 bg-black/65 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200 backdrop-blur-sm"
+                    className="inline-flex items-center gap-1 rounded-md border border-[#6E9BC5]/35 bg-black/65 px-1.5 py-0.5 text-[9px] font-semibold text-[#6E9BC5] backdrop-blur-sm"
                     title="已生成镜头视频"
                   >
                     <Video className="h-2.5 w-2.5" />
@@ -725,7 +791,7 @@ export default function StoryboardDesk() {
                 ) : null}
                 {shot.audioUrl ? (
                   <span
-                    className="inline-flex items-center justify-center rounded-md border border-emerald-400/30 bg-black/65 p-1 text-emerald-200 backdrop-blur-sm"
+                    className="inline-flex items-center justify-center rounded-md border border-[#4EA87E]/30 bg-black/65 p-1 text-[#4EA87E] backdrop-blur-sm"
                     title="已生成角色配音"
                   >
                     <Mic className="h-2.5 w-2.5" />
@@ -747,7 +813,7 @@ export default function StoryboardDesk() {
                 </span>
                 {unresolved > 0 ? (
                   <span
-                    className="inline-flex items-center gap-1 rounded-full border border-rose-400/45 bg-rose-950/85 px-1.5 py-0.5 text-[9px] font-bold text-rose-200 backdrop-blur-sm"
+                    className="inline-flex items-center gap-1 rounded-full border border-[#D16B7A]/45 bg-[#D16B7A]/20 px-1.5 py-0.5 text-[9px] font-bold text-[#DE95A0] backdrop-blur-sm"
                     title={`${unresolved} 条未解决审片批注`}
                   >
                     <MessageSquare className="h-2.5 w-2.5" />
@@ -757,13 +823,13 @@ export default function StoryboardDesk() {
               </div>
 
               <div className="pointer-events-none absolute inset-x-0 bottom-0 flex items-center gap-1 bg-gradient-to-t from-black/95 via-black/55 to-transparent px-2 pt-8 pb-2">
-                <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[9px] font-medium text-slate-200 backdrop-blur-sm">
+                <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[9px] font-medium text-[#EAEAE6] backdrop-blur-sm">
                   {shotSizeLabel(shot.shotSize)}
                 </span>
-                <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[9px] font-medium text-slate-200 backdrop-blur-sm">
+                <span className="rounded bg-white/[0.08] px-1.5 py-0.5 text-[9px] font-medium text-[#EAEAE6] backdrop-blur-sm">
                   {cameraMoveLabel(shot.cameraMove)}
                 </span>
-                <span className="timecode ml-auto rounded bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-semibold text-amber-200 backdrop-blur-sm">
+                <span className="timecode ml-auto rounded bg-[#D99B38]/15 px-1.5 py-0.5 text-[9px] font-semibold text-[#D99B38] backdrop-blur-sm">
                   {formatShortDuration(shot.durationSec)}
                 </span>
               </div>
@@ -772,10 +838,10 @@ export default function StoryboardDesk() {
             {renderLockStrip(shot)}
 
             <div className="flex flex-1 flex-col gap-1.5 p-2.5">
-              <h3 className="line-clamp-1 text-xs font-bold text-slate-100">
+              <h3 className="line-clamp-1 text-xs font-bold text-[#EAEAE6]">
                 {shot.title}
               </h3>
-              <p className="line-clamp-1 text-[10px] leading-4 text-slate-500">
+              <p className="line-clamp-1 text-[10px] leading-4 text-[#6E6E76]">
                 {shot.visualPrompt || shot.dialogue || '尚未填写画面提示词'}
               </p>
               <div className="mt-auto flex items-center justify-between gap-1.5 pt-1.5">
@@ -794,7 +860,7 @@ export default function StoryboardDesk() {
       <div className="overflow-x-auto">
         <table className="w-full min-w-[1180px] border-collapse text-left text-xs">
           <thead>
-            <tr className="border-b border-studio-border bg-black/30 text-[10px] tracking-wider text-slate-500 uppercase">
+            <tr className="border-b border-studio-border bg-black/30 text-[10px] tracking-wider text-[#6E6E76] uppercase">
               <th className="px-3 py-2.5 font-semibold">镜号</th>
               <th className="px-3 py-2.5 font-semibold">缩略图</th>
               <th className="px-3 py-2.5 font-semibold">景别 / 运镜</th>
@@ -832,7 +898,7 @@ export default function StoryboardDesk() {
                   className={cn(
                     'cursor-pointer align-top transition hover:bg-studio-raised/50',
                     draggingId === shot.id ? 'opacity-40' : '',
-                    isDragOver ? 'bg-amber-400/[0.06] outline outline-1 outline-amber-400/60' : '',
+                    isDragOver ? 'bg-[#D99B38]/[0.06] outline outline-1 outline-[#D99B38]/60' : '',
                   )}
                   style={
                     lock
@@ -844,23 +910,23 @@ export default function StoryboardDesk() {
                   }
                 >
                   <td className="px-3 py-3 whitespace-nowrap">
-                    <div className="timecode flex items-center gap-1 text-xs font-bold text-amber-200">
-                      <GripVertical className="h-3 w-3 cursor-grab text-slate-600" />
+                    <div className="timecode flex items-center gap-1 text-xs font-bold text-[#D99B38]">
+                      <GripVertical className="h-3 w-3 cursor-grab text-[#6E6E76]" />
                       #{String(shotNumber).padStart(2, '0')}
                     </div>
                     {shot.groupId ? (
                       <div className="mt-1">
                         <span
-                          className="inline-flex items-center gap-1 rounded-full border border-violet-400/45 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-violet-100"
+                          className="inline-flex items-center gap-1 rounded-full border border-[#8E8A9E]/45 bg-[#8E8A9E]/15 px-1.5 py-0.5 font-mono text-[9px] font-bold text-[#EAEAE6]"
                           title={`多镜合生分组 ${shot.groupId}`}
                         >
-                          <span className="h-1.5 w-1.5 rounded-full bg-violet-300" />
+                          <span className="h-1.5 w-1.5 rounded-full bg-[#A1A1AA]" />
                           {shot.groupId}
                         </span>
                       </div>
                     ) : null}
                     {unresolved > 0 ? (
-                      <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-500/10 px-1.5 py-0.5 text-[9px] font-semibold text-rose-200">
+                      <span className="mt-1 inline-flex items-center gap-1 rounded-full border border-[#D16B7A]/35 bg-[#D16B7A]/10 px-1.5 py-0.5 text-[9px] font-semibold text-[#DE95A0]">
                         <MessageSquare className="h-2.5 w-2.5" />
                         {unresolved}
                       </span>
@@ -880,12 +946,12 @@ export default function StoryboardDesk() {
                           className="h-full w-full object-cover"
                         />
                       ) : (
-                        <div className="flex h-full w-full items-center justify-center text-slate-600">
+                        <div className="flex h-full w-full items-center justify-center text-[#6E6E76]">
                           <Clapperboard className="h-4 w-4" />
                         </div>
                       )}
                       {shot.videoUrl ? (
-                        <span className="absolute right-1 bottom-1 inline-flex items-center gap-0.5 rounded bg-black/75 px-1 py-0.5 text-[8px] font-semibold text-cyan-200">
+                        <span className="absolute right-1 bottom-1 inline-flex items-center gap-0.5 rounded bg-black/75 px-1 py-0.5 text-[8px] font-semibold text-[#6E9BC5]">
                           <Video className="h-2 w-2" />
                           VIDEO
                         </span>
@@ -893,21 +959,21 @@ export default function StoryboardDesk() {
                     </div>
                   </td>
                   <td className="px-3 py-3 whitespace-nowrap">
-                    <div className="font-semibold text-slate-200">
+                    <div className="font-semibold text-[#EAEAE6]">
                       {shotSizeLabel(shot.shotSize)}
                     </div>
-                    <div className="mt-0.5 text-[10px] text-slate-500">
+                    <div className="mt-0.5 text-[10px] text-[#6E6E76]">
                       {cameraMoveLabel(shot.cameraMove)}
                     </div>
                   </td>
-                  <td className="timecode px-3 py-3 whitespace-nowrap text-slate-300">
+                  <td className="timecode px-3 py-3 whitespace-nowrap text-[#A1A1AA]">
                     {shot.durationSec.toFixed(1)}s
                   </td>
                   <td className="max-w-[280px] px-3 py-3">
-                    <div className="line-clamp-1 font-semibold text-slate-100">
+                    <div className="line-clamp-1 font-semibold text-[#EAEAE6]">
                       {shot.title}
                     </div>
-                    <div className="mt-1 line-clamp-2 text-[11px] leading-4 text-slate-400">
+                    <div className="mt-1 line-clamp-2 text-[11px] leading-4 text-[#A1A1AA]">
                       {shot.visualPrompt || '—'}
                     </div>
                   </td>
@@ -915,21 +981,21 @@ export default function StoryboardDesk() {
                     {shot.dialogue ? (
                       <>
                         <div className="flex flex-wrap items-center gap-1">
-                          <span className="rounded border border-amber-400/25 bg-amber-400/10 px-1.5 py-px text-[9px] font-semibold text-amber-200">
+                          <span className="rounded border border-[#D99B38]/25 bg-[#D99B38]/10 px-1.5 py-px text-[9px] font-semibold text-[#D99B38]">
                             {speaker ? speaker.name : '旁白'}
                           </span>
                           {shot.emotion ? (
-                            <span className="text-[9px] text-slate-500">
+                            <span className="text-[9px] text-[#6E6E76]">
                               {shot.emotion}
                             </span>
                           ) : null}
                         </div>
-                        <div className="mt-1 line-clamp-2 text-[11px] leading-4 text-slate-300">
+                        <div className="mt-1 line-clamp-2 text-[11px] leading-4 text-[#A1A1AA]">
                           “{shot.dialogue}”
                         </div>
                       </>
                     ) : (
-                      <span className="text-[10px] text-slate-600">—</span>
+                      <span className="text-[10px] text-[#6E6E76]">—</span>
                     )}
                   </td>
                   <td className="max-w-[200px] px-3 py-3">
@@ -954,13 +1020,13 @@ export default function StoryboardDesk() {
                           );
                         })}
                         {shot.boundAssetIds.length > 3 ? (
-                          <span className="rounded-full border border-studio-border px-1.5 py-0.5 text-[9px] text-slate-500">
+                          <span className="rounded-full border border-studio-border px-1.5 py-0.5 text-[9px] text-[#6E6E76]">
                             +{shot.boundAssetIds.length - 3}
                           </span>
                         ) : null}
                       </div>
                     ) : (
-                      <span className="text-[10px] text-slate-600">—</span>
+                      <span className="text-[10px] text-[#6E6E76]">—</span>
                     )}
                   </td>
                   <td className="px-3 py-3">
@@ -975,8 +1041,8 @@ export default function StoryboardDesk() {
                           {formatMemberTag(lock.holderRole, lock.holderName)} 编辑中
                         </span>
                       ) : viewers.length > 0 ? (
-                        <span className="inline-flex items-center gap-1 text-[9px] text-cyan-300/85">
-                          <span className="live-dot bg-cyan-400" />
+                        <span className="inline-flex items-center gap-1 text-[9px] text-[#6E9BC5]">
+                          <span className="live-dot bg-[#6E9BC5]" />
                           {formatMemberTag(viewers[0]!.role, viewers[0]!.name)} 在看
                         </span>
                       ) : null}
@@ -1038,7 +1104,7 @@ export default function StoryboardDesk() {
             className={cn(
               'flex min-h-[380px] flex-col rounded-2xl border p-2.5 transition',
               isOver
-                ? 'border-amber-400/65 bg-amber-400/[0.045] shadow-[inset_0_0_0_1px_rgba(245,158,11,0.25)]'
+                ? 'border-[#D99B38]/65 bg-[#D99B38]/[0.045] shadow-[inset_0_0_0_1px_rgba(217,155,56,0.25)]'
                 : 'border-studio-border/70 bg-black/20',
             )}
           >
@@ -1055,11 +1121,11 @@ export default function StoryboardDesk() {
                 >
                   {statusMeta.label}
                 </span>
-                <span className="timecode rounded-full border border-studio-border bg-black/30 px-1.5 py-0.5 text-[9px] text-slate-400">
+                <span className="timecode rounded-full border border-studio-border bg-black/30 px-1.5 py-0.5 text-[9px] text-[#A1A1AA]">
                   {columnShots.length}
                 </span>
               </div>
-              <span className="timecode text-[9px] text-slate-600">
+              <span className="timecode text-[9px] text-[#6E6E76]">
                 {totalDuration.toFixed(1)}s
               </span>
             </div>
@@ -1079,7 +1145,7 @@ export default function StoryboardDesk() {
                     onClick={() => openShot(shot)}
                     className={cn(
                       'group relative cursor-pointer overflow-hidden rounded-xl border bg-studio-panel/90 shadow-[0_10px_26px_-20px_rgba(0,0,0,0.95)] transition hover:bg-studio-raised/85',
-                      lock ? '' : 'border-studio-border/85 hover:border-amber-400/40',
+                      lock ? '' : 'border-studio-border/85 hover:border-[#D99B38]/40',
                       isDragging ? 'scale-[0.98] opacity-35' : '',
                     )}
                     style={
@@ -1106,48 +1172,48 @@ export default function StoryboardDesk() {
                             className="h-full w-full object-cover"
                           />
                         ) : (
-                          <div className="flex h-full w-full items-center justify-center text-slate-600">
+                          <div className="flex h-full w-full items-center justify-center text-[#6E6E76]">
                             <Clapperboard className="h-4 w-4" />
                           </div>
                         )}
                         {shot.videoUrl ? (
-                          <span className="absolute right-0.5 bottom-0.5 rounded bg-black/75 p-0.5 text-cyan-200">
+                          <span className="absolute right-0.5 bottom-0.5 rounded bg-black/75 p-0.5 text-[#6E9BC5]">
                             <Video className="h-2.5 w-2.5" />
                           </span>
                         ) : null}
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-1">
-                          <span className="timecode inline-flex items-center gap-0.5 text-[10px] font-bold text-amber-200">
-                            <GripVertical className="h-2.5 w-2.5 text-slate-600" />
+                          <span className="timecode inline-flex items-center gap-0.5 text-[10px] font-bold text-[#D99B38]">
+                            <GripVertical className="h-2.5 w-2.5 text-[#6E6E76]" />
                             #{String(shotNumber).padStart(2, '0')}
                           </span>
                           <span className="flex min-w-0 items-center gap-1">
                             {shot.groupId ? (
                               <span
-                                className="truncate rounded border border-violet-400/40 bg-violet-500/15 px-1 py-px font-mono text-[8px] font-bold text-violet-100"
+                                className="truncate rounded border border-[#8E8A9E]/40 bg-[#8E8A9E]/15 px-1 py-px font-mono text-[8px] font-bold text-[#EAEAE6]"
                                 title={`多镜合生分组 ${shot.groupId}`}
                               >
                                 {shot.groupId}
                               </span>
                             ) : null}
                             {unresolved > 0 ? (
-                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-rose-400/40 bg-rose-500/10 px-1 py-px text-[8px] font-bold text-rose-200">
+                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-[#D16B7A]/40 bg-[#D16B7A]/10 px-1 py-px text-[8px] font-bold text-[#DE95A0]">
                                 <MessageSquare className="h-2 w-2" />
                                 {unresolved}
                               </span>
                             ) : null}
                           </span>
                         </div>
-                        <h4 className="mt-0.5 line-clamp-2 text-[11px] leading-4 font-bold text-slate-100">
+                        <h4 className="mt-0.5 line-clamp-2 text-[11px] leading-4 font-bold text-[#EAEAE6]">
                           {shot.title}
                         </h4>
-                        <div className="mt-1 flex flex-wrap items-center gap-x-1 text-[9px] text-slate-500">
+                        <div className="mt-1 flex flex-wrap items-center gap-x-1 text-[9px] text-[#6E6E76]">
                           <span>{shotSizeLabel(shot.shotSize)}</span>
                           <span>·</span>
                           <span>{cameraMoveLabel(shot.cameraMove)}</span>
                           <span>·</span>
-                          <span className="timecode text-amber-200/80">
+                          <span className="timecode text-[#D99B38]">
                             {formatShortDuration(shot.durationSec)}
                           </span>
                         </div>
@@ -1161,7 +1227,7 @@ export default function StoryboardDesk() {
                 );
               })}
               {columnShots.length === 0 ? (
-                <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-studio-border/70 px-2 py-8 text-center text-[10px] leading-4 text-slate-600">
+                <div className="flex flex-1 items-center justify-center rounded-xl border border-dashed border-studio-border/70 px-2 py-8 text-center text-[10px] leading-4 text-[#6E6E76]">
                   {draggingId ? '松开鼠标流转到此状态' : '暂无镜头 · 可拖拽卡片到此列'}
                 </div>
               ) : null}
@@ -1172,74 +1238,33 @@ export default function StoryboardDesk() {
     </div>
   );
 
-  return (
-    <div className="flex h-full min-h-0 flex-col">
-      {/* Toolbar */}
-      <div className="shrink-0 space-y-3 border-b border-studio-border/70 bg-studio-bg/55 px-4 py-3.5 lg:px-6">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex min-w-0 flex-wrap items-center gap-3">
-            <div>
-              <div className="eyebrow">Storyboard Desk</div>
-              <h1 className="text-lg font-bold tracking-tight text-white">
-                分镜导演台
-              </h1>
-            </div>
-            <div className="flex items-center gap-1.5">
-              <label htmlFor="storyboard-episode" className="sr-only">
-                选择集数
-              </label>
-              <select
-                id="storyboard-episode"
-                value={episode?.id ?? ''}
-                onChange={(event) => setActiveEpisodeId(event.target.value)}
-                disabled={!episode}
-                className="studio-input !w-auto max-w-[260px] !py-1.5 text-xs"
-              >
-                {bundle.episodes.length === 0 ? (
-                  <option value="">暂无剧集</option>
-                ) : (
-                  bundle.episodes.map((item) => (
-                    <option key={item.id} value={item.id}>
-                      第 {item.episodeNumber} 集 · {item.title}
-                    </option>
-                  ))
-                )}
-              </select>
-              <span className="hidden rounded-md border border-studio-border bg-black/25 px-2 py-1 text-[10px] text-slate-400 sm:inline-flex">
-                {aspectShortLabel(project.aspectRatio)}
-              </span>
-            </div>
-          </div>
+  const stageCopy = STAGE_COPY[stageMode];
 
-          <div className="flex flex-wrap items-center gap-2">
-            <div
-              className="inline-flex rounded-xl border border-studio-border bg-black/30 p-0.5"
-              role="tablist"
-              aria-label="分镜视图切换"
-            >
-              {VIEWS.map((item) => {
-                const Icon = item.icon;
-                const active = view === item.value;
-                return (
-                  <button
-                    key={item.value}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    onClick={() => setView(item.value)}
-                    className={cn(
-                      'inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition',
-                      active
-                        ? 'bg-amber-400/15 text-amber-200 shadow-[inset_0_0_0_1px_rgba(245,158,11,0.35)]'
-                        : 'text-slate-400 hover:text-slate-100',
-                    )}
-                  >
-                    <Icon className="h-3.5 w-3.5" />
-                    {item.label}
-                  </button>
-                );
-              })}
-            </div>
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-[#101012]">
+      <StageHeader
+        step={stageCopy.step}
+        title={stageCopy.title}
+        subtitle={stageCopy.subtitle}
+        badge={
+          stageMode === 'design' ? (
+            <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#2A2A2F] bg-[#1C1C1F] px-2 py-0.5 text-[10px] font-medium text-[#A1A1AA]">
+              零算力
+            </span>
+          ) : stageMode === 'keyframes' ? (
+            <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#D99B38]/25 bg-[#D99B38]/10 px-2 py-0.5 text-[10px] font-medium text-[#D99B38]">
+              <ImageIcon className="h-3 w-3" />
+              首帧 {stats.frames}/{stats.total}
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#4EA87E]/30 bg-[#4EA87E]/10 px-2 py-0.5 text-[10px] font-medium text-[#4EA87E]">
+              <CheckCircle2 className="h-3 w-3" />
+              已通过 {stats.approved}/{stats.total}
+            </span>
+          )
+        }
+        primaryAction={
+          stageMode === 'design' ? (
             <button
               type="button"
               onClick={() => setCreateOpen(true)}
@@ -1249,67 +1274,293 @@ export default function StoryboardDesk() {
               <Plus className="h-3.5 w-3.5" />
               新增镜头
             </button>
+          ) : stageMode === 'keyframes' ? (
+            <button
+              type="button"
+              onClick={() => void handleBatchGenerate('start_frame')}
+              disabled={batchBusy !== null || !episode || episodeShots.length === 0}
+              className="btn btn-primary btn-sm"
+              title="Dry-run 预览预算后，仅批量补齐缺失首帧的镜头"
+            >
+              {batchBusy === 'start_frame' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <ImageIcon className="h-3.5 w-3.5" />
+              )}
+              批量补齐首帧
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleBatchGenerate('video')}
+              disabled={batchBusy !== null || !episode || episodeShots.length === 0}
+              className="btn btn-primary btn-sm"
+              title="Dry-run 预览预算后，仅批量补齐缺失视频的镜头"
+            >
+              {batchBusy === 'video' ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Video className="h-3.5 w-3.5" />
+              )}
+              批量补齐视频
+            </button>
+          )
+        }
+        secondaryActions={
+          stageMode === 'design' ? (
+            <>
+              <button
+                type="button"
+                onClick={openBenchmark}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2.5 text-[11px] font-medium text-[#A1A1AA] transition hover:border-[#3A3A42] hover:text-[#EAEAE6]"
+                title="打开拉片对标库，参考优秀片段的节奏与景别"
+              >
+                <Sparkles className="h-3 w-3" />
+                拉片对标
+              </button>
+              <button
+                type="button"
+                onClick={openQualityGate}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2.5 text-[11px] font-medium text-[#A1A1AA] transition hover:border-[#3A3A42] hover:text-[#EAEAE6]"
+                title="打开全局质量门，检查分镜提示词与连续性"
+              >
+                <ShieldCheck className="h-3 w-3" />
+                分镜质检
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveStage('keyframes')}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[#D99B38]/35 bg-[#D99B38]/10 px-2.5 text-[11px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15"
+              >
+                下一步：首尾帧
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            </>
+          ) : stageMode === 'keyframes' ? (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleBatchGenerate('end_frame')}
+                disabled={batchBusy !== null || !episode || episodeShots.length === 0}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2.5 text-[11px] font-medium text-[#A1A1AA] transition hover:border-[#3A3A42] hover:text-[#EAEAE6] disabled:cursor-not-allowed disabled:opacity-45"
+                title="Dry-run 预览预算后，仅批量补齐缺失尾帧的镜头"
+              >
+                {batchBusy === 'end_frame' ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <ImageIcon className="h-3 w-3" />
+                )}
+                批量补齐尾帧
+              </button>
+              <span className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2.5 text-[11px] text-[#6E6E76]">
+                <ImageIcon className="h-3 w-3 text-[#D99B38]" />
+                首帧
+                <span className="timecode font-semibold text-[#D99B38]">
+                  {stats.frames}/{stats.total}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={openQualityGate}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2.5 text-[11px] font-medium text-[#A1A1AA] transition hover:border-[#3A3A42] hover:text-[#EAEAE6]"
+                title="打开全局质量门，检查首尾帧一致性"
+              >
+                <ShieldCheck className="h-3 w-3" />
+                质检
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveStage('video')}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[#D99B38]/35 bg-[#D99B38]/10 px-2.5 text-[11px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15"
+              >
+                下一步：视频配音
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleBatchGenerate('audio')}
+                disabled={batchBusy !== null || !episode || episodeShots.length === 0}
+                className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2.5 text-[11px] font-medium text-[#A1A1AA] transition hover:border-[#3A3A42] hover:text-[#EAEAE6] disabled:cursor-not-allowed disabled:opacity-45"
+                title="Dry-run 预览预算后，仅批量补齐缺失配音的镜头"
+              >
+                {batchBusy === 'audio' ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Mic className="h-3 w-3" />
+                )}
+                批量配音
+              </button>
+              {failedBatchJobs.length > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRetryAllFailedJobs()}
+                  disabled={retryingJobId !== null}
+                  className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#D16B7A]/45 bg-[#D16B7A]/10 px-2.5 text-[11px] font-medium text-[#DE95A0] transition hover:bg-[#D16B7A]/15 disabled:cursor-not-allowed disabled:opacity-45"
+                  title="断点续跑：仅重试所有失败批次的失败条目"
+                >
+                  {retryingJobId ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <AlertTriangle className="h-3 w-3" />
+                  )}
+                  断点续跑失败项 ({failedItemCount})
+                </button>
+              ) : null}
+              <span className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2.5 text-[11px] text-[#6E6E76]">
+                <CheckCircle2 className="h-3 w-3 text-[#4EA87E]" />
+                已通过
+                <span className="timecode font-semibold text-[#4EA87E]">
+                  {stats.approved}/{stats.total}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveStage('timeline')}
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-[#D99B38]/35 bg-[#D99B38]/10 px-2.5 text-[11px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15"
+              >
+                下一步：合成导出
+                <ArrowRight className="h-3 w-3" />
+              </button>
+            </>
+          )
+        }
+      />
+
+      {/* Toolbar */}
+      <div className="shrink-0 space-y-2.5 border-b border-[#2A2A2F] bg-[#161618] px-4 py-2.5 lg:px-6">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <label htmlFor="storyboard-episode" className="sr-only">
+              选择集数
+            </label>
+            <select
+              id="storyboard-episode"
+              value={episode?.id ?? ''}
+              onChange={(event) => setActiveEpisodeId(event.target.value)}
+              disabled={!episode}
+              className="studio-input !w-auto max-w-[260px] !py-1.5 text-xs"
+            >
+              {bundle.episodes.length === 0 ? (
+                <option value="">暂无剧集</option>
+              ) : (
+                bundle.episodes.map((item) => (
+                  <option key={item.id} value={item.id}>
+                    第 {item.episodeNumber} 集 · {item.title}
+                  </option>
+                ))
+              )}
+            </select>
+            <span className="hidden rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2 py-1 text-[10px] text-[#A1A1AA] sm:inline-flex">
+              {aspectShortLabel(project.aspectRatio)}
+            </span>
+            {episode ? (
+              <span className="hidden text-[11px] text-[#6E6E76] lg:inline">
+                第 {episode.episodeNumber} 集 · {stats.total} 镜 ·{' '}
+                <span className="timecode text-[#D99B38]">
+                  {formatTimecode(stats.totalDuration)}
+                </span>
+              </span>
+            ) : null}
+          </div>
+
+          <div
+            className="inline-flex rounded-lg border border-[#2A2A2F] bg-[#101012] p-0.5"
+            role="tablist"
+            aria-label="分镜视图切换"
+          >
+            {VIEWS.map((item) => {
+              const Icon = item.icon;
+              const active = view === item.value;
+              return (
+                <button
+                  key={item.value}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setView(item.value)}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium transition',
+                    active
+                      ? 'bg-[#D99B38]/15 text-[#D99B38] ring-1 ring-[#D99B38]/30 ring-inset'
+                      : 'text-[#A1A1AA] hover:text-[#EAEAE6]',
+                  )}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                  {item.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
         {episode ? (
-          <div className="flex flex-wrap items-center gap-3">
-            <div className="panel-inset flex flex-wrap items-center gap-x-4 gap-y-2 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="panel-inset flex flex-wrap items-center gap-x-3.5 gap-y-1.5 px-3 py-1.5">
               <div className="flex items-center gap-1.5">
-                <span className="text-[10px] text-slate-500">总镜头</span>
-                <span className="timecode text-sm font-bold text-white">
+                <span className="text-[10px] text-[#6E6E76]">总镜头</span>
+                <span className="timecode text-sm font-semibold text-[#EAEAE6]">
                   {stats.total}
                 </span>
               </div>
-              <div className="h-4 w-px bg-studio-border" />
+              <div className="h-4 w-px bg-[#2A2A2F]" />
               <div className="flex items-center gap-1.5">
-                <span className="text-[10px] text-slate-500">总时长</span>
-                <span className="timecode text-sm font-bold text-amber-200">
+                <span className="text-[10px] text-[#6E6E76]">总时长</span>
+                <span className="timecode text-sm font-semibold text-[#D99B38]">
                   {formatTimecode(stats.totalDuration)}
                 </span>
               </div>
-              <div className="h-4 w-px bg-studio-border" />
+              <div className="h-4 w-px bg-[#2A2A2F]" />
               <div className="flex items-center gap-1.5" title="已生成首帧的镜头数">
-                <ImageIcon className="h-3 w-3 text-amber-300" />
-                <span className="text-[10px] text-slate-500">首帧</span>
-                <span className="timecode text-xs font-bold text-amber-200">
+                <ImageIcon className="h-3 w-3 text-[#D99B38]" />
+                <span className="text-[10px] text-[#6E6E76]">首帧</span>
+                <span className="timecode text-xs font-semibold text-[#D99B38]">
                   {stats.frames}/{stats.total}
                 </span>
               </div>
+              <div className="flex items-center gap-1.5" title="已生成尾帧的镜头数">
+                <ImageIcon className="h-3 w-3 text-[#A1A1AA]" />
+                <span className="text-[10px] text-[#6E6E76]">尾帧</span>
+                <span className="timecode text-xs font-semibold text-[#A1A1AA]">
+                  {stats.endFrames}/{stats.total}
+                </span>
+              </div>
               <div className="flex items-center gap-1.5" title="已生成视频的镜头数">
-                <Video className="h-3 w-3 text-cyan-300" />
-                <span className="text-[10px] text-slate-500">视频</span>
-                <span className="timecode text-xs font-bold text-cyan-200">
+                <Video className="h-3 w-3 text-[#A1A1AA]" />
+                <span className="text-[10px] text-[#6E6E76]">视频</span>
+                <span className="timecode text-xs font-semibold text-[#EAEAE6]">
                   {stats.videos}/{stats.total}
                 </span>
               </div>
               <div className="flex items-center gap-1.5" title="已配音或无需配音的镜头数">
-                <Mic className="h-3 w-3 text-emerald-300" />
-                <span className="text-[10px] text-slate-500">配音</span>
-                <span className="timecode text-xs font-bold text-emerald-300">
+                <Mic className="h-3 w-3 text-[#4EA87E]" />
+                <span className="text-[10px] text-[#6E6E76]">配音</span>
+                <span className="timecode text-xs font-semibold text-[#4EA87E]">
                   {stats.audios}/{stats.total}
                 </span>
               </div>
               <div className="flex items-center gap-1.5">
-                <CheckCircle2 className="h-3 w-3 text-emerald-300" />
-                <span className="text-[10px] text-slate-500">已通过</span>
-                <span className="timecode text-xs font-bold text-emerald-300">
+                <CheckCircle2 className="h-3 w-3 text-[#4EA87E]" />
+                <span className="text-[10px] text-[#6E6E76]">已通过</span>
+                <span className="timecode text-xs font-semibold text-[#4EA87E]">
                   {stats.approved}/{stats.total}
                 </span>
               </div>
               <div className="flex min-w-[110px] flex-1 items-center gap-2">
-                <div className="h-1.5 min-w-[60px] flex-1 overflow-hidden rounded-full bg-black/50">
+                <div className="h-1.5 min-w-[60px] flex-1 overflow-hidden rounded-full bg-[#1C1C1F]">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-emerald-300 transition-all duration-500"
+                    className="h-full rounded-full bg-[#4EA87E] transition-all duration-500"
                     style={{ width: `${stats.approvalRate}%` }}
                   />
                 </div>
-                <span className="timecode text-[10px] font-semibold text-emerald-300">
+                <span className="timecode text-[10px] font-semibold text-[#4EA87E]">
                   {stats.approvalRate}%
                 </span>
               </div>
               {stats.unresolvedPins > 0 ? (
-                <span className="inline-flex items-center gap-1 rounded-full border border-rose-400/35 bg-rose-500/10 px-2 py-0.5 text-[10px] font-semibold text-rose-200">
+                <span className="inline-flex items-center gap-1 rounded-full border border-[#D16B7A]/35 bg-[#D16B7A]/10 px-2 py-0.5 text-[10px] font-medium text-[#DE95A0]">
                   <MessageSquare className="h-3 w-3" />
                   {stats.unresolvedPins} 条批注待解决
                 </span>
@@ -1318,12 +1569,12 @@ export default function StoryboardDesk() {
 
             <div className="ml-auto flex flex-wrap items-center gap-2">
               {filtersActive ? (
-                <span className="text-[10px] text-amber-200/80">
+                <span className="text-[10px] text-[#D99B38]">
                   筛选显示 {filteredShots.length} / {episodeShots.length}
                 </span>
               ) : null}
               <label className="flex items-center gap-1.5">
-                <span className="text-[10px] text-slate-500">状态</span>
+                <span className="text-[10px] text-[#6E6E76]">状态</span>
                 <select
                   value={statusFilter}
                   onChange={(event) =>
@@ -1342,7 +1593,7 @@ export default function StoryboardDesk() {
                 </select>
               </label>
               <label className="flex items-center gap-1.5">
-                <span className="text-[10px] text-slate-500">负责人</span>
+                <span className="text-[10px] text-[#6E6E76]">负责人</span>
                 <select
                   value={assigneeFilter}
                   onChange={(event) => setAssigneeFilter(event.target.value)}
@@ -1370,58 +1621,52 @@ export default function StoryboardDesk() {
           </div>
         ) : null}
 
-        {episode ? (
-          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/20 bg-amber-400/[0.035] px-3 py-2">
-            <span className="inline-flex items-center gap-1.5 text-[11px] font-bold text-amber-200">
-              <Sparkles className="h-3.5 w-3.5" />
-              批量生产
-            </span>
-            {([
-              { target: 'start_frame' as BatchShotTarget, label: '补齐首帧', icon: ImageIcon },
-              { target: 'video' as BatchShotTarget, label: '补齐视频', icon: Video },
-              { target: 'audio' as BatchShotTarget, label: '补齐配音', icon: Mic },
-            ]).map((item) => {
-              const Icon = item.icon;
-              const busy = batchBusy === item.target;
-              return (
-                <button
-                  key={item.target}
-                  type="button"
-                  onClick={() => void handleBatchGenerate(item.target)}
-                  disabled={batchBusy !== null || episodeShots.length === 0}
-                  className="btn btn-secondary btn-xs"
-                  title={`仅为缺失${item.label.replace('补齐', '')}的镜头批量生成`}
-                >
-                  {busy ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Icon className="h-3 w-3" />
-                  )}
-                  {busy ? '预算预览中…' : `一键${item.label}`}
-                </button>
-              );
-            })}
-            <span className="hidden text-[10px] text-slate-500 xl:inline">
-              仅处理缺失镜头，可在下方查看后台任务进度
-            </span>
-            <button
-              type="button"
-              onClick={() => setActiveTab('timeline')}
-              className="btn btn-primary btn-xs ml-auto"
-            >
-              下一步：去时间轴合成成片 (Step 4)
-              <ArrowRight className="h-3 w-3" />
-            </button>
-          </div>
+        {episode && stageMode !== 'video' ? (
+          <details className="rounded-lg border border-[#2A2A2F] bg-[#1C1C1F]/60 px-3 py-1.5">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[10px] font-medium text-[#6E6E76] transition hover:text-[#A1A1AA] [&::-webkit-details-marker]:hidden">
+              <Video className="h-3 w-3" />
+              提前出片（视频 / 配音批量生成，会消耗算力）
+              <span className="ml-auto text-[10px] text-[#6E6E76]">展开</span>
+            </summary>
+            <div className="mt-2 flex flex-wrap items-center gap-2 border-t border-[#2A2A2F] pt-2">
+              {([
+                { target: 'video' as BatchShotTarget, label: '补齐视频', icon: Video },
+                { target: 'audio' as BatchShotTarget, label: '补齐配音', icon: Mic },
+              ]).map((item) => {
+                const Icon = item.icon;
+                const busy = batchBusy === item.target;
+                return (
+                  <button
+                    key={item.target}
+                    type="button"
+                    onClick={() => void handleBatchGenerate(item.target)}
+                    disabled={batchBusy !== null || episodeShots.length === 0}
+                    className="inline-flex h-6 items-center gap-1 rounded-md border border-[#2A2A2F] bg-[#161618] px-2 text-[10px] font-medium text-[#A1A1AA] transition hover:border-[#3A3A42] hover:text-[#EAEAE6] disabled:cursor-not-allowed disabled:opacity-45"
+                    title={`仅为缺失${item.label.replace('补齐', '')}的镜头批量生成`}
+                  >
+                    {busy ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Icon className="h-3 w-3" />
+                    )}
+                    {busy ? '预算预览中…' : `批量${item.label}`}
+                  </button>
+                );
+              })}
+              <span className="text-[10px] text-[#6E6E76]">
+                仅处理缺失镜头，会先弹出 Dry-run 预算预览再确认
+              </span>
+            </div>
+          </details>
         ) : null}
 
         {activeBatchJobs.length > 0 ? (
-          <div className="space-y-2 rounded-xl border border-cyan-400/25 bg-cyan-400/[0.04] px-3 py-2">
+          <div className="space-y-2 rounded-lg border border-[#2A2A2F] bg-[#1C1C1F] px-3 py-2">
             {activeBatchJobs.map((job) => (
               <div key={job.id}>
-                <div className="flex items-center justify-between gap-2 text-[10px] text-cyan-100/90">
+                <div className="flex items-center justify-between gap-2 text-[10px] text-[#A1A1AA]">
                   <span className="flex min-w-0 items-center gap-1.5">
-                    <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[#D99B38]" />
                     <span className="truncate">
                       {job.type === 'batch_frames'
                         ? '批量首帧生成'
@@ -1433,9 +1678,9 @@ export default function StoryboardDesk() {
                   </span>
                   <span className="timecode shrink-0">{Math.round(job.progress)}%</span>
                 </div>
-                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-black/45">
+                <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[#101012]">
                   <div
-                    className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-cyan-300 transition-all duration-300"
+                    className="h-full rounded-full bg-[#D99B38] transition-all duration-300"
                     style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}
                   />
                 </div>
@@ -1445,7 +1690,7 @@ export default function StoryboardDesk() {
         ) : null}
 
         {failedBatchJobs.length > 0 ? (
-          <div className="space-y-2 rounded-xl border border-rose-400/25 bg-rose-500/[0.05] px-3 py-2">
+          <div className="space-y-2 rounded-lg border border-[#D16B7A]/30 bg-[#D16B7A]/[0.06] px-3 py-2">
             {failedBatchJobs.map((job) => {
               const failedCount = job.failedItemIds?.length ?? 0;
               const jobLabel =
@@ -1457,9 +1702,9 @@ export default function StoryboardDesk() {
               const retrying = retryingJobId === job.id;
               return (
                 <div key={job.id}>
-                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-rose-100/90">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#DE95A0]">
                     <span className="flex min-w-0 items-center gap-1.5">
-                      <AlertTriangle className="h-3 w-3 shrink-0 text-rose-300" />
+                      <AlertTriangle className="h-3 w-3 shrink-0 text-[#D16B7A]" />
                       <span className="truncate">
                         {jobLabel}：{job.stage || job.error || '部分条目失败'}
                         {` · 失败 ${failedCount} 项`}
@@ -1469,7 +1714,7 @@ export default function StoryboardDesk() {
                       type="button"
                       onClick={() => void handleRetryFailedJob(job.id)}
                       disabled={retryingJobId !== null}
-                      className="btn btn-secondary btn-xs shrink-0 !border-rose-400/40 !text-rose-100 hover:!bg-rose-500/15"
+                      className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-[#D16B7A]/40 bg-[#1C1C1F] px-2 text-[10px] font-medium text-[#DE95A0] transition hover:bg-[#D16B7A]/15 disabled:cursor-not-allowed disabled:opacity-45"
                       title="断点续跑：仅重试本批次失败的条目"
                     >
                       {retrying ? (
@@ -1480,9 +1725,9 @@ export default function StoryboardDesk() {
                       {retrying ? '提交重试中…' : `仅重试失败项 (${failedCount})`}
                     </button>
                   </div>
-                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-black/45">
+                  <div className="mt-1 h-1.5 overflow-hidden rounded-full bg-[#101012]">
                     <div
-                      className="h-full rounded-full bg-gradient-to-r from-rose-500 to-amber-400 transition-all duration-300"
+                      className="h-full rounded-full bg-[#D16B7A] transition-all duration-300"
                       style={{ width: `${Math.min(100, Math.max(0, job.progress))}%` }}
                     />
                   </div>
@@ -1492,7 +1737,6 @@ export default function StoryboardDesk() {
           </div>
         ) : null}
       </div>
-
       {/* Content */}
       <div
         className={cn(
@@ -1505,11 +1749,11 @@ export default function StoryboardDesk() {
         {!episode ? (
           <div className="flex h-full min-h-[360px] items-center justify-center">
             <div className="panel max-w-md p-8 text-center">
-              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
                 <Clapperboard className="h-6 w-6" />
               </div>
-              <h2 className="text-base font-bold text-white">当前项目还没有剧集</h2>
-              <p className="mt-1.5 text-xs leading-5 text-slate-400">
+              <h2 className="text-base font-bold text-[#EAEAE6]">当前项目还没有剧集</h2>
+              <p className="mt-1.5 text-xs leading-5 text-[#A1A1AA]">
                 先到「剧本工坊」创建剧集或使用 AI 一键拆解剧本，即可开始分镜制作。
               </p>
               <button
@@ -1524,13 +1768,13 @@ export default function StoryboardDesk() {
         ) : episodeShots.length === 0 ? (
           <div className="flex h-full min-h-[360px] items-center justify-center">
             <div className="panel max-w-lg p-8 text-center">
-              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
                 <Sparkles className="h-6 w-6" />
               </div>
-              <h2 className="text-base font-bold text-white">
+              <h2 className="text-base font-bold text-[#EAEAE6]">
                 《{episode.title}》还没有分镜镜头
               </h2>
-              <p className="mt-1.5 text-xs leading-5 text-slate-400">
+              <p className="mt-1.5 text-xs leading-5 text-[#A1A1AA]">
                 手动新增第一个镜头，或前往剧本工坊用 AI 一键拆解剧本，自动生成角色资产与分镜表。
               </p>
               <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
@@ -1547,7 +1791,7 @@ export default function StoryboardDesk() {
                   onClick={() => setActiveTab('script')}
                   className="btn btn-secondary btn-sm"
                 >
-                  <Sparkles className="h-3.5 w-3.5 text-amber-300" />
+                  <Sparkles className="h-3.5 w-3.5 text-[#D99B38]" />
                   去剧本工坊 AI 拆解
                 </button>
               </div>
@@ -1556,11 +1800,11 @@ export default function StoryboardDesk() {
         ) : filteredShots.length === 0 ? (
           <div className="flex h-full min-h-[300px] items-center justify-center">
             <div className="panel max-w-sm p-7 text-center">
-              <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-studio-border bg-black/30 text-slate-500">
+              <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-2xl border border-studio-border bg-black/30 text-[#6E6E76]">
                 <ImageIcon className="h-5 w-5" />
               </div>
-              <h2 className="text-sm font-bold text-white">没有符合筛选条件的镜头</h2>
-              <p className="mt-1 text-xs text-slate-500">
+              <h2 className="text-sm font-bold text-[#EAEAE6]">没有符合筛选条件的镜头</h2>
+              <p className="mt-1 text-xs text-[#6E6E76]">
                 试试切换状态或负责人筛选，查看全部 {episodeShots.length} 个镜头。
               </p>
               <button
@@ -1768,13 +2012,13 @@ function CreateShotModal({
         <header className="flex shrink-0 items-center justify-between gap-3 border-b border-studio-border/80 px-5 py-3.5">
           <div>
             <div className="eyebrow">New Shot · 第 {episode.episodeNumber} 集</div>
-            <h2 className="text-base font-bold text-white">新增分镜镜头</h2>
+            <h2 className="text-base font-bold text-[#EAEAE6]">新增分镜镜头</h2>
           </div>
           <button
             type="button"
             onClick={onClose}
             disabled={submitting}
-            className="rounded-lg border border-studio-border bg-studio-panel/70 p-1.5 text-slate-400 hover:text-white"
+            className="rounded-lg border border-studio-border bg-studio-panel/70 p-1.5 text-[#A1A1AA] hover:text-[#EAEAE6]"
             aria-label="关闭新增镜头弹窗"
           >
             <X className="h-4 w-4" />
@@ -1953,12 +2197,12 @@ function CreateShotModal({
           <div>
             <div className="studio-label flex items-center justify-between">
               <span>绑定 @资产（可选）</span>
-              <span className="text-[10px] font-normal text-slate-500">
+              <span className="text-[10px] font-normal text-[#6E6E76]">
                 已选 {boundAssetIds.length} 个
               </span>
             </div>
             {sortedAssets.length === 0 ? (
-              <p className="rounded-xl border border-dashed border-studio-border px-3 py-3 text-center text-[11px] text-slate-500">
+              <p className="rounded-xl border border-dashed border-studio-border px-3 py-3 text-center text-[11px] text-[#6E6E76]">
                 还没有定妆资产，稍后可在「资产定妆库」创建并回到镜头详情绑定。
               </p>
             ) : (
@@ -1973,7 +2217,7 @@ function CreateShotModal({
                       onClick={() => toggleAsset(asset.id)}
                       className={cn(
                         'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition',
-                        selected ? 'text-white' : 'text-slate-400 hover:text-slate-100',
+                        selected ? 'text-[#EAEAE6]' : 'text-[#A1A1AA] hover:text-[#EAEAE6]',
                       )}
                       style={
                         selected
@@ -1992,7 +2236,7 @@ function CreateShotModal({
                         style={{ backgroundColor: accent }}
                       />
                       @{asset.name}
-                      <span className="text-[9px] text-slate-500">
+                      <span className="text-[9px] text-[#6E6E76]">
                         {assetTypeLabel(asset.type)}
                       </span>
                     </button>
@@ -2003,7 +2247,7 @@ function CreateShotModal({
           </div>
 
           {error ? (
-            <div className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+            <div className="rounded-lg border border-[#D16B7A]/35 bg-[#D16B7A]/10 px-3 py-2 text-[11px] text-[#DE95A0]">
               {error}
             </div>
           ) : null}

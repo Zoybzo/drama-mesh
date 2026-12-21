@@ -28,6 +28,7 @@ import {
   Printer,
   RefreshCw,
   Settings2,
+  ShieldCheck,
   Table2,
   Upload,
   Video,
@@ -60,6 +61,7 @@ import {
   shotSizeLabel,
   shotStatusLabel,
 } from '../lib/ui';
+import { StageHeader } from './StageHeader';
 
 function pad2(value: number): string {
   return String(Math.max(0, value)).padStart(2, '0');
@@ -244,6 +246,8 @@ export default function TimelineStudio() {
     : null;
 
   const mp4Job = findEpisodeRenderJob(renderJobs, episode?.id, 'episode_mp4');
+  const exportCompleted = mp4Job?.status === 'completed';
+  const canExport = shots.length > 0;
   const exportRunning = Boolean(
     mp4Job && (mp4Job.status === 'queued' || mp4Job.status === 'running'),
   );
@@ -874,22 +878,35 @@ export default function TimelineStudio() {
 
   if (!bundle || !project || !episode) {
     return (
-      <div className="flex h-full items-center justify-center p-6">
-        <div className="panel max-w-md p-8 text-center">
-          <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
-            <Film className="h-6 w-6" />
+      <div className="flex h-full min-h-0 flex-col bg-[#101012]">
+        <StageHeader
+          step={7}
+          title="合成导出"
+          subtitle="多轨预演 · 单镜裁切 · FFmpeg 合成与成片交付"
+          badge={
+            <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#2A2A2F] bg-[#1C1C1F] px-2 py-0.5 text-[10px] font-medium text-[#A1A1AA]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#6E6E76]" />
+              待补齐
+            </span>
+          }
+        />
+        <div className="flex flex-1 items-center justify-center p-6">
+          <div className="panel max-w-md p-8 text-center">
+            <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
+              <Film className="h-6 w-6" />
+            </div>
+            <h2 className="text-base font-bold text-[#EAEAE6]">暂无可剪辑的剧集</h2>
+            <p className="mt-1.5 text-xs leading-5 text-[#A1A1AA]">
+              先到「剧本工坊」创建剧集并在「分镜导演台」添加镜头，即可在这里预演、剪辑并合成成片。
+            </p>
+            <button
+              type="button"
+              onClick={() => setActiveTab('script')}
+              className="btn btn-primary btn-sm mt-4"
+            >
+              前往剧本工坊
+            </button>
           </div>
-          <h2 className="text-base font-bold text-white">暂无可剪辑的剧集</h2>
-          <p className="mt-1.5 text-xs leading-5 text-slate-400">
-            先到「剧本工坊」创建剧集并在「分镜导演台」添加镜头，即可在这里预演、剪辑并合成成片。
-          </p>
-          <button
-            type="button"
-            onClick={() => setActiveTab('script')}
-            className="btn btn-primary btn-sm mt-4"
-          >
-            前往剧本工坊
-          </button>
         </div>
       </div>
     );
@@ -959,11 +976,53 @@ export default function TimelineStudio() {
   const readinessWarnings = readinessItems.filter(
     (item) => !item.ok && !item.blocking,
   ).length;
-  const canExport = shots.length > 0;
+
+  const openExportQualityGate = () => {
+    window.dispatchEvent(
+      new CustomEvent('drama:open-quality-gate', {
+        detail: { stage: 'timeline' },
+      }),
+    );
+  };
 
   return (
-    <div className="h-full overflow-y-auto">
-      <div className="mx-auto max-w-[1520px] space-y-4 px-4 py-4 lg:px-6">
+    <div className="flex h-full min-h-0 flex-col bg-[#101012]">
+      <StageHeader
+        step={7}
+        title="合成导出"
+        subtitle="多轨预演 · 单镜裁切 · FFmpeg 合成与成片交付"
+        badge={
+          exportCompleted ? (
+            <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#4EA87E]/40 bg-[#4EA87E]/10 px-2 py-0.5 text-[10px] font-medium text-[#4EA87E]">
+              <CheckCircle2 className="h-3 w-3" />
+              已导出
+            </span>
+          ) : canExport ? (
+            <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#D99B38]/35 bg-[#D99B38]/10 px-2 py-0.5 text-[10px] font-medium text-[#D99B38]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#D99B38]" />
+              可导出
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-[5px] border border-[#2A2A2F] bg-[#1C1C1F] px-2 py-0.5 text-[10px] font-medium text-[#A1A1AA]">
+              <span className="h-1.5 w-1.5 rounded-full bg-[#6E6E76]" />
+              待补齐
+            </span>
+          )
+        }
+        secondaryActions={
+          <button
+            type="button"
+            onClick={openExportQualityGate}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-[#2A2A2F] bg-[#1C1C1F] px-2.5 text-[11px] font-medium text-[#A1A1AA] transition hover:border-[#3A3A42] hover:text-[#EAEAE6]"
+            title="打开导出阶段质量门检查"
+          >
+            <ShieldCheck className="h-3 w-3" />
+            导出质检
+          </button>
+        }
+      />
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <div className="mx-auto max-w-[1520px] space-y-4 px-4 py-4 lg:px-6">
         <input
           ref={bgmInputRef}
           type="file"
@@ -975,15 +1034,15 @@ export default function TimelineStudio() {
         <section className="panel overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border/70 bg-black/25 px-4 py-2.5">
             <div className="flex items-center gap-2.5">
-              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
                 <Film className="h-4 w-4" />
               </span>
               <div>
                 <div className="eyebrow">Preview Monitor</div>
-                <div className="text-xs font-bold text-white">实时预演监视器</div>
+                <div className="text-xs font-bold text-[#EAEAE6]">实时预演监视器</div>
               </div>
             </div>
-            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-slate-400">
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[#A1A1AA]">
               <span className="rounded-md border border-studio-border bg-black/30 px-2 py-1">
                 {aspectShortLabel(project.aspectRatio)}
               </span>
@@ -1002,16 +1061,16 @@ export default function TimelineStudio() {
               </select>
               <span className="rounded-md border border-studio-border bg-black/30 px-2 py-1">
                 第 {episode.episodeNumber} 集 · {shots.length} 镜 ·{' '}
-                <span className="timecode text-amber-200/90">
+                <span className="timecode text-[#D99B38]">
                   {formatTimecode(totalDuration)}
                 </span>
               </span>
             </div>
           </div>
 
-          <div className="cinema-grid relative flex min-h-[320px] items-center justify-center overflow-hidden bg-[radial-gradient(ellipse_at_50%_0%,rgba(245,158,11,0.10),transparent_55%),linear-gradient(180deg,#06080d,#0a0d14)] px-4 py-5">
+          <div className="cinema-grid relative flex min-h-[320px] items-center justify-center overflow-hidden bg-[#0B0B0D] px-4 py-5">
             <div
-              className="relative overflow-hidden rounded-xl border border-amber-400/25 bg-black shadow-[0_0_0_1px_rgba(0,0,0,0.75),0_30px_80px_-30px_rgba(0,0,0,1)]"
+              className="relative overflow-hidden rounded-xl border border-[#D99B38]/25 bg-black shadow-[0_0_0_1px_rgba(0,0,0,0.75),0_30px_80px_-30px_rgba(0,0,0,1)]"
               style={screenStyle}
             >
               {currentShot ? (
@@ -1034,20 +1093,20 @@ export default function TimelineStudio() {
                     className="h-full w-full object-cover"
                   />
                 ) : (
-                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[radial-gradient(circle_at_50%_30%,rgba(245,158,11,0.16),transparent_60%),linear-gradient(160deg,#090c13,#151a28)] px-4 text-center text-slate-600">
+                  <div className="flex h-full w-full flex-col items-center justify-center gap-2 bg-[#101012] px-4 text-center text-[#6E6E76]">
                     <Clapperboard className="h-8 w-8 opacity-55" />
                     <span className="text-[10px] tracking-[0.22em] uppercase">
                       No Frame
                     </span>
-                    <span className="line-clamp-2 max-w-[85%] text-[10px] leading-4 text-slate-500">
+                    <span className="line-clamp-2 max-w-[85%] text-[10px] leading-4 text-[#6E6E76]">
                       {currentShot.visualPrompt || currentShot.title}
                     </span>
                   </div>
                 )
               ) : (
-                <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-slate-600">
+                <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-[#6E6E76]">
                   <Film className="h-8 w-8 opacity-50" />
-                  <span className="text-[11px] text-slate-500">
+                  <span className="text-[11px] text-[#6E6E76]">
                     本集暂无镜头可预演
                   </span>
                 </div>
@@ -1058,22 +1117,22 @@ export default function TimelineStudio() {
                   {/* Top HUD: flex row keeps shot info and status pill from ever overlapping */}
                   <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/30 to-transparent px-2.5 py-2">
                     <div className="flex min-w-0 flex-1 items-center gap-1.5">
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-400/35 bg-black/65 px-2 py-1 backdrop-blur-sm">
-                        <span className="timecode text-[10px] font-bold whitespace-nowrap text-amber-200">
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#D99B38]/35 bg-black/65 px-2 py-1 backdrop-blur-sm">
+                        <span className="timecode text-[10px] font-bold whitespace-nowrap text-[#D99B38]">
                           SHOT #{pad2(currentIndex + 1)}
                         </span>
                       </span>
-                      <span className="min-w-0 truncate rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[10px] font-medium text-slate-200 backdrop-blur-sm">
+                      <span className="min-w-0 truncate rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[10px] font-medium text-[#EAEAE6] backdrop-blur-sm">
                         {shotSizeLabel(currentShot.shotSize)}
                       </span>
                     </div>
                     {isPlaying ? (
-                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-rose-400/40 bg-black/65 px-2 py-1 text-[9px] font-bold tracking-wider whitespace-nowrap text-rose-300 backdrop-blur-sm">
-                        <span className="live-dot bg-rose-400" />
+                      <span className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#D16B7A]/40 bg-black/65 px-2 py-1 text-[9px] font-bold tracking-wider whitespace-nowrap text-[#D16B7A] backdrop-blur-sm">
+                        <span className="live-dot bg-[#D16B7A]" />
                         PLAYING
                       </span>
                     ) : (
-                      <span className="shrink-0 rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[9px] font-semibold whitespace-nowrap text-slate-400 backdrop-blur-sm">
+                      <span className="shrink-0 rounded-md border border-white/10 bg-black/65 px-2 py-1 text-[9px] font-semibold whitespace-nowrap text-[#A1A1AA] backdrop-blur-sm">
                         PAUSED
                       </span>
                     )}
@@ -1085,15 +1144,15 @@ export default function TimelineStudio() {
                       <div className="flex justify-center">
                         <div className="line-clamp-3 max-w-full rounded-lg border border-white/10 bg-black/70 px-2.5 py-1.5 text-center backdrop-blur-sm">
                           {speakerName ? (
-                            <span className="mr-1 text-[10px] font-bold text-amber-300">
+                            <span className="mr-1 text-[10px] font-bold text-[#D99B38]">
                               {speakerName}：
                             </span>
                           ) : null}
-                          <span className="text-[12px] leading-5 font-semibold break-words text-white">
+                          <span className="text-[12px] leading-5 font-semibold break-words text-[#EAEAE6]">
                             {currentShot.dialogue}
                           </span>
                           {currentShot.emotion ? (
-                            <span className="ml-1.5 text-[9px] text-slate-400">
+                            <span className="ml-1.5 text-[9px] text-[#A1A1AA]">
                               （{currentShot.emotion}）
                             </span>
                           ) : null}
@@ -1101,10 +1160,10 @@ export default function TimelineStudio() {
                       </div>
                     ) : null}
                     <div className="flex items-center justify-between gap-2">
-                      <span className="min-w-0 flex-1 truncate text-[10px] text-slate-300/90">
+                      <span className="min-w-0 flex-1 truncate text-[10px] text-[#A1A1AA]/90">
                         {currentShot.title}
                       </span>
-                      <span className="timecode shrink-0 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap tabular-nums text-slate-200">
+                      <span className="timecode shrink-0 rounded bg-black/60 px-1.5 py-0.5 text-[10px] font-semibold whitespace-nowrap tabular-nums text-[#EAEAE6]">
                         <PlayheadTimecode /> / {formatTimecode(totalDuration)}
                       </span>
                     </div>
@@ -1179,9 +1238,9 @@ export default function TimelineStudio() {
                 title={videoMuted ? '开启视频原声' : '静音视频原声'}
               >
                 {videoMuted ? (
-                  <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+                  <VolumeX className="h-3.5 w-3.5 text-[#A1A1AA]" />
                 ) : (
-                  <Volume2 className="h-3.5 w-3.5 text-emerald-300" />
+                  <Volume2 className="h-3.5 w-3.5 text-[#4EA87E]" />
                 )}
                 <span className="hidden sm:inline">
                   原声{videoMuted ? '关' : '开'}
@@ -1191,7 +1250,7 @@ export default function TimelineStudio() {
                 <button
                   type="button"
                   onClick={() => setVideoMuted(true)}
-                  className="hidden rounded-md border border-amber-400/35 bg-amber-400/10 px-2 py-1 text-[10px] text-amber-200 hover:border-amber-300/60 md:inline-flex"
+                  className="hidden rounded-md border border-[#D99B38]/35 bg-[#D99B38]/10 px-2 py-1 text-[10px] text-[#D99B38] hover:border-[#D99B38]/60 md:inline-flex"
                   title="当前镜头已有独立配音，静音视频原声可避免串音"
                 >
                   已有独立配音 · 建议静音原声
@@ -1200,19 +1259,19 @@ export default function TimelineStudio() {
             </div>
 
             <div className="flex min-w-[220px] flex-1 items-center justify-center gap-3">
-              <PlayheadTimecode className="timecode text-sm font-bold text-amber-200" />
+              <PlayheadTimecode className="timecode text-sm font-bold text-[#D99B38]" />
               <TimelineProgressSlider
                 totalDuration={totalDuration}
                 isPlaying={isPlaying}
                 onSeek={seekTo}
                 onPause={() => setIsPlaying(false)}
               />
-              <span className="timecode text-xs text-slate-500">
+              <span className="timecode text-xs text-[#6E6E76]">
                 {formatTimecode(totalDuration)}
               </span>
             </div>
 
-            <div className="flex items-center gap-2 text-[10px] text-slate-500">
+            <div className="flex items-center gap-2 text-[10px] text-[#6E6E76]">
               {currentShot ? (
                 <span
                   className={cn(
@@ -1241,19 +1300,19 @@ export default function TimelineStudio() {
           <section className="panel overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border/70 bg-black/20 px-4 py-2.5">
               <div className="flex items-center gap-2.5">
-                <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-cyan-400/25 bg-cyan-400/10 text-cyan-300">
+                <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-[#4EA87E]/25 bg-[#4EA87E]/10 text-[#4EA87E]">
                   <Clapperboard className="h-4 w-4" />
                 </span>
                 <div>
                   <div className="eyebrow">Non-Linear Editor</div>
-                  <div className="text-xs font-bold text-white">
+                  <div className="text-xs font-bold text-[#EAEAE6]">
                     多轨非线性时间轴 NLE
                   </div>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-2 text-[10px] text-slate-500">
+              <div className="flex flex-wrap items-center gap-2 text-[10px] text-[#6E6E76]">
                 <span>点击 / 拖拽红色播放头定位</span>
-                <span className="text-slate-700">·</span>
+                <span className="text-[#6E6E76]">·</span>
                 <span>点击 V1 片段定位并微调时长</span>
               </div>
             </div>
@@ -1264,25 +1323,25 @@ export default function TimelineStudio() {
                 <div className="h-7 border-b border-studio-border/70" />
                 <TrackLabel
                   className="h-[92px]"
-                  icon={<Film className="h-3.5 w-3.5 text-amber-300" />}
+                  icon={<Film className="h-3.5 w-3.5 text-[#D99B38]" />}
                   title="V1 视频/分镜"
                   subtitle={`${shots.length} 个镜头`}
                 />
                 <TrackLabel
                   className="h-[68px]"
-                  icon={<Mic className="h-3.5 w-3.5 text-emerald-300" />}
+                  icon={<Mic className="h-3.5 w-3.5 text-[#4EA87E]" />}
                   title="A1 角色配音"
                   subtitle={`${audioCount} 段配音`}
                 />
                 <TrackLabel
                   className="h-[56px]"
-                  icon={<Volume2 className="h-3.5 w-3.5 text-violet-300" />}
+                  icon={<Volume2 className="h-3.5 w-3.5 text-[#D99B38]" />}
                   title="A2 氛围音乐"
                   subtitle={`音量 ${Math.round(bgmVolume * 100)}%`}
                 />
                 <TrackLabel
                   className="h-[52px]"
-                  icon={<FileText className="h-3.5 w-3.5 text-cyan-300" />}
+                  icon={<FileText className="h-3.5 w-3.5 text-[#4EA87E]" />}
                   title="T1 字幕轨"
                   subtitle={`${dialogueCount} 段字幕`}
                 />
@@ -1315,10 +1374,10 @@ export default function TimelineStudio() {
                           className="pointer-events-none absolute top-0 bottom-0"
                           style={{ left: `${left}%` }}
                         >
-                          <div className="h-2 w-px bg-slate-600/75" />
+                          <div className="h-2 w-px bg-[#3A3A42]" />
                           <span
                             className={cn(
-                              'timecode absolute top-2 text-[9px] whitespace-nowrap text-slate-500',
+                              'timecode absolute top-2 text-[9px] whitespace-nowrap text-[#6E6E76]',
                               isLast && left > 60 ? 'right-1' : 'left-1',
                             )}
                           >
@@ -1328,7 +1387,7 @@ export default function TimelineStudio() {
                       );
                     })}
                     {ticks.length === 0 ? (
-                      <span className="absolute top-1.5 left-2 text-[9px] text-slate-600">
+                      <span className="absolute top-1.5 left-2 text-[9px] text-[#6E6E76]">
                         00:00
                       </span>
                     ) : null}
@@ -1380,8 +1439,8 @@ export default function TimelineStudio() {
                           className={cn(
                             'group absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border text-left transition',
                             active
-                              ? 'z-20 border-amber-400/80 shadow-[0_0_0_1px_rgba(245,158,11,0.28),0_10px_26px_-12px_rgba(245,158,11,0.55)]'
-                              : 'border-studio-border hover:border-amber-400/50',
+                              ? 'z-20 border-[#D99B38]/80 shadow-[0_0_0_1px_rgba(217,155,56,0.22)]'
+                              : 'border-studio-border hover:border-[#D99B38]/50',
                           )}
                           style={{
                             left: `${left}%`,
@@ -1404,7 +1463,7 @@ export default function TimelineStudio() {
                               className="absolute inset-0 h-full w-full object-cover opacity-70 transition group-hover:opacity-90"
                             />
                           ) : (
-                            <div className="absolute inset-0 bg-[linear-gradient(150deg,rgba(245,158,11,0.10),rgba(17,21,32,0.9))]" />
+                            <div className="absolute inset-0 bg-[#1C1C1F]" />
                           )}
                           <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/25 to-black/25" />
                           <div
@@ -1415,7 +1474,7 @@ export default function TimelineStudio() {
                           />
                           <div className="relative flex h-full flex-col justify-between p-1.5">
                             <div className="flex items-center justify-between gap-1">
-                              <span className="timecode text-[9px] font-bold text-amber-200">
+                              <span className="timecode text-[9px] font-bold text-[#D99B38]">
                                 #{pad2(index + 1)}
                               </span>
                               {lockColor ? (
@@ -1426,10 +1485,10 @@ export default function TimelineStudio() {
                               ) : null}
                             </div>
                             <div className="min-w-0">
-                              <div className="truncate text-[10px] leading-3 font-semibold text-white">
+                              <div className="truncate text-[10px] leading-3 font-semibold text-[#EAEAE6]">
                                 {shot.title}
                               </div>
-                              <div className="mt-0.5 flex items-center gap-1 text-[8px] text-slate-300">
+                              <div className="mt-0.5 flex items-center gap-1 text-[8px] text-[#A1A1AA]">
                                 <span className="timecode shrink-0">
                                   {formatShortDuration(shotEffectiveDuration(shot))}
                                 </span>
@@ -1443,7 +1502,7 @@ export default function TimelineStudio() {
                       );
                     })}
                     {shots.length === 0 ? (
-                      <div className="flex h-full w-full items-center justify-center text-[10px] text-slate-600">
+                      <div className="flex h-full w-full items-center justify-center text-[10px] text-[#6E6E76]">
                         暂无镜头片段 · 请先在分镜导演台添加镜头
                       </div>
                     ) : null}
@@ -1478,7 +1537,7 @@ export default function TimelineStudio() {
                             event.stopPropagation();
                             handleClipClick(start);
                           }}
-                          className="group absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-emerald-400/35 bg-emerald-500/[0.08] text-left transition hover:border-emerald-300/70"
+                          className="group absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-[#4EA87E]/35 bg-[#4EA87E]/[0.08] text-left transition hover:border-[#4EA87E]/70"
                           style={{ left: `${left}%`, width: `${width}%` }}
                           title={`配音 · ${speaker}：${shot.dialogue || shot.title}`}
                         >
@@ -1486,17 +1545,17 @@ export default function TimelineStudio() {
                             {bars.map((height, barIndex) => (
                               <span
                                 key={barIndex}
-                                className="min-w-[1px] flex-1 rounded-full bg-emerald-400"
+                                className="min-w-[1px] flex-1 rounded-full bg-[#4EA87E]"
                                 style={{ height: `${height}%` }}
                               />
                             ))}
                           </div>
                           <div className="relative flex h-full flex-col justify-center px-2">
-                            <span className="inline-flex items-center gap-1 text-[9px] font-semibold text-emerald-200">
+                            <span className="inline-flex items-center gap-1 text-[9px] font-semibold text-[#4EA87E]">
                               <Mic className="h-2.5 w-2.5 shrink-0" />
                               <span className="truncate">{speaker}</span>
                             </span>
-                            <span className="truncate text-[9px] text-slate-200">
+                            <span className="truncate text-[9px] text-[#EAEAE6]">
                               {shot.dialogue || '（无台词）'}
                             </span>
                           </div>
@@ -1504,7 +1563,7 @@ export default function TimelineStudio() {
                       );
                     })}
                     {audioCount === 0 ? (
-                      <div className="flex h-full w-full items-center justify-center text-[10px] text-slate-600">
+                      <div className="flex h-full w-full items-center justify-center text-[10px] text-[#6E6E76]">
                         尚未生成角色配音 · 可在镜头详情抽屉中一键生成
                       </div>
                     ) : null}
@@ -1518,10 +1577,10 @@ export default function TimelineStudio() {
                     onPointerUp={handleScrubUp}
                     onPointerCancel={handleScrubUp}
                   >
-                    <div className="absolute inset-x-0 top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-violet-400/30 bg-[linear-gradient(90deg,rgba(139,92,246,0.16),rgba(99,102,241,0.09))]">
+                    <div className="absolute inset-x-0 top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-[#D99B38]/30 bg-[#D99B38]/[0.06]">
                       {episode.bgmUrl ? (
                         <div className="relative flex h-full items-center justify-between gap-2 px-2.5">
-                          <span className="inline-flex min-w-0 items-center gap-1.5 text-[10px] font-semibold text-violet-200">
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-[10px] font-semibold text-[#D99B38]">
                             <Music className="h-3 w-3 shrink-0" />
                             <span className="truncate">
                               {episode.bgmName || '本集 BGM 音频'}
@@ -1559,14 +1618,14 @@ export default function TimelineStudio() {
                               className="studio-range w-20"
                               aria-label="A2 氛围音乐音量"
                             />
-                            <span className="timecode w-8 text-right text-[9px] text-violet-200">
+                            <span className="timecode w-8 text-right text-[9px] text-[#D99B38]">
                               {Math.round(bgmVolume * 100)}%
                             </span>
                             <button
                               type="button"
                               onClick={() => bgmInputRef.current?.click()}
                               disabled={uploadingBgm}
-                              className="rounded-md border border-violet-400/35 bg-black/30 p-1 text-violet-200 transition hover:border-violet-300/70"
+                              className="rounded-md border border-[#D99B38]/35 bg-black/30 p-1 text-[#D99B38] transition hover:border-[#D99B38]/70"
                               title="更换 BGM 音频"
                               aria-label="更换 BGM 音频"
                             >
@@ -1580,7 +1639,7 @@ export default function TimelineStudio() {
                               type="button"
                               onClick={() => void handleBgmClear()}
                               disabled={uploadingBgm}
-                              className="rounded-md border border-rose-400/30 bg-black/30 p-1 text-rose-200 transition hover:border-rose-300/70"
+                              className="rounded-md border border-[#D16B7A]/30 bg-black/30 p-1 text-[#DE95A0] transition hover:border-[#D16B7A]/70"
                               title="清除 BGM 音频"
                               aria-label="清除 BGM 音频"
                             >
@@ -1590,8 +1649,8 @@ export default function TimelineStudio() {
                         </div>
                       ) : (
                         <div className="flex h-full items-center justify-between gap-2 px-2.5">
-                          <span className="inline-flex min-w-0 items-center gap-1.5 text-[10px] text-slate-400">
-                            <Music className="h-3 w-3 shrink-0 text-violet-300" />
+                          <span className="inline-flex min-w-0 items-center gap-1.5 text-[10px] text-[#A1A1AA]">
+                            <Music className="h-3 w-3 shrink-0 text-[#D99B38]" />
                             <span className="truncate">
                               尚未上传本集 BGM 音频（MP3 / WAV / M4A）
                             </span>
@@ -1605,7 +1664,7 @@ export default function TimelineStudio() {
                             {uploadingBgm ? (
                               <Loader2 className="h-3 w-3 animate-spin" />
                             ) : (
-                              <Upload className="h-3 w-3 text-violet-300" />
+                              <Upload className="h-3 w-3 text-[#D99B38]" />
                             )}
                             上传 BGM
                           </button>
@@ -1642,15 +1701,15 @@ export default function TimelineStudio() {
                             event.stopPropagation();
                             handleClipClick(start);
                           }}
-                          className="group absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-cyan-400/30 bg-cyan-400/[0.07] px-2 text-left transition hover:border-cyan-300/60"
+                          className="group absolute top-1.5 bottom-1.5 overflow-hidden rounded-lg border border-[#4EA87E]/30 bg-[#4EA87E]/[0.07] px-2 text-left transition hover:border-[#4EA87E]/60"
                           style={{ left: `${left}%`, width: `${width}%` }}
                           title={`${speaker ? `${speaker}：` : ''}${shot.dialogue}`}
                         >
-                          <span className="block truncate text-[9px] leading-4 font-semibold text-cyan-100">
+                          <span className="block truncate text-[9px] leading-4 font-semibold text-[#4EA87E]">
                             {speaker ? `${speaker}：` : ''}
                             {shot.dialogue}
                           </span>
-                          <span className="timecode block text-[8px] text-cyan-300/65">
+                          <span className="timecode block text-[8px] text-[#4EA87E]/65">
                             {formatTimecode(start)} →{' '}
                             {formatTimecode(start + shotEffectiveDuration(shot))}
                           </span>
@@ -1658,7 +1717,7 @@ export default function TimelineStudio() {
                       );
                     })}
                     {dialogueCount === 0 ? (
-                      <div className="flex h-full w-full items-center justify-center text-[10px] text-slate-600">
+                      <div className="flex h-full w-full items-center justify-center text-[10px] text-[#6E6E76]">
                         本集暂无对白字幕片段
                       </div>
                     ) : null}
@@ -1681,9 +1740,9 @@ export default function TimelineStudio() {
             <div className="flex items-center justify-between gap-2">
               <div>
                 <div className="eyebrow">Clip Adjust</div>
-                <h3 className="text-sm font-bold text-white">当前镜头微调</h3>
+                <h3 className="text-sm font-bold text-[#EAEAE6]">当前镜头微调</h3>
               </div>
-              <span className="timecode rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] text-amber-200">
+              <span className="timecode rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] text-[#D99B38]">
                 #{currentShot ? pad2(currentIndex + 1) : '--'}
               </span>
             </div>
@@ -1691,7 +1750,7 @@ export default function TimelineStudio() {
             {currentShot ? (
               <>
                 <div className="rounded-xl border border-studio-border-soft bg-black/25 p-2.5">
-                  <div className="line-clamp-1 text-xs font-bold text-slate-100">
+                  <div className="line-clamp-1 text-xs font-bold text-[#EAEAE6]">
                     {currentShot.title}
                   </div>
                   <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
@@ -1709,20 +1768,20 @@ export default function TimelineStudio() {
                       />
                       {shotStatusLabel(currentShot.status)}
                     </span>
-                    <span className="text-[10px] text-slate-500">
+                    <span className="text-[10px] text-[#6E6E76]">
                       {shotSizeLabel(currentShot.shotSize)} ·{' '}
                       {cameraMoveLabel(currentShot.cameraMove)}
                     </span>
                   </div>
-                  <div className="timecode mt-2 flex items-center justify-between text-[10px] text-slate-400">
+                  <div className="timecode mt-2 flex items-center justify-between text-[10px] text-[#A1A1AA]">
                     <span>{formatTimecode(currentStart)}</span>
-                    <span className="text-slate-600">→</span>
+                    <span className="text-[#6E6E76]">→</span>
                     <span>
                       {formatTimecode(currentStart + shotEffectiveDuration(currentShot))}
                     </span>
                   </div>
                   {currentShot.dialogue ? (
-                    <div className="mt-2 line-clamp-2 border-t border-studio-border-soft pt-2 text-[10px] leading-4 text-slate-400">
+                    <div className="mt-2 line-clamp-2 border-t border-studio-border-soft pt-2 text-[10px] leading-4 text-[#A1A1AA]">
                       “{currentShot.dialogue}”
                     </div>
                   ) : null}
@@ -1749,7 +1808,7 @@ export default function TimelineStudio() {
                       </span>
                     </div>
                     <div className="mt-1.5 flex items-center justify-between gap-2">
-                      <span className="text-[9px] text-slate-400">
+                      <span className="text-[9px] text-[#A1A1AA]">
                         时长微调已被软锁保护
                       </span>
                       {identity.role === 'director' ? (
@@ -1758,11 +1817,11 @@ export default function TimelineStudio() {
                           onClick={handleTakeover}
                           className="btn btn-secondary btn-xs"
                         >
-                          <LockOpen className="h-3 w-3 text-amber-300" />
+                          <LockOpen className="h-3 w-3 text-[#D99B38]" />
                           强制接管
                         </button>
                       ) : (
-                        <span className="text-[9px] text-slate-500">
+                        <span className="text-[9px] text-[#6E6E76]">
                           仅导演可接管
                         </span>
                       )}
@@ -1852,13 +1911,13 @@ export default function TimelineStudio() {
                     <span className="studio-label !mb-0 !text-[10px]">
                       视频入点 / 出点裁切（秒）
                     </span>
-                    <span className="text-[9px] text-slate-500">
+                    <span className="text-[9px] text-[#6E6E76]">
                       留空 = 不裁切
                     </span>
                   </div>
                   <div className="mt-1.5 grid grid-cols-2 gap-1.5">
                     <label className="block">
-                      <span className="mb-1 block text-[9px] text-slate-500">
+                      <span className="mb-1 block text-[9px] text-[#6E6E76]">
                         入点 trimStartSec
                       </span>
                       <input
@@ -1877,7 +1936,7 @@ export default function TimelineStudio() {
                       />
                     </label>
                     <label className="block">
-                      <span className="mb-1 block text-[9px] text-slate-500">
+                      <span className="mb-1 block text-[9px] text-[#6E6E76]">
                         出点 trimEndSec
                       </span>
                       <input
@@ -1894,7 +1953,7 @@ export default function TimelineStudio() {
                       />
                     </label>
                   </div>
-                  <p className="mt-1.5 text-[9px] leading-4 text-slate-500">
+                  <p className="mt-1.5 text-[9px] leading-4 text-[#6E6E76]">
                     裁切将随镜头保存，并在 FFmpeg 成片合成时生效；出点需大于入点。
                   </p>
                   <button
@@ -1931,7 +1990,7 @@ export default function TimelineStudio() {
                     <span className="studio-label !mb-0 !text-[10px]">
                       A2 氛围音乐音量
                     </span>
-                    <span className="timecode text-[10px] text-violet-200">
+                    <span className="timecode text-[10px] text-[#D99B38]">
                       {Math.round(bgmVolume * 100)}%
                     </span>
                   </div>
@@ -1962,7 +2021,7 @@ export default function TimelineStudio() {
                   />
                   {episode.bgmUrl ? (
                     <div className="mt-2 flex items-center justify-between gap-2">
-                      <span className="truncate text-[10px] text-slate-400">
+                      <span className="truncate text-[10px] text-[#A1A1AA]">
                         {episode.bgmName || '已挂载 BGM 音频'}
                       </span>
                       <div className="flex shrink-0 items-center gap-1">
@@ -1996,7 +2055,7 @@ export default function TimelineStudio() {
                       {uploadingBgm ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
                       ) : (
-                        <Upload className="h-3 w-3 text-violet-300" />
+                        <Upload className="h-3 w-3 text-[#D99B38]" />
                       )}
                       上传本集 BGM 音频
                     </button>
@@ -2004,7 +2063,7 @@ export default function TimelineStudio() {
                 </div>
               </>
             ) : (
-              <p className="rounded-xl border border-dashed border-studio-border px-3 py-5 text-center text-[11px] leading-5 text-slate-500">
+              <p className="rounded-xl border border-dashed border-studio-border px-3 py-5 text-center text-[11px] leading-5 text-[#6E6E76]">
                 本集还没有镜头可微调，请先在分镜导演台新增镜头。
               </p>
             )}
@@ -2015,12 +2074,12 @@ export default function TimelineStudio() {
         <section className="panel overflow-hidden">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border/70 bg-black/20 px-4 py-3">
             <div className="flex items-center gap-2.5">
-              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
+              <span className="flex h-8 w-8 items-center justify-center rounded-xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
                 <Download className="h-4 w-4" />
               </span>
               <div>
                 <div className="eyebrow">Export & Delivery</div>
-                <h2 className="text-sm font-bold text-white">
+                <h2 className="text-sm font-bold text-[#EAEAE6]">
                   成片合成与交付导出
                 </h2>
               </div>
@@ -2106,18 +2165,18 @@ export default function TimelineStudio() {
               {/* Pre-export readiness checklist */}
               <div className="rounded-xl border border-studio-border-soft bg-black/25 p-3.5">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-white">
-                    <ListChecks className="h-4 w-4 text-cyan-300" />
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#EAEAE6]">
+                    <ListChecks className="h-4 w-4 text-[#4EA87E]" />
                     成片就绪检查清单
                   </div>
                   <span
                     className={cn(
                       'rounded-full border px-2 py-0.5 text-[10px] font-semibold',
                       !canExport
-                        ? 'border-rose-400/35 bg-rose-500/10 text-rose-200'
+                        ? 'border-[#D16B7A]/35 bg-[#D16B7A]/10 text-[#DE95A0]'
                         : readinessWarnings > 0
-                          ? 'border-amber-400/35 bg-amber-400/10 text-amber-200'
-                          : 'border-emerald-400/35 bg-emerald-400/10 text-emerald-200',
+                          ? 'border-[#D99B38]/35 bg-[#D99B38]/10 text-[#D99B38]'
+                          : 'border-[#4EA87E]/35 bg-[#4EA87E]/10 text-[#4EA87E]',
                     )}
                   >
                     {!canExport
@@ -2131,12 +2190,12 @@ export default function TimelineStudio() {
                   {readinessItems.map((item) => (
                     <li key={item.label} className="flex items-start gap-2">
                       {item.ok ? (
-                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-300" />
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#4EA87E]" />
                       ) : (
                         <AlertTriangle
                           className={cn(
                             'mt-0.5 h-3.5 w-3.5 shrink-0',
-                            item.blocking ? 'text-rose-300' : 'text-amber-300',
+                            item.blocking ? 'text-[#D16B7A]' : 'text-[#D99B38]',
                           )}
                         />
                       )}
@@ -2145,15 +2204,15 @@ export default function TimelineStudio() {
                           className={cn(
                             'text-[11px] font-semibold',
                             item.ok
-                              ? 'text-slate-200'
+                              ? 'text-[#EAEAE6]'
                               : item.blocking
-                                ? 'text-rose-200'
-                                : 'text-amber-200',
+                                ? 'text-[#DE95A0]'
+                                : 'text-[#D99B38]',
                           )}
                         >
                           {item.label}
                         </div>
-                        <div className="text-[10px] leading-4 text-slate-500">
+                        <div className="text-[10px] leading-4 text-[#6E6E76]">
                           {item.detail}
                         </div>
                       </div>
@@ -2164,8 +2223,8 @@ export default function TimelineStudio() {
 
               {/* Export parameter controls */}
               <div className="rounded-xl border border-studio-border-soft bg-black/25 p-3.5">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-white">
-                  <Settings2 className="h-4 w-4 text-amber-300" />
+                <div className="flex items-center gap-1.5 text-xs font-bold text-[#EAEAE6]">
+                  <Settings2 className="h-4 w-4 text-[#D99B38]" />
                   导出参数配置
                 </div>
                 <div className="mt-3 grid gap-3 sm:grid-cols-2">
@@ -2233,15 +2292,15 @@ export default function TimelineStudio() {
                       }))
                     }
                     aria-pressed={exportOptions.burnSubtitles}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-slate-200 transition hover:border-amber-400/40"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-[#EAEAE6] transition hover:border-[#D99B38]/40"
                   >
                     <span>烧录中文字幕</span>
                     <span
                       className={cn(
                         'rounded-full px-1.5 py-0.5 text-[9px] font-semibold',
                         exportOptions.burnSubtitles
-                          ? 'bg-emerald-400/15 text-emerald-200'
-                          : 'bg-slate-700/60 text-slate-400',
+                          ? 'bg-[#4EA87E]/15 text-[#4EA87E]'
+                          : 'bg-[#2A2A2F] text-[#A1A1AA]',
                       )}
                     >
                       {exportOptions.burnSubtitles ? '开启' : '关闭'}
@@ -2256,15 +2315,15 @@ export default function TimelineStudio() {
                       }))
                     }
                     aria-pressed={exportOptions.includeBgm}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-slate-200 transition hover:border-amber-400/40"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-[#EAEAE6] transition hover:border-[#D99B38]/40"
                   >
                     <span>混入 BGM 氛围音乐</span>
                     <span
                       className={cn(
                         'rounded-full px-1.5 py-0.5 text-[9px] font-semibold',
                         exportOptions.includeBgm
-                          ? 'bg-emerald-400/15 text-emerald-200'
-                          : 'bg-slate-700/60 text-slate-400',
+                          ? 'bg-[#4EA87E]/15 text-[#4EA87E]'
+                          : 'bg-[#2A2A2F] text-[#A1A1AA]',
                       )}
                     >
                       {exportOptions.includeBgm ? '开启' : '关闭'}
@@ -2280,15 +2339,15 @@ export default function TimelineStudio() {
                       }))
                     }
                     aria-pressed={exportOptions.bgmDucking}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-slate-200 transition enabled:hover:border-amber-400/40 disabled:opacity-40"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-[#EAEAE6] transition enabled:hover:border-[#D99B38]/40 disabled:opacity-40"
                   >
                     <span>人声闪避（BGM 自动压低）</span>
                     <span
                       className={cn(
                         'rounded-full px-1.5 py-0.5 text-[9px] font-semibold',
                         exportOptions.bgmDucking && exportOptions.includeBgm
-                          ? 'bg-emerald-400/15 text-emerald-200'
-                          : 'bg-slate-700/60 text-slate-400',
+                          ? 'bg-[#4EA87E]/15 text-[#4EA87E]'
+                          : 'bg-[#2A2A2F] text-[#A1A1AA]',
                       )}
                     >
                       {exportOptions.bgmDucking ? '开启' : '关闭'}
@@ -2303,25 +2362,25 @@ export default function TimelineStudio() {
                       }))
                     }
                     aria-pressed={exportOptions.normalizeLoudness}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-slate-200 transition hover:border-amber-400/40 sm:col-span-2"
+                    className="flex items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2 text-left text-[11px] text-[#EAEAE6] transition hover:border-[#D99B38]/40 sm:col-span-2"
                   >
                     <span className="flex items-center gap-1.5">
-                      <Volume2 className="h-3.5 w-3.5 text-cyan-300" />
+                      <Volume2 className="h-3.5 w-3.5 text-[#4EA87E]" />
                       播音级响度统一 (-16 LUFS)
                     </span>
                     <span
                       className={cn(
                         'rounded-full px-1.5 py-0.5 text-[9px] font-semibold',
                         exportOptions.normalizeLoudness
-                          ? 'bg-emerald-400/15 text-emerald-200'
-                          : 'bg-slate-700/60 text-slate-400',
+                          ? 'bg-[#4EA87E]/15 text-[#4EA87E]'
+                          : 'bg-[#2A2A2F] text-[#A1A1AA]',
                       )}
                     >
                       {exportOptions.normalizeLoudness ? '开启' : '关闭'}
                     </span>
                   </button>
                   <div className="rounded-lg border border-studio-border-soft bg-black/20 px-2.5 py-2">
-                    <div className="text-[10px] text-slate-400">
+                    <div className="text-[10px] text-[#A1A1AA]">
                       配音超长处理
                     </div>
                     <div className="mt-1.5 grid grid-cols-2 gap-1">
@@ -2344,8 +2403,8 @@ export default function TimelineStudio() {
                           className={cn(
                             'rounded-md border px-1.5 py-1 text-[10px] font-semibold transition',
                             exportOptions.audioOverflow === value
-                              ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
-                              : 'border-studio-border-soft bg-black/30 text-slate-400 hover:text-slate-200',
+                              ? 'border-[#D99B38]/50 bg-[#D99B38]/15 text-[#D99B38]'
+                              : 'border-studio-border-soft bg-black/30 text-[#A1A1AA] hover:text-[#EAEAE6]',
                           )}
                         >
                           {label}
@@ -2354,7 +2413,7 @@ export default function TimelineStudio() {
                     </div>
                   </div>
                 </div>
-                <p className="mt-2.5 text-[10px] leading-4 text-slate-500">
+                <p className="mt-2.5 text-[10px] leading-4 text-[#6E6E76]">
                   当前将按 {exportOptions.resolution} · {exportOptions.fps}fps 输出
                   MP4，以上参数会随导出任务提交至服务端 FFmpeg。
                 </p>
@@ -2362,7 +2421,7 @@ export default function TimelineStudio() {
             </div>
 
             {exportError ? (
-              <div className="flex items-center gap-2 rounded-xl border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-[11px] text-rose-200">
+              <div className="flex items-center gap-2 rounded-xl border border-[#D16B7A]/35 bg-[#D16B7A]/10 px-3 py-2 text-[11px] text-[#DE95A0]">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
                 {exportError}
               </div>
@@ -2373,13 +2432,13 @@ export default function TimelineStudio() {
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex min-w-0 flex-wrap items-center gap-2">
                     {mp4Job.status === 'completed' ? (
-                      <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
+                      <CheckCircle2 className="h-4 w-4 shrink-0 text-[#4EA87E]" />
                     ) : mp4Job.status === 'failed' ? (
-                      <AlertTriangle className="h-4 w-4 shrink-0 text-rose-300" />
+                      <AlertTriangle className="h-4 w-4 shrink-0 text-[#D16B7A]" />
                     ) : (
-                      <Loader2 className="h-4 w-4 shrink-0 animate-spin text-amber-300" />
+                      <Loader2 className="h-4 w-4 shrink-0 animate-spin text-[#D99B38]" />
                     )}
-                    <span className="text-xs font-bold text-white">
+                    <span className="text-xs font-bold text-[#EAEAE6]">
                       {mp4Job.status === 'completed'
                         ? '整集成片已生成'
                         : mp4Job.status === 'failed'
@@ -2389,13 +2448,13 @@ export default function TimelineStudio() {
                             : 'FFmpeg 正在合成整集短剧…'}
                     </span>
                     {mp4Job.stage ? (
-                      <span className="rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] text-slate-400">
+                      <span className="rounded-md border border-studio-border bg-black/30 px-1.5 py-0.5 text-[10px] text-[#A1A1AA]">
                         {mp4Job.stage}
                       </span>
                     ) : null}
                   </div>
                   <div className="flex items-center gap-2">
-                    <span className="timecode text-sm font-bold text-amber-200">
+                    <span className="timecode text-sm font-bold text-[#D99B38]">
                       {Math.round(Math.min(100, Math.max(0, mp4Job.progress)))}%
                     </span>
                     {mp4Job.status === 'failed' ? (
@@ -2417,10 +2476,10 @@ export default function TimelineStudio() {
                     className={cn(
                       'h-full rounded-full transition-all duration-300',
                       mp4Job.status === 'failed'
-                        ? 'bg-rose-500'
+                        ? 'bg-[#D16B7A]'
                         : mp4Job.status === 'completed'
-                          ? 'bg-emerald-400'
-                          : 'bg-gradient-to-r from-amber-500 to-amber-300',
+                          ? 'bg-[#4EA87E]'
+                          : 'bg-[#D99B38]',
                     )}
                     style={{
                       width: `${Math.min(100, Math.max(0, mp4Job.progress))}%`,
@@ -2429,7 +2488,7 @@ export default function TimelineStudio() {
                 </div>
 
                 {mp4Job.status === 'failed' ? (
-                  <p className="mt-2 text-[11px] leading-4 text-rose-200">
+                  <p className="mt-2 text-[11px] leading-4 text-[#DE95A0]">
                     {mp4Job.error ||
                       'FFmpeg 合成失败，请检查服务端 ffmpeg 安装与日志后重试。'}
                   </p>
@@ -2446,11 +2505,11 @@ export default function TimelineStudio() {
                       className="max-h-[360px] w-full rounded-xl border border-studio-border bg-black object-contain"
                     />
                     <div className="flex flex-col justify-center gap-2">
-                      <div className="flex items-center gap-1.5 text-xs font-bold text-emerald-300">
+                      <div className="flex items-center gap-1.5 text-xs font-bold text-[#4EA87E]">
                         <CheckCircle2 className="h-4 w-4" />
                         成片渲染完成，可在线预览与下载交付
                       </div>
-                      <p className="text-[10px] leading-4 text-slate-500">
+                      <p className="text-[10px] leading-4 text-[#6E6E76]">
                         已合成第 {episode.episodeNumber} 集全部 {shots.length}{' '}
                         个镜头、配音、字幕与 BGM 音量设置（总时长{' '}
                         {formatTimecode(totalDuration)}）。
@@ -2469,20 +2528,21 @@ export default function TimelineStudio() {
               </div>
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-dashed border-studio-border bg-black/15 px-4 py-3">
-                <div className="text-[11px] leading-5 text-slate-400">
+                <div className="text-[11px] leading-5 text-[#A1A1AA]">
                   一键调用服务端 FFmpeg 将本集 {shots.length} 个镜头（总时长{' '}
-                  <span className="timecode text-amber-200">
+                  <span className="timecode text-[#D99B38]">
                     {formatTimecode(totalDuration)}
                   </span>
                   ）合成 MP4 成片，并实时回传渲染进度与阶段说明。
                 </div>
-                <span className="text-[10px] text-slate-600">
+                <span className="text-[10px] text-[#6E6E76]">
                   同时支持 SRT 字幕 / CSV 分镜表 / 可打印 HTML 分镜板
                 </span>
               </div>
             )}
           </div>
         </section>
+        </div>
       </div>
     </div>
   );
@@ -2508,9 +2568,9 @@ function TrackLabel({
     >
       <div className="flex items-center gap-1.5">
         {icon}
-        <span className="text-[10px] font-bold text-slate-200">{title}</span>
+        <span className="text-[10px] font-bold text-[#EAEAE6]">{title}</span>
       </div>
-      <span className="pl-[18px] text-[9px] text-slate-500">{subtitle}</span>
+      <span className="pl-[18px] text-[9px] text-[#6E6E76]">{subtitle}</span>
     </div>
   );
 }
@@ -2571,11 +2631,11 @@ function TimelineProgressSlider({
       }}
     >
       <div
-        className="h-full rounded-full bg-gradient-to-r from-amber-500 to-amber-300 transition-[width] duration-75"
+        className="h-full rounded-full bg-[#D99B38] transition-[width] duration-75"
         style={{ width: `${progress}%` }}
       />
       <span
-        className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-amber-200 bg-amber-400 shadow-[0_0_10px_rgba(245,158,11,0.7)]"
+        className="absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full border border-[#E5AA49] bg-[#D99B38]"
         style={{ left: `${progress}%` }}
       />
     </div>
@@ -2604,10 +2664,10 @@ function TimelinePlayheadMarker({
       className="pointer-events-none absolute top-0 bottom-0 z-30"
       style={{ left: `${percent}%` }}
     >
-      <div className="absolute top-0 bottom-0 -left-px w-0.5 bg-rose-400 shadow-[0_0_10px_rgba(251,113,133,0.85)]" />
+      <div className="absolute top-0 bottom-0 -left-px w-0.5 bg-[#D16B7A] " />
       <button
         type="button"
-        className="pointer-events-auto absolute -top-0.5 -left-[7px] flex h-4 w-3.5 cursor-ew-resize items-center justify-center rounded-b-md bg-rose-400 text-black shadow-[0_2px_10px_rgba(251,113,133,0.75)]"
+        className="pointer-events-auto absolute -top-0.5 -left-[7px] flex h-4 w-3.5 cursor-ew-resize items-center justify-center rounded-b-md bg-[#D16B7A] text-black shadow-[0_1px_3px_rgba(0,0,0,0.5)]"
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
         onPointerUp={onPointerUp}

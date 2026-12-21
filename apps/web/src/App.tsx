@@ -9,7 +9,6 @@ import ToastContainer from './components/ToastContainer';
 import LockConflictModal from './components/LockConflictModal';
 import ErrorBoundary from './components/ErrorBoundary';
 import { useStudioStore } from './store/useStudioStore';
-import type { WorkflowStage } from './lib/workflow';
 
 const OutlineStudio = lazy(() => import('./components/OutlineStudio'));
 const ScriptStudio = lazy(() => import('./components/ScriptStudio'));
@@ -22,35 +21,6 @@ const SettingsModal = lazy(() => import('./components/SettingsModal'));
 const LanCollabModal = lazy(() => import('./components/LanCollabModal'));
 const AgentCrewDrawer = lazy(() => import('./components/AgentCrewDrawer'));
 const BenchmarkModal = lazy(() => import('./components/BenchmarkModal'));
-
-type StoryboardStage = 'storyboard_design' | 'keyframes' | 'video';
-
-const STORYBOARD_STAGE_UI: Record<
-  StoryboardStage,
-  { step: number; title: string; hint: string; nextStage: WorkflowStage; nextLabel: string }
-> = {
-  storyboard_design: {
-    step: 4,
-    title: '分镜设计',
-    hint: '零算力核对提示词 / 景别 / 拉片',
-    nextStage: 'keyframes',
-    nextLabel: '下一步：首尾帧',
-  },
-  keyframes: {
-    step: 5,
-    title: '首尾帧',
-    hint: '低成本出图确认构图',
-    nextStage: 'video',
-    nextLabel: '下一步：视频配音',
-  },
-  video: {
-    step: 6,
-    title: '视频配音',
-    hint: '高成本出视频、配音与审片',
-    nextStage: 'timeline',
-    nextLabel: '下一步：合成导出',
-  },
-};
 
 function WorkspaceLoading() {
   return (
@@ -132,45 +102,13 @@ export default function App() {
       case 'storyboard_design':
       case 'keyframes':
       case 'video': {
-        const meta = STORYBOARD_STAGE_UI[activeStage];
-        return (
-          <div className="flex h-full min-h-0 flex-col overflow-hidden">
-            <div className="flex h-9 shrink-0 items-center justify-between gap-2 border-b border-[#26262B] bg-[#161618] px-4 text-[11px]">
-              <div className="flex min-w-0 items-center gap-2">
-                <span className="flex h-5 min-w-5 shrink-0 items-center justify-center rounded-[4px] border border-[#D99B38]/25 bg-[#D99B38]/10 px-1 font-mono text-[10px] font-medium tabular-nums text-[#D99B38]">
-                  {meta.step}
-                </span>
-                <span className="shrink-0 font-medium text-[#EAEAE6]">{meta.title}</span>
-                <span className="truncate text-[#6E6E76]">· {meta.hint}</span>
-              </div>
-              <div className="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() =>
-                    window.dispatchEvent(
-                      new CustomEvent('drama:open-quality-gate', {
-                        detail: { stage: 'storyboard' as QualityStage },
-                      }),
-                    )
-                  }
-                  className="inline-flex h-6 items-center rounded-[5px] border border-white/[0.08] bg-[#1C1C1F] px-2 text-[10px] font-medium text-[#A1A1AA] transition hover:border-white/[0.14] hover:text-[#EAEAE6]"
-                >
-                  质量门质检
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setActiveStage(meta.nextStage)}
-                  className="inline-flex h-6 items-center rounded-[5px] border border-[#D99B38]/30 bg-[#D99B38]/10 px-2 text-[10px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15"
-                >
-                  {meta.nextLabel}
-                </button>
-              </div>
-            </div>
-            <div className="min-h-0 flex-1 overflow-hidden">
-              <StoryboardDesk />
-            </div>
-          </div>
-        );
+        const stageMode =
+          activeStage === 'storyboard_design'
+            ? 'design'
+            : activeStage === 'keyframes'
+              ? 'keyframes'
+              : 'video';
+        return <StoryboardDesk stageMode={stageMode} />;
       }
       case 'timeline':
         return <TimelineStudio />;
