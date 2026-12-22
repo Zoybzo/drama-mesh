@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProviderSettings } from '@drama-mesh/shared';
-import { tryLlmChat } from '../engines/ai-provider.js';
+import { testProviderEndpoint, tryLlmChat } from '../engines/ai-provider.js';
 import { brainstormProjectDraft } from '../engines/brainstorm-engine.js';
 
 function makeSettings(
@@ -287,5 +287,42 @@ describe('tryLlmChat message compatibility', () => {
       { role: 'system', content: 'S' },
       { role: 'user', content: 'U' },
     ]);
+  });
+
+  it('sends x-opencode-session and custom User-Agent only for OpenCode Go endpoints', async () => {
+    const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        calls.push({ url, headers: (init?.headers ?? {}) as Record<string, string> });
+        return llmResponse('ok');
+      }),
+    );
+
+    const openCodeSettings = makeSettings({
+      llm: {
+        baseUrl: 'https://opencode.ai/inference/go/openai/v1',
+        model: 'deepseek-v4.1-flash',
+      },
+    });
+    await tryLlmChat(openCodeSettings, {
+      system: 'S',
+      user: 'U',
+      sessionId: 'sess-stable-123',
+    });
+    const pingResult = await testProviderEndpoint(openCodeSettings, 'llm');
+    expect(pingResult.ok).toBe(true);
+
+    await tryLlmChat(makeSettings({ llm: { baseUrl: 'https://api.openai.com/v1' } }), {
+      system: 'S',
+      user: 'U',
+    });
+
+    expect(calls[0]?.headers['x-opencode-session']).toBe('sess-stable-123');
+    expect(calls[0]?.headers['User-Agent']).toBe('drama-mesh/0.1.0');
+    expect(calls[1]?.headers['x-opencode-session']).toBe('dramamesh-provider-test');
+    expect(calls[1]?.headers['User-Agent']).toBe('drama-mesh/0.1.0');
+    expect(calls[2]?.headers['x-opencode-session']).toBeUndefined();
+    expect(calls[2]?.headers['User-Agent']).toBeUndefined();
   });
 });

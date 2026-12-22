@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import {
   ASPECT_RATIOS,
   ASPECT_RATIO_VALUES,
@@ -689,6 +690,10 @@ export async function brainstormProjectDraft(
     const history = messages
       .slice(-MAX_HISTORY_MESSAGES)
       .map((item) => ({ role: item.role, content: item.content }));
+    const firstUser = userMessages[0]?.content ?? latestUser;
+    const sessionId = firstUser
+      ? `dramamesh-brainstorm-${createHash('sha256').update(firstUser).digest('hex').slice(0, 24)}`
+      : undefined;
     const rawReply = await tryLlmChat(settings, {
       system: buildBrainstormSystemPrompt(base),
       user: latestUser,
@@ -696,6 +701,7 @@ export async function brainstormProjectDraft(
       temperature: 0.7,
       maxTokens: 2000,
       timeoutMs: 45000,
+      ...(sessionId ? { sessionId } : {}),
     });
     if (!rawReply) {
       console.warn('[brainstorm] LLM 返回空内容，降级为本地引导');

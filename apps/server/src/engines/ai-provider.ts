@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { lookup as dnsLookup } from 'node:dns/promises';
 import type {
   ProviderEndpointConfig,
@@ -69,6 +70,28 @@ function endpointReady(endpoint: ProviderEndpointConfig): boolean {
 function authHeaders(apiKey: string): Record<string, string> {
   const key = (apiKey ?? '').trim();
   return key ? { Authorization: `Bearer ${key}` } : {};
+}
+
+function isOpenCodeGoUrl(baseUrl: string): boolean {
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase();
+    return host === 'opencode.ai' || host.endsWith('.opencode.ai');
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * OpenCode Go requires a stable `x-opencode-session` header (and recommends an
+ * identifying `User-Agent`) for routing and prompt caching.
+ */
+function opencodeGoHeaders(baseUrl: string, sessionId?: string): Record<string, string> {
+  if (!isOpenCodeGoUrl(baseUrl)) return {};
+  const id = sessionId?.trim() || randomUUID();
+  return {
+    'User-Agent': 'drama-mesh/0.1.0',
+    'x-opencode-session': id,
+  };
 }
 
 /* -------------------------------------------------------------------------- */
@@ -636,6 +659,8 @@ export interface LlmChatInput {
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
+  /** Optional stable session ID forwarded as `x-opencode-session` for OpenCode Go endpoints. */
+  sessionId?: string;
 }
 
 function extractMessageContent(payload: unknown): string {
@@ -696,6 +721,7 @@ export async function tryLlmChat(
       headers: {
         'Content-Type': 'application/json',
         ...authHeaders(endpoint.apiKey),
+        ...opencodeGoHeaders(base, input.sessionId),
       },
       body: JSON.stringify(body),
     },
@@ -1502,7 +1528,10 @@ function testBody(
         url: `${base}/chat/completions`,
         init: {
           method: 'POST',
-          headers,
+          headers: {
+            ...headers,
+            ...opencodeGoHeaders(base, 'dramamesh-provider-test'),
+          },
           body: JSON.stringify({
             model: model || 'gpt-4o-mini',
             messages: [{ role: 'user', content: 'ping' }],
