@@ -17,6 +17,12 @@ import {
   SHORT_DRAMA_CRAFT_GUIDE,
   inferBrainstormPhase,
 } from './brainstorm-soul.js';
+import {
+  SCRIPT_SKILL_MODULES,
+  buildLocalBrainstormActionCard,
+  resolveScriptSkillStage,
+  sanitizeActionCard,
+} from './script-skill.js';
 
 const VALID_ASPECT_RATIOS = new Set<string>(ASPECT_RATIO_VALUES);
 const VALID_VISUAL_STYLES = new Set<string>(VISUAL_STYLES.map((style) => style.value));
@@ -447,14 +453,6 @@ function extractHints(message: string): ExtractedHints {
 /* Local reply & follow-up questions                                           */
 /* -------------------------------------------------------------------------- */
 
-const MISSING_QUESTIONS: Record<'title' | 'story' | 'genre' | 'style' | 'ratio', string> = {
-  title: '先给这部剧定个名字吧，可以直接说「就叫《霓虹回响》」。',
-  story: '再用一两句话讲讲主角和核心冲突，比如「失忆女侦探在雨夜追查连环失踪案」。',
-  genre: '题材想偏向哪一类？悬疑、甜宠、古装权谋、科幻都可以。',
-  style: '视觉风格有偏好吗？赛博霓虹、都市写实、日系漫剧、国风武侠、港风复古、暗黑奇幻。',
-  ratio: '成片画幅想做竖屏 9:16、横屏 16:9，还是 3:4 漫剧？',
-};
-
 function summarizeLogline(story: string): string {
   const line = story.replace(/\s+/g, ' ').trim();
   return line.length > 140 ? `${line.slice(0, 138)}…` : line;
@@ -574,12 +572,13 @@ function buildLocalBrainstormReply(
   }
 
   const readyToCreate = isReadyToCreate(draft);
-  const missing: Array<keyof typeof MISSING_QUESTIONS> = [];
+  const missing: string[] = [];
   if (!draft.title) missing.push('title');
   if (!draft.logline && !draft.outlineSourceText) missing.push('story');
   if (!draft.genre) missing.push('genre');
   if (!draft.visualStyle) missing.push('style');
   if (!draft.aspectRatio) missing.push('ratio');
+  if (draft.targetEpisodes === undefined) missing.push('episodes');
 
   const replyParts: string[] = [];
   if (recognized.length > 0) {
@@ -588,12 +587,7 @@ function buildLocalBrainstormReply(
     replyParts.push('收到。你可以继续用聊天补充设定，也可以直接修改右侧提案卡。');
   }
   if (missing.length > 0) {
-    replyParts.push(
-      missing
-        .slice(0, 3)
-        .map((item) => MISSING_QUESTIONS[item])
-        .join(''),
-    );
+    replyParts.push('还差的选项可以直接点下面的卡片，也可以继续用文字补充。');
   } else {
     replyParts.push('右侧提案已经齐了，确认无误后点「确认创建项目」即可；还想调整哪一项，继续告诉我就行。');
   }
@@ -604,6 +598,7 @@ function buildLocalBrainstormReply(
     readyToCreate,
     engine: 'local',
     suggestedQuestions: buildSuggestedQuestions(draft),
+    actionCard: buildLocalBrainstormActionCard(draft),
   };
 }
 
@@ -614,11 +609,27 @@ function buildLocalBrainstormReply(
 export function buildBrainstormSystemPrompt(
   draft: NormalizedDraft,
   settings?: ProviderSettings,
+  turnCount = 0,
 ): string {
   const ratioGuide = ASPECT_RATIOS.map((item) => `- ${item.value}（${item.label}）`).join('\n');
   const styleGuide = VISUAL_STYLES.map((style) => `- ${style.value}（${style.label}）`).join('\n');
   const phaseInfo = inferBrainstormPhase(draft);
   const customOutlinePreference = settings?.agentPrompts?.outline_architect?.trim();
+  const hasOutline = draft.outlineSourceText.trim().length > 0;
+  const hasDraftStory = draft.logline.trim().length > 0 || hasOutline;
+  const missingSpecs = Boolean(
+    !draft.title ||
+      !draft.genre ||
+      !draft.aspectRatio ||
+      !draft.visualStyle ||
+      draft.targetEpisodes === undefined,
+  );
+  const stage = resolveScriptSkillStage({
+    hasOutline,
+    hasDraftStory,
+    missingSpecs,
+    turnCount,
+  });
 
   const sections: string[] = [BRAINSTORM_SOUL, SHORT_DRAMA_CRAFT_GUIDE];
 
@@ -634,11 +645,13 @@ export function buildBrainstormSystemPrompt(
     );
   }
 
-  // Layer 4: current phase cue + outlineSourceText template + accumulation guard.
+  // Layer 4: current phase cue + ONLY the active progressive skill module +
+  // outlineSourceText template + accumulation guard.
   sections.push(
     [
       `【当前构思阶段：${phaseInfo.label}（${phaseInfo.phase}，已定 ${phaseInfo.completedCount}/${phaseInfo.totalCount}）】`,
       `本轮聚焦：${phaseInfo.focus}`,
+      SCRIPT_SKILL_MODULES[stage],
       OUTLINE_SOURCE_TEMPLATE_HINT,
       '【累积合并保护】保留用户当前提案卡与 outlineSourceText 的既有内容，只做增量补充、整理与去重；除非用户在最新消息里明确要求修改，否则不得删除或覆盖已有设定。',
     ].join('\n'),
@@ -649,7 +662,8 @@ export function buildBrainstormSystemPrompt(
     [
       '【锁定输出协议（最高优先级：若上方人设、方法论或用户偏好与本层冲突，一律以本层为准）】',
       '你只负责返回一个严格 JSON 对象（不要 markdown 代码块、不要前后解释、不要额外字段），结构固定为：',
-      '{"reply":"给用户的自然中文回复","draft":{"title":"","logline":"","genre":"","aspectRatio":"9:16","visualStyle":"cyberpunk-neon-noir","targetEpisodes":10,"outlineSourceText":""},"readyToCreate":false,"suggestedQuestions":["...","..."]}',
+      '{"reply":"给用户的自然中文回复","draft":{"title":"","logline":"","genre":"","aspectRatio":"9:16","visualStyle":"cyberpunk-neon-noir","targetEpisodes":10,"outlineSourceText":""},"readyToCreate":false,"suggestedQuestions":["...","..."],"actionCard":null}',
+      '可选 actionCard 结构：{"title":"...","questions":[{"id":"...","label":"...","options":[{"value":"...","label":"...","description":"..."}]}],"allowNote":true}；不需要时返回 null。',
       '协议规则：',
       '1. draft 中各字段按需填写；未确定的文本字段返回空字符串 ""，不要编造用户未确认的关键设定。',
       `2. aspectRatio 只能取以下值之一：${ASPECT_RATIO_VALUES.join('、')}（含 3:4）。`,
@@ -661,7 +675,8 @@ export function buildBrainstormSystemPrompt(
       '5. outlineSourceText 用于沉淀聊天中聊出的核心故事设定，保持清晰简洁，保留用户给出的关键信息。',
       '6. readyToCreate 仅在剧名 title 与故事内容（logline 或 outlineSourceText）都不为空时为 true。',
       '7. suggestedQuestions 给出 2–3 个简短、自然、用户下一轮可以直接点击发送的中文建议。',
-      '8. 只返回严格 JSON，禁止 Markdown、禁止代码块、禁止 JSON 之外的任何文字。',
+      '8. 需要用户选择方向、形式、画幅、风格或下一步动作时，优先附一张 actionCard（1–2 个问题，每个问题 2–3 个选项，带 label 与一行 description，可带 allowNote:true）；正文 reply 保持简短自然，不要在正文里重复抄写 A/B/C 选项。',
+      '9. 只返回严格 JSON，禁止 Markdown、禁止代码块、禁止 JSON 之外的任何文字。',
       '',
       '【用户当前右侧提案卡 JSON 快照】',
       JSON.stringify(draft),
@@ -688,12 +703,14 @@ function parseLlmBrainstormReply(
     .map((item) => (typeof item === 'string' ? item.trim() : ''))
     .filter((item) => item.length > 0)
     .slice(0, 3);
+  const actionCard = sanitizeActionCard(record.actionCard);
   return {
     reply,
     draft,
     readyToCreate: isReadyToCreate(draft),
     engine: 'llm',
     suggestedQuestions: questions.length > 0 ? questions : localFallback.suggestedQuestions,
+    actionCard: actionCard ?? null,
   };
 }
 
@@ -734,7 +751,7 @@ export async function brainstormProjectDraft(
       ? `dramamesh-brainstorm-${createHash('sha256').update(firstUser).digest('hex').slice(0, 24)}`
       : undefined;
     const rawReply = await tryLlmChat(settings, {
-      system: buildBrainstormSystemPrompt(base, settings),
+      system: buildBrainstormSystemPrompt(base, settings, userMessages.length),
       user: latestUser,
       messages: history,
       temperature: 0.65,

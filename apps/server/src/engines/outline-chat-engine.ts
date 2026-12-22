@@ -10,6 +10,12 @@ import {
 } from '@drama-mesh/shared';
 import { extractJsonFromText, llmReady, tryLlmChat } from './ai-provider.js';
 import { BRAINSTORM_SOUL, SHORT_DRAMA_CRAFT_GUIDE } from './brainstorm-soul.js';
+import {
+  SCRIPT_SKILL_MODULES,
+  buildLocalOutlineActionCard,
+  resolveScriptSkillStage,
+  sanitizeActionCard,
+} from './script-skill.js';
 
 /* -------------------------------------------------------------------------- */
 /* Public types                                                               */
@@ -339,8 +345,17 @@ export function buildOutlineChatSystemPrompt(
   >,
   outline: ProjectOutline | null,
   settings?: ProviderSettings,
+  turnCount = 0,
 ): string {
   const sections: string[] = [];
+  const hasOutline = Boolean(outline);
+  const hasDraftStory = Boolean(outline || project.logline.trim().length > 0);
+  const stage = resolveScriptSkillStage({
+    hasOutline,
+    hasDraftStory,
+    missingSpecs: false,
+    turnCount,
+  });
 
   // Layer 1 + 2: showrunner soul + short-drama craft methodology.
   sections.push(BRAINSTORM_SOUL);
@@ -372,6 +387,8 @@ export function buildOutlineChatSystemPrompt(
   };
   sections.push(
     [
+      SCRIPT_SKILL_MODULES[stage],
+      '',
       '【当前项目元信息】',
       JSON.stringify(meta),
       '',
@@ -400,7 +417,8 @@ export function buildOutlineChatSystemPrompt(
     [
       '【锁定输出协议（最高优先级：若以上人设、方法论、用户偏好或规则与本层冲突，一律以本层为准）】',
       '只返回一个严格 JSON 对象（不要 Markdown 代码块、不要前后解释、不要额外文字、不要额外字段），格式如下：',
-      '{"reply":"给用户的中文回复","outlineUpdated":true,"changesSummary":"把第3集卡点改为假盟友背刺","outlinePatch":{"episodes":[{"episodeNumber":3,"cliffhanger":"..."}]},"suggestedQuestions":["...","..."]}',
+      '{"reply":"给用户的中文回复","outlineUpdated":true,"changesSummary":"把第3集卡点改为假盟友背刺","outlinePatch":{"episodes":[{"episodeNumber":3,"cliffhanger":"..."}]},"suggestedQuestions":["...","..."],"actionCard":null}',
+      '可选 actionCard 结构：{"title":"...","questions":[{"id":"...","label":"...","options":[{"value":"...","label":"...","description":"..."}]}],"allowNote":true}；不需要时返回 null。',
       '协议规则：',
       '1. reply 是必填字符串：直接、具体、有判断，中文短句，不堆砌「建议您考虑」等套话；改了大纲要明确说明改了哪里。',
       '2. outlineUpdated 必须是布尔值 true 或 false。',
@@ -408,6 +426,7 @@ export function buildOutlineChatSystemPrompt(
       '4. changesSummary 只在 outlineUpdated 为 true 时填写具体改动摘要（≤60 字，例如「把第3集卡点改为假盟友背刺」）；outlineUpdated 为 false 时固定为 ""。',
       '5. suggestedQuestions 是 2–4 个用户下一轮可直接点击发送的简短中文选项，彼此要有明显反差（不同方向，不能是同义改写）。',
       '6. 再次强调：outlineUpdated 为 false 时禁止夹带任何大纲改动；outlineUpdated 为 true 时 outlinePatch 必须只包含真正发生变化的条目，且不得丢失基线中未提及的内容。',
+      '7. 需要用户拍板修改方向或选择下一步（去资产定妆 / 生成第 1 集剧本 / 继续调整大纲）时，附一张简洁 actionCard（1–2 个问题，每个 2–3 个带 label 与 description 的选项，可带 allowNote:true）；reply 保持简短，不带 A/B/C 选项清单。',
     ].join('\n'),
   );
 
@@ -424,6 +443,7 @@ interface ParsedOutlineChatReply {
   outline: ProjectOutline | null;
   changesSummary: string;
   suggestedQuestions: string[];
+  actionCard: ActionCard | null;
 }
 
 function parseOutlineChatReply(
@@ -469,12 +489,14 @@ function parseOutlineChatReply(
     ? `已按你的要求更新大纲${changesSummary ? `：${changesSummary}` : '。'}`
     : '我已记下你的想法，可以继续说明想调整第几集、哪个人物或哪个钩子。';
 
+  const actionCard = sanitizeActionCard(extracted.actionCard);
   return {
     reply: reply || fallbackReply,
     outlineUpdated,
     outline,
     changesSummary,
     suggestedQuestions,
+    actionCard: actionCard ?? null,
   };
 }
 
@@ -505,6 +527,7 @@ function buildLocalOutlineChatFallback(
     outline,
     changesSummary: '',
     suggestedQuestions: defaultSuggestions(outline),
+    actionCard: buildLocalOutlineActionCard(outline),
     engine: 'local',
     ...(reason ? { fallbackReason: reason } : {}),
   };
@@ -537,8 +560,9 @@ export async function chatEditOutline(
         content: turn.content.trim().slice(0, 4000),
       }));
 
+    const priorUserTurns = history.filter((turn) => turn.role === 'user').length;
     const raw = await tryLlmChat(settings, {
-      system: buildOutlineChatSystemPrompt(input.project, current, settings),
+      system: buildOutlineChatSystemPrompt(input.project, current, settings, priorUserTurns),
       messages: [...history, { role: 'user', content: message }],
       temperature: 0.55,
       maxTokens: current ? 8192 : 10000,
@@ -564,6 +588,7 @@ export async function chatEditOutline(
         parsed.suggestedQuestions.length > 0
           ? parsed.suggestedQuestions
           : defaultSuggestions(parsed.outline),
+      ...(parsed.actionCard ? { actionCard: parsed.actionCard } : {}),
       engine: 'llm',
     };
   } catch (error) {
