@@ -390,6 +390,7 @@ export default function SettingsModal() {
           video: { ...current.video, apiKey: '', clearApiKey: false },
           tts: { ...current.tts, apiKey: '', clearApiKey: false },
         }));
+        setSettingsModalOpen(false);
       }
     } finally {
       setSaving(false);
