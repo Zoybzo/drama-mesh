@@ -21,6 +21,12 @@ import type {
   QualityAutoFixInput,
   QualityCheckReport,
   SeedOutlineChatInput,
+  StageChatHistoryResponse,
+  StageChatRequestInput,
+  StageChatSendResponse,
+  StageChatStage,
+  StageChatUndoRequestInput,
+  StageChatUndoResponse,
 } from '@drama-mesh/shared';
 import { request } from './api';
 
@@ -90,6 +96,13 @@ export type {
   OutlineChatUndoResponse,
   QualityAutoFixInput,
   SeedOutlineChatInput,
+  StageChatHistoryResponse,
+  StageChatMessage,
+  StageChatRequestInput,
+  StageChatSendResponse,
+  StageChatStage,
+  StageChatUndoRequestInput,
+  StageChatUndoResponse,
   OutlineChatPhase,
   OutlineChatRole,
 } from '@drama-mesh/shared';
@@ -218,6 +231,41 @@ export const preprodApi = {
       { method: 'POST' },
     );
   },
+
+  /** Loads persistent AI copilot history for assets / script / storyboard stages. */
+  getStageChat(
+    projectId: string,
+    stage: StageChatStage,
+    episodeId?: string | null,
+  ): Promise<StageChatHistoryResponse> {
+    const params = new URLSearchParams({ stage });
+    if (episodeId) params.set('episodeId', episodeId);
+    return request<StageChatHistoryResponse>(
+      `/api/projects/${enc(projectId)}/ai/stage-chat?${params.toString()}`,
+    );
+  },
+
+  /** Sends one message in a stage AI copilot and applies any incremental entity patches. */
+  sendStageChatMessage(
+    projectId: string,
+    input: StageChatRequestInput,
+  ): Promise<StageChatSendResponse> {
+    return request<StageChatSendResponse>(`/api/projects/${enc(projectId)}/ai/stage-chat`, {
+      method: 'POST',
+      body: input,
+    });
+  },
+
+  /** Restores the previous snapshot stored on the latest undoable stage copilot message. */
+  undoStageChat(
+    projectId: string,
+    input: StageChatUndoRequestInput,
+  ): Promise<StageChatUndoResponse> {
+    return request<StageChatUndoResponse>(`/api/projects/${enc(projectId)}/ai/stage-chat/undo`, {
+      method: 'POST',
+      body: input,
+    });
+  },
 };
 
 export const generateOutline = preprodApi.generateOutline;
@@ -230,4 +278,7 @@ export const getOutlineChat = preprodApi.getOutlineChat;
 export const seedOutlineChat = preprodApi.seedOutlineChat;
 export const sendOutlineChatMessage = preprodApi.sendOutlineChatMessage;
 export const undoOutlineChat = preprodApi.undoOutlineChat;
+export const getStageChat = preprodApi.getStageChat;
+export const sendStageChatMessage = preprodApi.sendStageChatMessage;
+export const undoStageChat = preprodApi.undoStageChat;
 export const importAssetsFromOutline = preprodApi.importAssetsFromOutline;
