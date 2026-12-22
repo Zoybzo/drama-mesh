@@ -310,8 +310,8 @@ describe('brainstormProjectDraft', () => {
     expect(body?.max_tokens).toBe(8192);
     const sent = body?.messages as Array<{ role: string; content: string }>;
     expect(sent[0]?.role).toBe('system');
-    expect(sent[0]?.content).toContain('【核心概念】');
-    expect(sent[0]?.content).toContain('【关键视觉符号/道具】');
+    expect(sent[0]?.content).toContain('outlineSourceText');
+    expect(sent[0]?.content).toContain('增量补充');
     expect(sent[0]?.content).toContain('"outlineSourceText":"用户原有素材"');
   });
 
@@ -347,24 +347,22 @@ describe('buildBrainstormSystemPrompt', () => {
   it('includes soul/craft anchors, keeps locked protocol last, and never leaks default outline prompt', () => {
     const prompt = buildBrainstormSystemPrompt(EMPTY_NORMALIZED_DRAFT, makeSettings());
 
-    expect(prompt).toContain('Showrunner');
-    expect(prompt).toContain('苏格拉底');
-    expect(prompt).toContain('地图而非菜单');
-    expect(prompt).toContain('设计原理');
-    expect(prompt).toContain('假盟友');
-    expect(prompt).toContain('黄金 3 秒');
-    expect(prompt).toContain('isNarrativeProp');
+    expect(prompt).toContain('DramaMesh 的短剧策划助手');
+    expect(prompt).toContain('自然、简短、直白');
+    expect(prompt).toContain('不要每次硬凑 A/B/C');
+    expect(prompt).toContain('不要强行套用爽剧公式');
+    expect(prompt).toContain('单集短片');
     expect(prompt).toContain('cyberpunk-neon-noir');
     expect(prompt).toContain('3:4');
-    expect(prompt).toContain('【核心概念】');
-    expect(prompt).toContain('【关键视觉符号/道具】');
+    expect(prompt).toContain('outlineSourceText');
+    expect(prompt).toContain('增量补充');
     expect(prompt).toContain('已定 0/7');
     expect(prompt).not.toContain('hookTable');
     expect(prompt).not.toContain('assetHints');
     expect(prompt).not.toContain(DEFAULT_AGENT_PROMPTS.outline_architect);
 
-    const soulIdx = prompt.indexOf('【身份：DramaMesh');
-    const craftIdx = prompt.indexOf('【短剧编剧方法论');
+    const soulIdx = prompt.indexOf('你是 DramaMesh 的短剧策划助手');
+    const craftIdx = prompt.indexOf('内部参考（只在对当前讨论真有帮助时自然用到');
     const phaseIdx = prompt.indexOf('【当前构思阶段');
     const protocolIdx = prompt.indexOf('【锁定输出协议');
     expect(soulIdx).toBeGreaterThanOrEqual(0);
@@ -418,7 +416,7 @@ describe('inferBrainstormPhase', () => {
     });
     expect(conflict).toMatchObject({
       phase: 'conflict',
-      label: '主角与核心冲突',
+      label: '理故事',
       completedCount: 3,
       totalCount: 7,
     });
@@ -431,7 +429,7 @@ describe('inferBrainstormPhase', () => {
     });
     expect(twist).toMatchObject({
       phase: 'twist',
-      label: '对手与反转升级',
+      label: '补细节',
       completedCount: 4,
     });
 
@@ -446,7 +444,7 @@ describe('inferBrainstormPhase', () => {
     });
     expect(specs).toMatchObject({
       phase: 'specs',
-      label: '规格敲定与建项',
+      label: '待建项',
       completedCount: 7,
       totalCount: 7,
     });

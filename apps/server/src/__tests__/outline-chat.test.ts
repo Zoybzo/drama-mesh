@@ -451,8 +451,8 @@ describe('buildOutlineChatSystemPrompt', () => {
       makeSettings({ agentPrompts: { outline_architect: custom } }),
     );
 
-    const soulIndex = prompt.indexOf('DramaMesh 资深短剧总策划');
-    const craftIndex = prompt.indexOf('短剧编剧方法论（实战校准');
+    const soulIndex = prompt.indexOf('DramaMesh 的短剧策划助手');
+    const craftIndex = prompt.indexOf('内部参考（只在对当前讨论真有帮助时自然用到');
     const customIndex = prompt.indexOf(custom);
     const metaIndex = prompt.indexOf('【当前项目元信息】');
     const outlineIndex = prompt.indexOf(JSON.stringify(outline));
