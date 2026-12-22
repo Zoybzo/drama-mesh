@@ -22,6 +22,7 @@ import {
   MessageSquare,
   Mic,
   Network,
+  PanelRightOpen,
   Plus,
   ShieldCheck,
   Sparkles,
@@ -74,6 +75,7 @@ import {
 import BatchDryRunModal from './BatchDryRunModal';
 import InfiniteCanvasView from './InfiniteCanvasView';
 import ShotInspector from './ShotInspector';
+import { StageCopilotPanel } from './StageCopilotPanel';
 import { StageHeader } from './StageHeader';
 
 type ViewMode = 'grid' | 'canvas' | 'table' | 'kanban';
@@ -105,6 +107,8 @@ const STAGE_COPY: Record<
     subtitle: '高成本生成镜头视频与配音，逐镜审片通过后再进入合成',
   },
 };
+
+const STORYBOARD_COPILOT_STORAGE_KEY = 'dramamesh.storyboard_copilot_open';
 
 const VIEWS: Array<{ value: ViewMode; label: string; icon: typeof LayoutGrid }> = [
   { value: 'grid', label: '九宫格', icon: LayoutGrid },
@@ -207,6 +211,14 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
   const [view, setView] = useState<ViewMode>(
     stageMode === 'design' ? 'table' : 'grid',
   );
+  const [copilotOpen, setCopilotOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem(STORYBOARD_COPILOT_STORAGE_KEY) === 'true';
+    } catch {
+      return false;
+    }
+  });
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
   const [createOpen, setCreateOpen] = useState(false);
@@ -247,6 +259,17 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
   useEffect(() => {
     setView(stageMode === 'design' ? 'table' : 'grid');
   }, [stageMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        STORYBOARD_COPILOT_STORAGE_KEY,
+        copilotOpen ? 'true' : 'false',
+      );
+    } catch {
+      // Ignore storage failures (private mode / quota).
+    }
+  }, [copilotOpen]);
 
   const episodeShots = useMemo(() => {
     if (!bundle || !episode) return [];
@@ -1610,33 +1633,50 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
             ) : null}
           </div>
 
-          <div
-            className="inline-flex rounded-lg border border-[#2A2A2F] bg-[#101012] p-0.5"
-            role="tablist"
-            aria-label="分镜视图切换"
-          >
-            {VIEWS.map((item) => {
-              const Icon = item.icon;
-              const active = view === item.value;
-              return (
-                <button
-                  key={item.value}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  onClick={() => setView(item.value)}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium transition',
-                    active
-                      ? 'bg-[#D99B38]/15 text-[#D99B38] ring-1 ring-[#D99B38]/30 ring-inset'
-                      : 'text-[#A1A1AA] hover:text-[#EAEAE6]',
-                  )}
-                >
-                  <Icon className="h-3.5 w-3.5" />
-                  {item.label}
-                </button>
-              );
-            })}
+          <div className="flex items-center gap-2">
+            <div
+              className="inline-flex rounded-lg border border-[#2A2A2F] bg-[#101012] p-0.5"
+              role="tablist"
+              aria-label="分镜视图切换"
+            >
+              {VIEWS.map((item) => {
+                const Icon = item.icon;
+                const active = view === item.value;
+                return (
+                  <button
+                    key={item.value}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setView(item.value)}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-[11px] font-medium transition',
+                      active
+                        ? 'bg-[#D99B38]/15 text-[#D99B38] ring-1 ring-[#D99B38]/30 ring-inset'
+                        : 'text-[#A1A1AA] hover:text-[#EAEAE6]',
+                    )}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                    {item.label}
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              onClick={() => setCopilotOpen((value) => !value)}
+              aria-pressed={copilotOpen}
+              title="展开或收起分镜 AI 助手，按当前分集优化镜头节奏与提示词"
+              className={cn(
+                'inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition',
+                copilotOpen
+                  ? 'border-[#D99B38] bg-[#D99B38]/15 text-[#D99B38]'
+                  : 'border-[#2A2A2F] bg-[#1C1C1F] text-[#A1A1AA] hover:border-[#3A3A42] hover:text-[#EAEAE6]',
+              )}
+            >
+              <PanelRightOpen className="h-3.5 w-3.5" />
+              AI 助手
+            </button>
           </div>
         </div>
 
@@ -1881,15 +1921,16 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
           </div>
         ) : null}
       </div>
-      {/* Content */}
-      <div
-        className={cn(
-          'min-h-0 flex-1',
-          showCanvas
-            ? 'overflow-hidden'
-            : 'overflow-y-auto px-4 py-4 lg:px-6',
-        )}
-      >
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        {/* Content */}
+        <div
+          className={cn(
+            'min-h-0 flex-1',
+            showCanvas
+              ? 'overflow-hidden'
+              : 'overflow-y-auto px-4 py-4 lg:px-6',
+          )}
+        >
         {!episode ? (
           outlineEpisodes.length > 0 ? (
             <div className="flex h-full min-h-[360px] items-center justify-center py-4">
@@ -2283,6 +2324,29 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
         ) : (
           renderKanban()
         )}
+        </div>
+
+        {copilotOpen ? (
+          <StageCopilotPanel
+            projectId={bundle.project.id}
+            stage="storyboard"
+            episodeId={episode?.id ?? null}
+            title="分镜 AI 助手"
+            subtitle={
+              episode
+                ? `当前：EP ${String(episode.episodeNumber).padStart(2, '0')} · ${episode.title}`
+                : '请先选择分集'
+            }
+            emptyHint="说说想优化哪一镜的景别、运镜、时长或提示词。未提及的镜头会自动保留。"
+            placeholder="说说想怎么调整分镜… 例如「把前 3 镜压缩到 3 秒内，强化开场节奏」"
+            quickStarters={[
+              '优化前 3 镜的开场抓人节奏',
+              '统一本集光影和视觉提示词风格',
+              '检查缺失动作提示词或时长过长的镜头',
+            ]}
+            onClose={() => setCopilotOpen(false)}
+          />
+        ) : null}
       </div>
 
       {createOpen && episode ? (
