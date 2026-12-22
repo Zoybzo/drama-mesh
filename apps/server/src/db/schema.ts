@@ -174,6 +174,8 @@ CREATE TABLE IF NOT EXISTS outline_chat_messages (
   changes_summary TEXT,
   previous_outline TEXT,
   suggested_questions TEXT,
+  action_card TEXT,
+  action_card_submission TEXT,
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_outline_chat_project ON outline_chat_messages(project_id, created_at);
@@ -278,6 +280,8 @@ export function migrate(db: SqliteDatabase): void {
   addColumnIfMissing(db, 'render_jobs', 'total_items', 'INTEGER');
   addColumnIfMissing(db, 'render_jobs', 'completed_items', 'INTEGER');
   addColumnIfMissing(db, 'render_jobs', 'failed_item_ids', 'TEXT');
+  addColumnIfMissing(db, 'outline_chat_messages', 'action_card', 'TEXT');
+  addColumnIfMissing(db, 'outline_chat_messages', 'action_card_submission', 'TEXT');
   db.exec('CREATE INDEX IF NOT EXISTS idx_render_jobs_episode ON render_jobs(episode_id, created_at)');
   db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
 }

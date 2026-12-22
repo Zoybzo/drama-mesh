@@ -653,6 +653,33 @@ export const benchmarkAnalysisReportSchema = z.object({
 });
 
 /* -------------------------------------------------------------------------- */
+/* Conversational action cards (Jimeng-style structured decision forms)       */
+/* -------------------------------------------------------------------------- */
+
+export const actionCardOptionSchema = z.object({
+  value: z.string().trim().min(1).max(120),
+  label: z.string().trim().min(1).max(80),
+  description: z.string().trim().max(240).optional(),
+});
+
+export const actionCardQuestionSchema = z.object({
+  id: z.string().trim().min(1).max(60),
+  label: z.string().trim().min(1).max(120),
+  options: z.array(actionCardOptionSchema).min(1).max(4),
+});
+
+export const actionCardSchema = z.object({
+  title: z.string().trim().min(1).max(80),
+  questions: z.array(actionCardQuestionSchema).min(1).max(3),
+  allowNote: z.boolean().optional(),
+});
+
+export const actionCardSubmissionSchema = z.object({
+  answers: z.record(z.string(), z.string().trim().max(200)),
+  note: z.string().trim().max(1000).optional(),
+});
+
+/* -------------------------------------------------------------------------- */
 /* Conversational project brainstorming                                       */
 /* -------------------------------------------------------------------------- */
 
@@ -682,6 +709,7 @@ export const brainstormProjectResponseSchema = z.object({
   readyToCreate: z.boolean(),
   engine: z.enum(['llm', 'local']),
   suggestedQuestions: z.array(z.string()).max(4).default([]),
+  actionCard: actionCardSchema.nullable().optional(),
   fallbackReason: z.string().optional(),
 });
 
@@ -701,15 +729,26 @@ export const outlineChatMessageSchema = z.object({
   phase: outlineChatPhaseSchema.default('outline'),
   changesSummary: z.string().nullable().default(null),
   suggestedQuestions: z.array(z.string()).default([]),
+  actionCard: actionCardSchema.nullable().optional(),
+  actionCardSubmission: actionCardSubmissionSchema.nullable().optional(),
   createdAt: z.string(),
 });
 
+export const seedOutlineChatMessageSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  content: z.string().trim().min(1).max(4000),
+  actionCard: actionCardSchema.nullable().optional(),
+  actionCardSubmission: actionCardSubmissionSchema.nullable().optional(),
+});
+
 export const seedOutlineChatSchema = z.object({
-  messages: z.array(brainstormMessageSchema).min(1).max(40),
+  messages: z.array(seedOutlineChatMessageSchema).min(1).max(40),
 });
 
 export const outlineChatRequestSchema = z.object({
   message: z.string().trim().min(1).max(4000),
+  submittedCardMessageId: z.string().trim().min(1).max(120).optional(),
+  actionCardSubmission: actionCardSubmissionSchema.optional(),
 });
 
 export const outlineChatSeedResponseSchema = z.object({
@@ -804,6 +843,11 @@ export type QualityCheckReportInput = z.infer<typeof qualityCheckReportSchema>;
 export type BatchDryRunPreviewInput = z.infer<typeof batchDryRunPreviewSchema>;
 export type AgentCrewPlanInput = z.infer<typeof agentCrewPlanSchema>;
 export type BenchmarkAnalysisReportInput = z.infer<typeof benchmarkAnalysisReportSchema>;
+export type ActionCardOption = z.infer<typeof actionCardOptionSchema>;
+export type ActionCardQuestion = z.infer<typeof actionCardQuestionSchema>;
+export type ActionCard = z.infer<typeof actionCardSchema>;
+export type ActionCardSubmission = z.infer<typeof actionCardSubmissionSchema>;
+export type SeedOutlineChatMessageInput = z.infer<typeof seedOutlineChatMessageSchema>;
 export type BrainstormMessage = z.infer<typeof brainstormMessageSchema>;
 export type BrainstormDraft = z.infer<typeof brainstormDraftSchema>;
 export type BrainstormProjectInput = z.infer<typeof brainstormProjectSchema>;

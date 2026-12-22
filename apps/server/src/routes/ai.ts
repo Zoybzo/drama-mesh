@@ -699,7 +699,14 @@ export function createAiRouter(ctx: RouteContext): Router {
     const body = parseBody(seedOutlineChatSchema, req);
     const result = ctx.store.seedOutlineChat(
       projectId,
-      body.messages.map((message) => ({ role: message.role, content: message.content })),
+      body.messages.map((message) => ({
+        role: message.role,
+        content: message.content,
+        ...(message.actionCard ? { actionCard: message.actionCard } : {}),
+        ...(message.actionCardSubmission
+          ? { actionCardSubmission: message.actionCardSubmission }
+          : {}),
+      })),
     );
     res.json(result);
   });
@@ -712,6 +719,13 @@ export function createAiRouter(ctx: RouteContext): Router {
     const existingOutline = project.outline ?? null;
 
     const priorMessages = ctx.store.listOutlineChat(projectId);
+    if (body.submittedCardMessageId && body.actionCardSubmission) {
+      ctx.store.markOutlineChatCardSubmitted(
+        projectId,
+        body.submittedCardMessageId,
+        body.actionCardSubmission,
+      );
+    }
     const userMessage = ctx.store.appendOutlineChat({
       projectId,
       role: 'user',
@@ -762,6 +776,7 @@ export function createAiRouter(ctx: RouteContext): Router {
       changesSummary: outlineUpdated ? result.changesSummary : null,
       ...(outlineUpdated ? { previousOutline: existingOutline } : {}),
       suggestedQuestions: result.suggestedQuestions,
+      ...(result.actionCard ? { actionCard: result.actionCard } : {}),
     });
 
     const latestUndo = ctx.store.getLastUndoableOutlineChat(projectId);

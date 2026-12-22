@@ -1,5 +1,6 @@
 import {
   projectOutlineSchema,
+  type ActionCard,
   type OutlineAssetHint,
   type OutlineBeatHook,
   type OutlineCharacterSummary,
@@ -44,6 +45,7 @@ export interface ChatEditOutlineResult {
   outline: ProjectOutline | null;
   changesSummary: string;
   suggestedQuestions: string[];
+  actionCard?: ActionCard | null;
   engine: 'llm' | 'local';
   fallbackReason?: string;
 }

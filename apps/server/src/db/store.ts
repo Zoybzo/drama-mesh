@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  ActionCard,
+  ActionCardSubmission,
   ActivityLog,
   Asset,
   AspectRatio,
@@ -35,7 +37,12 @@ import type {
   StudioRole,
   WardrobeItem,
 } from '@drama-mesh/shared';
-import { buildStagingBlockingText, projectOutlineSchema } from '@drama-mesh/shared';
+import {
+  actionCardSchema,
+  actionCardSubmissionSchema,
+  buildStagingBlockingText,
+  projectOutlineSchema,
+} from '@drama-mesh/shared';
 import { newId, nowIso } from '../lib/common.js';
 import type { SqliteDatabase } from './sqlite.js';
 
@@ -383,9 +390,31 @@ function mapChat(row: Row): ChatMessage {
   return message;
 }
 
+function parseOptionalActionCard(raw: unknown): ActionCard | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = actionCardSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseOptionalActionCardSubmission(raw: unknown): ActionCardSubmission | null {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  try {
+    const parsed = actionCardSubmissionSchema.safeParse(JSON.parse(raw));
+    return parsed.success ? parsed.data : null;
+  } catch {
+    return null;
+  }
+}
+
 function mapOutlineChat(row: Row): OutlineChatMessage {
   const rawEngine = optStr(row, 'engine');
   const rawPhase = str(row, 'phase');
+  const actionCard = parseOptionalActionCard(row.action_card);
+  const actionCardSubmission = parseOptionalActionCardSubmission(row.action_card_submission);
   return {
     id: str(row, 'id'),
     role: str(row, 'role') === 'assistant' ? 'assistant' : 'user',
@@ -396,6 +425,8 @@ function mapOutlineChat(row: Row): OutlineChatMessage {
     suggestedQuestions: jsonArray<unknown>(row.suggested_questions).filter(
       (item): item is string => typeof item === 'string' && item.trim().length > 0,
     ),
+    ...(actionCard ? { actionCard } : {}),
+    ...(actionCardSubmission ? { actionCardSubmission } : {}),
     createdAt: str(row, 'created_at'),
   };
 }
@@ -1831,7 +1862,7 @@ export class StudioStore {
   listOutlineChat(projectId: string): OutlineChatMessage[] {
     return this.db
       .all<Row>(
-        `SELECT id, project_id, role, content, engine, phase, changes_summary, suggested_questions, created_at
+        `SELECT id, project_id, role, content, engine, phase, changes_summary, suggested_questions, action_card, action_card_submission, created_at
          FROM outline_chat_messages
          WHERE project_id = ?
          ORDER BY created_at ASC, rowid ASC`,
@@ -1854,6 +1885,8 @@ export class StudioStore {
      */
     previousOutline?: ProjectOutline | null;
     suggestedQuestions?: string[];
+    actionCard?: ActionCard | null;
+    actionCardSubmission?: ActionCardSubmission | null;
   }): OutlineChatMessage {
     const id = newId('ocm');
     const ts = nowIso();
@@ -1863,10 +1896,14 @@ export class StudioStore {
       .map((question) => question.trim().slice(0, 200))
       .filter((question) => question.length > 0)
       .slice(0, 4);
+    const actionCardJson = input.actionCard ? JSON.stringify(input.actionCard) : null;
+    const actionCardSubmissionJson = input.actionCardSubmission
+      ? JSON.stringify(input.actionCardSubmission)
+      : null;
     this.db.run(
       `INSERT INTO outline_chat_messages
-        (id, project_id, role, content, engine, phase, changes_summary, previous_outline, suggested_questions, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        (id, project_id, role, content, engine, phase, changes_summary, previous_outline, suggested_questions, action_card, action_card_submission, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       input.projectId,
       input.role,
@@ -1876,10 +1913,37 @@ export class StudioStore {
       input.changesSummary ?? null,
       previousOutlineJson,
       questions.length > 0 ? JSON.stringify(questions) : null,
+      actionCardJson,
+      actionCardSubmissionJson,
       ts,
     );
     const row = this.db.get<Row>('SELECT * FROM outline_chat_messages WHERE id = ?', id);
     return mapOutlineChat(row!);
+  }
+
+  markOutlineChatCardSubmitted(
+    projectId: string,
+    messageId: string,
+    submission: ActionCardSubmission,
+  ): OutlineChatMessage | undefined {
+    const existing = this.db.get<Row>(
+      'SELECT * FROM outline_chat_messages WHERE id = ? AND project_id = ?',
+      messageId,
+      projectId,
+    );
+    if (!existing) return undefined;
+    this.db.run(
+      'UPDATE outline_chat_messages SET action_card_submission = ? WHERE id = ? AND project_id = ?',
+      JSON.stringify(submission),
+      messageId,
+      projectId,
+    );
+    const updated = this.db.get<Row>(
+      'SELECT * FROM outline_chat_messages WHERE id = ? AND project_id = ?',
+      messageId,
+      projectId,
+    );
+    return updated ? mapOutlineChat(updated) : undefined;
   }
 
   private countOutlineChat(projectId: string): number {
@@ -1896,7 +1960,12 @@ export class StudioStore {
    */
   seedOutlineChat(
     projectId: string,
-    messages: Array<{ role: 'user' | 'assistant'; content: string }>,
+    messages: Array<{
+      role: 'user' | 'assistant';
+      content: string;
+      actionCard?: ActionCard | null;
+      actionCardSubmission?: ActionCardSubmission | null;
+    }>,
   ): { seeded: boolean; count: number } {
     if (this.countOutlineChat(projectId) > 0) {
       return { seeded: false, count: this.countOutlineChat(projectId) };
@@ -1914,6 +1983,10 @@ export class StudioStore {
           content,
           engine: null,
           phase: 'brainstorm',
+          ...(message.actionCard ? { actionCard: message.actionCard } : {}),
+          ...(message.actionCardSubmission
+            ? { actionCardSubmission: message.actionCardSubmission }
+            : {}),
         });
         inserted += 1;
       }

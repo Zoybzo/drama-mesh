@@ -1,4 +1,8 @@
 import type {
+  ActionCard,
+  ActionCardOption,
+  ActionCardQuestion,
+  ActionCardSubmission,
   Asset,
   AssetReferenceView,
   BrainstormProjectInput,
@@ -62,6 +66,10 @@ export interface GenerateAssetViewResponse {
 }
 
 export type {
+  ActionCard,
+  ActionCardOption,
+  ActionCardQuestion,
+  ActionCardSubmission,
   GenerateAssetViewInput,
   GenerateEpisodeScriptInput,
   GenerateOutlineInput,
