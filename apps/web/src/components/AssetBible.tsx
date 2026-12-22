@@ -13,6 +13,7 @@ import {
   MapPin,
   Mic,
   Package,
+  PanelRightOpen,
   Plus,
   RefreshCw,
   Save,
@@ -46,6 +47,7 @@ import { previewBatchAssets } from '../lib/api-director';
 import { generateAssetView, importAssetsFromOutline } from '../lib/api-preprod';
 import { useStudioStore } from '../store/useStudioStore';
 import BatchDryRunModal from './BatchDryRunModal';
+import { StageCopilotPanel } from './StageCopilotPanel';
 import {
   assetTypeLabel,
   cn,
@@ -138,6 +140,7 @@ const ISSUE_FILTER_LABEL: Record<Exclude<IssueFilter, 'all'>, string> = {
 };
 
 const SHEET_STYLE_STORAGE_KEY = 'dramamesh.asset_sheet_style';
+const COPILOT_OPEN_STORAGE_KEY = 'dramamesh.assets_copilot_open';
 const CHARACTER_SHEET_STYLE_OPTIONS: ReadonlyArray<{
   value: AssetSheetStyle;
   label: string;
@@ -373,6 +376,38 @@ export default function AssetBible() {
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const [batchDryRun, setBatchDryRun] = useState<BatchDryRunPreview | null>(null);
   const [importingOutline, setImportingOutline] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      if (window.localStorage.getItem(COPILOT_OPEN_STORAGE_KEY) === 'true') {
+        setCopilotOpen(true);
+      }
+    } catch {
+      // localStorage may be unavailable (private mode / embedded webview); keep default closed.
+    }
+  }, []);
+
+  const toggleCopilotOpen = () => {
+    setCopilotOpen((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(COPILOT_OPEN_STORAGE_KEY, String(next));
+      } catch {
+        // Ignore storage failures; the toggle still applies to this session.
+      }
+      return next;
+    });
+  };
+
+  const closeCopilot = () => {
+    setCopilotOpen(false);
+    try {
+      window.localStorage.setItem(COPILOT_OPEN_STORAGE_KEY, 'false');
+    } catch {
+      // Ignore storage failures; the panel still closes for this session.
+    }
+  };
 
   const assets = bundle?.assets ?? [];
   const pendingOutlineAssets = useMemo(
@@ -780,6 +815,20 @@ export default function AssetBible() {
                 </button>
                 <button
                   type="button"
+                  onClick={toggleCopilotOpen}
+                  aria-pressed={copilotOpen}
+                  className={cn(
+                    'btn btn-secondary btn-xs',
+                    copilotOpen &&
+                      '!border-[#D99B38]/60 !bg-[#D99B38]/15 !text-[#D99B38] hover:!bg-[#D99B38]/20',
+                  )}
+                  title="展开或收起资产定妆 AI 助手，支持对话补全连戏词、提示词与新增资产"
+                >
+                  <PanelRightOpen className="h-3 w-3" />
+                  AI 助手
+                </button>
+                <button
+                  type="button"
                   onClick={() =>
                     setActiveStage(hasScriptScenes ? 'storyboard_design' : 'script')
                   }
@@ -840,9 +889,16 @@ export default function AssetBible() {
         </div>
       </header>
 
-      {/* Grid */}
-      <div className="min-h-0 flex-1 overflow-y-auto">
-        <div className="mx-auto max-w-[1500px] px-4 py-5 sm:px-6">
+      {/* Grid + AI Copilot */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
+        <section
+          aria-label="资产定妆卡片墙"
+          className={cn(
+            'min-h-0 min-w-0 flex-1 overflow-y-auto',
+            copilotOpen && 'hidden md:block',
+          )}
+        >
+          <div className="mx-auto max-w-[1500px] px-4 py-5 sm:px-6">
           {assets.length === 0 && pendingOutlineAssets.length > 0 ? (
             <OutlineImportPreview
               items={pendingOutlineAssets}
@@ -1126,7 +1182,25 @@ export default function AssetBible() {
           )}
             </>
           )}
-        </div>
+          </div>
+        </section>
+
+        {copilotOpen ? (
+          <StageCopilotPanel
+            projectId={bundle.project.id}
+            stage="assets"
+            title="资产 AI 助手"
+            subtitle="补全连戏词 · 优化外观提示词 · 新增缺失资产"
+            emptyHint="说说想补全哪个角色、场景或道具。比如补齐缺连戏词的角色、优化主角外貌描述，或检查未被引用的资产。"
+            placeholder="说说想怎么调整资产… 例如「给主角补一段稳定的连戏锁定词」"
+            quickStarters={[
+              '帮我补齐缺连戏词的角色',
+              '检查有哪些资产没被分镜引用',
+              '优化主角的外观一致性提示词',
+            ]}
+            onClose={closeCopilot}
+          />
+        ) : null}
       </div>
 
       {createOpen ? (
