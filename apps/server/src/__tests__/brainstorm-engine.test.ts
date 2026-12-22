@@ -1,11 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ProviderSettings } from '@drama-mesh/shared';
+import type { ProjectOutline, ProviderSettings } from '@drama-mesh/shared';
 import { testProviderEndpoint, tryLlmChat } from '../engines/ai-provider.js';
 import {
   buildBrainstormSystemPrompt,
   brainstormProjectDraft,
+  type NormalizedDraft,
 } from '../engines/brainstorm-engine.js';
 import { inferBrainstormPhase } from '../engines/brainstorm-soul.js';
+import {
+  SCRIPT_SKILL_MODULES,
+  buildLocalBrainstormActionCard,
+  buildLocalOutlineActionCard,
+  resolveScriptSkillStage,
+  sanitizeActionCard,
+} from '../engines/script-skill.js';
 import { DEFAULT_AGENT_PROMPTS } from '../engines/outline-engine.js';
 
 function makeSettings(
@@ -394,6 +402,390 @@ describe('buildBrainstormSystemPrompt', () => {
       makeSettings({ agentPrompts: { outline_architect: '   ' } }),
     );
     expect(blank).not.toContain('【用户自定义大纲架构师偏好');
+  });
+});
+
+describe('progressive script skill', () => {
+  const completeDraft: NormalizedDraft = {
+    title: '霓虹追凶',
+    logline: '失忆女侦探在雨夜追查连环失踪案。',
+    genre: '悬疑罪案',
+    aspectRatio: '9:16',
+    visualStyle: 'cyberpunk-neon-noir',
+    targetEpisodes: 12,
+    outlineSourceText: '【核心概念】失忆女侦探在雨夜追查连环失踪案。',
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('resolveScriptSkillStage advances progressively from context', () => {
+    expect(
+      resolveScriptSkillStage({
+        hasOutline: false,
+        hasDraftStory: false,
+        missingSpecs: true,
+        turnCount: 0,
+      }),
+    ).toBe('intake');
+    expect(
+      resolveScriptSkillStage({
+        hasOutline: false,
+        hasDraftStory: false,
+        missingSpecs: true,
+        turnCount: 2,
+      }),
+    ).toBe('outline');
+    expect(
+      resolveScriptSkillStage({
+        hasOutline: false,
+        hasDraftStory: true,
+        missingSpecs: true,
+        turnCount: 0,
+      }),
+    ).toBe('outline');
+    expect(
+      resolveScriptSkillStage({
+        hasOutline: true,
+        hasDraftStory: true,
+        missingSpecs: true,
+        turnCount: 0,
+      }),
+    ).toBe('outline');
+    expect(
+      resolveScriptSkillStage({
+        hasOutline: true,
+        hasDraftStory: true,
+        missingSpecs: ['ratio'],
+        turnCount: 1,
+      }),
+    ).toBe('outline');
+    expect(
+      resolveScriptSkillStage({
+        hasOutline: true,
+        hasDraftStory: true,
+        missingSpecs: false,
+        turnCount: 0,
+      }),
+    ).toBe('refine');
+    expect(
+      resolveScriptSkillStage({
+        hasOutline: true,
+        hasDraftStory: true,
+        missingSpecs: [],
+        turnCount: 1,
+      }),
+    ).toBe('handoff');
+  });
+
+  it('injects only the active stage module into the brainstorm system prompt', () => {
+    const cases: Array<{ stage: keyof typeof SCRIPT_SKILL_MODULES; prompt: string }> = [
+      {
+        stage: 'intake',
+        prompt: buildBrainstormSystemPrompt(EMPTY_NORMALIZED_DRAFT, makeSettings(), 0),
+      },
+      {
+        stage: 'outline',
+        prompt: buildBrainstormSystemPrompt(
+          { ...EMPTY_NORMALIZED_DRAFT, logline: '失忆女侦探在雨夜追查连环失踪案。' },
+          makeSettings(),
+          0,
+        ),
+      },
+      {
+        stage: 'refine',
+        prompt: buildBrainstormSystemPrompt(completeDraft, makeSettings(), 0),
+      },
+      {
+        stage: 'handoff',
+        prompt: buildBrainstormSystemPrompt(completeDraft, makeSettings(), 1),
+      },
+    ];
+
+    for (const { stage, prompt } of cases) {
+      expect(prompt).toContain(SCRIPT_SKILL_MODULES[stage]);
+      for (const other of ['intake', 'outline', 'refine', 'handoff'] as const) {
+        if (other !== stage) {
+          expect(prompt).not.toContain(SCRIPT_SKILL_MODULES[other]);
+        }
+      }
+      expect(prompt).toContain('【锁定输出协议');
+      expect(prompt).toContain('"actionCard":null');
+    }
+  });
+
+  it('selects the active module from real conversation history when calling the LLM', async () => {
+    const systems: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as {
+          messages: Array<{ role: string; content: string }>;
+        };
+        systems.push(body.messages[0]?.content ?? '');
+        return llmResponse(
+          JSON.stringify({
+            reply: '先确认方向。',
+            draft: {
+              title: '霓虹追凶',
+              logline: '失忆女侦探在雨夜追查连环失踪案。',
+              genre: '悬疑罪案',
+              aspectRatio: '9:16',
+              visualStyle: 'cyberpunk-neon-noir',
+              targetEpisodes: 12,
+              outlineSourceText: '【核心概念】失忆女侦探追查连环失踪案。',
+            },
+            readyToCreate: true,
+            suggestedQuestions: ['先这样', '再改改'],
+          }),
+        );
+      }),
+    );
+
+    await brainstormProjectDraft(
+      { messages: [{ role: 'user', content: '我想拍一部悬疑短片。' }] },
+      makeSettings(),
+    );
+    await brainstormProjectDraft(
+      {
+        messages: [
+          { role: 'user', content: '先聊设定。' },
+          { role: 'assistant', content: '好的。' },
+          { role: 'user', content: '接下来做什么？' },
+        ],
+        draft: completeDraft,
+      },
+      makeSettings(),
+    );
+
+    expect(systems[0]).toContain(SCRIPT_SKILL_MODULES.intake);
+    expect(systems[0]).not.toContain(SCRIPT_SKILL_MODULES.outline);
+    expect(systems[1]).toContain(SCRIPT_SKILL_MODULES.handoff);
+    expect(systems[1]).not.toContain(SCRIPT_SKILL_MODULES.refine);
+  });
+
+  it('sanitizeActionCard trims, drops empty options, caps limits, and rejects malformed cards', () => {
+    const cleaned = sanitizeActionCard({
+      title: ' 先定下方向 ',
+      questions: [
+        {
+          id: ' ratio ',
+          label: ' 画幅 ',
+          options: [
+            { value: ' 9:16 ', label: ' 竖屏 ', description: ' 手机刷剧 ' },
+            { value: '', label: '', description: '空选项' },
+            { value: '16:9', label: '横屏', description: '' },
+          ],
+        },
+        { id: 'empty', label: '空题', options: [{ value: '', label: '' }] },
+        { id: 'q3', label: '三', options: [{ value: 'a', label: 'A' }] },
+        { id: 'q4', label: '四', options: [{ value: 'b', label: 'B' }] },
+      ],
+      allowNote: true,
+    });
+
+    expect(cleaned).not.toBeNull();
+    expect(cleaned?.title).toBe('先定下方向');
+    expect(cleaned?.allowNote).toBe(true);
+    expect(cleaned?.questions).toHaveLength(3);
+    expect(cleaned?.questions[0]?.id).toBe('ratio');
+    expect(cleaned?.questions[0]?.label).toBe('画幅');
+    expect(cleaned?.questions[0]?.options).toEqual([
+      { value: '9:16', label: '竖屏', description: '手机刷剧' },
+      { value: '16:9', label: '横屏' },
+    ]);
+
+    const manyOptions = sanitizeActionCard({
+      title: '选项太多',
+      questions: [
+        {
+          id: 'q',
+          label: 'Q',
+          options: [1, 2, 3, 4, 5].map((index) => ({ value: `v${index}`, label: `选项${index}` })),
+        },
+      ],
+    });
+    expect(manyOptions?.questions[0]?.options).toHaveLength(4);
+
+    const invalidInputs: unknown[] = [
+      null,
+      undefined,
+      'not-a-card',
+      42,
+      {},
+      { title: '', questions: [] },
+      { title: '没有题目', questions: [] },
+      { title: '缺选项', questions: [{ id: 'q', label: 'Q', options: [] }] },
+      { title: '坏题目', questions: [{ id: '', label: '', options: [{ value: 'a', label: 'A' }] }] },
+    ];
+    for (const input of invalidInputs) {
+      expect(() => sanitizeActionCard(input)).not.toThrow();
+      expect(sanitizeActionCard(input)).toBeNull();
+    }
+  });
+
+  it('builds usable local actionCards for brainstorm gaps, ready state, and outline next steps', () => {
+    const gapCard = buildLocalBrainstormActionCard({
+      title: '雨夜霓虹',
+      logline: '失忆女侦探在雨夜追查连环失踪案。',
+      genre: '悬疑罪案',
+      outlineSourceText: '主角失忆，靠一本旧笔记追查连环失踪案。',
+    });
+    expect(gapCard?.questions.map((question) => question.id)).toEqual([
+      'aspect-ratio',
+      'visual-style',
+    ]);
+    expect(gapCard?.allowNote).toBe(true);
+    for (const question of gapCard?.questions ?? []) {
+      expect(question.options.length).toBeGreaterThanOrEqual(2);
+      expect(question.options.length).toBeLessThanOrEqual(3);
+      for (const option of question.options) {
+        expect(option.label.length).toBeGreaterThan(0);
+        expect(option.description?.length ?? 0).toBeGreaterThan(0);
+      }
+    }
+
+    const readyCard = buildLocalBrainstormActionCard(completeDraft);
+    expect(readyCard?.questions[0]?.options.map((option) => option.value)).toEqual([
+      'create-project',
+      'refine-outline',
+    ]);
+
+    const emptyOutlineCard = buildLocalOutlineActionCard(null);
+    expect(emptyOutlineCard?.questions[0]?.id).toBe('outline-next');
+    expect(emptyOutlineCard?.questions[0]?.options.map((option) => option.label)).toEqual([
+      '生成初版大纲',
+      '先聊故事方向',
+    ]);
+
+    const completeOutline = {
+      episodes: [{ episodeNumber: 1 }],
+      characters: [{ name: '林夏' }],
+    } as unknown as ProjectOutline;
+    const nextCard = buildLocalOutlineActionCard(completeOutline);
+    expect(nextCard?.questions[0]?.id).toBe('next-step');
+    expect(nextCard?.questions[0]?.label).toBe('接下来想先做什么？');
+    expect(nextCard?.questions[0]?.options.map((option) => option.label)).toEqual([
+      '去资产定妆',
+      '生成第 1 集剧本',
+      '继续调整大纲',
+    ]);
+  });
+});
+
+describe('brainstorm actionCard support', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('passes through a valid LLM actionCard and drops malformed cards without fallback', async () => {
+    const validCard = {
+      title: '先定成片画幅',
+      questions: [
+        {
+          id: 'ratio',
+          label: '成片画幅',
+          options: [
+            { value: '9:16', label: '竖屏 9:16', description: '手机短剧主阵地' },
+            { value: '16:9', label: '横屏 16:9', description: '横屏叙事更舒展' },
+          ],
+        },
+      ],
+      allowNote: true,
+    };
+    const baseReply = {
+      reply: '先确认画幅，其他设定我保留。',
+      draft: {
+        title: '雨夜霓虹',
+        logline: '失忆女侦探在雨夜追查连环失踪案。',
+        genre: '悬疑罪案',
+        aspectRatio: '9:16',
+        visualStyle: 'retro-hongkong-film',
+        targetEpisodes: 12,
+        outlineSourceText: '主角失忆，靠一本旧笔记追查连环失踪案。',
+      },
+      readyToCreate: false,
+      suggestedQuestions: ['竖屏', '横屏'],
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => llmResponse(JSON.stringify({ ...baseReply, actionCard: validCard }))),
+    );
+    const withCard = await brainstormProjectDraft(
+      { messages: [{ role: 'user', content: '先选画幅' }] },
+      makeSettings(),
+    );
+    expect(withCard.engine).toBe('llm');
+    expect(withCard.fallbackReason).toBeUndefined();
+    expect(withCard.actionCard).toEqual(validCard);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        llmResponse(
+          JSON.stringify({
+            ...baseReply,
+            actionCard: {
+              title: '坏卡片',
+              questions: [{ id: 'q', label: 'Q', options: [{ value: '', label: '' }] }],
+            },
+          }),
+        ),
+      ),
+    );
+    const withBadCard = await brainstormProjectDraft(
+      { messages: [{ role: 'user', content: '继续' }] },
+      makeSettings(),
+    );
+    expect(withBadCard.engine).toBe('llm');
+    expect(withBadCard.fallbackReason).toBeUndefined();
+    expect(withBadCard.reply).toBe(baseReply.reply);
+    expect(withBadCard.actionCard ?? null).toBeNull();
+  });
+
+  it('returns a usable local actionCard offline for missing specs and a ready draft', async () => {
+    const missing = await brainstormProjectDraft(
+      {
+        messages: [{ role: 'user', content: '先聊聊主角。' }],
+        draft: {
+          title: '雨夜霓虹',
+          logline: '失忆女侦探在雨夜追查连环失踪案。',
+          genre: '悬疑罪案',
+          outlineSourceText: '主角失忆，靠一本旧笔记追查连环失踪案。',
+        },
+      },
+      offlineSettings(),
+    );
+    expect(missing.engine).toBe('local');
+    expect(missing.actionCard?.questions.map((question) => question.id)).toEqual([
+      'aspect-ratio',
+      'visual-style',
+    ]);
+    expect(missing.reply).not.toContain('A/B/C');
+
+    const ready = await brainstormProjectDraft(
+      {
+        messages: [{ role: 'user', content: '看一下现在的提案。' }],
+        draft: {
+          title: '雨夜霓虹',
+          logline: '失忆女侦探在雨夜追查连环失踪案。',
+          genre: '悬疑罪案',
+          aspectRatio: '9:16',
+          visualStyle: 'retro-hongkong-film',
+          targetEpisodes: 12,
+          outlineSourceText: '主角失忆，靠一本旧笔记追查连环失踪案。',
+        },
+      },
+      offlineSettings(),
+    );
+    expect(ready.actionCard?.questions[0]?.options.map((option) => option.value)).toEqual([
+      'create-project',
+      'refine-outline',
+    ]);
   });
 });
 

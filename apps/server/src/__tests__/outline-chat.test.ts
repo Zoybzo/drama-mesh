@@ -14,6 +14,7 @@ import {
   chatEditOutline,
 } from '../engines/outline-chat-engine.js';
 import { DEFAULT_AGENT_PROMPTS } from '../engines/outline-engine.js';
+import { SCRIPT_SKILL_MODULES } from '../engines/script-skill.js';
 import { api, actorHeaders, makeTestApp, type TestApp } from './helpers.js';
 
 /* -------------------------------------------------------------------------- */
@@ -505,6 +506,38 @@ describe('buildOutlineChatSystemPrompt', () => {
     expect(prompt).toContain('生成初版');
     expect(prompt).toContain('【锁定输出协议');
   });
+
+  it('injects only the active script skill module as the conversation progresses', () => {
+    const intake = buildOutlineChatSystemPrompt(
+      { ...META, logline: '' },
+      null,
+      makeSettings(),
+      0,
+    );
+    const outline = buildOutlineChatSystemPrompt(
+      { ...META, logline: '' },
+      null,
+      makeSettings(),
+      2,
+    );
+    const refine = buildOutlineChatSystemPrompt(META, makeOutline(), makeSettings(), 0);
+    const handoff = buildOutlineChatSystemPrompt(META, makeOutline(), makeSettings(), 1);
+
+    expect(intake).toContain(SCRIPT_SKILL_MODULES.intake);
+    expect(intake).not.toContain(SCRIPT_SKILL_MODULES.outline);
+    expect(outline).toContain(SCRIPT_SKILL_MODULES.outline);
+    expect(outline).not.toContain(SCRIPT_SKILL_MODULES.intake);
+    expect(refine).toContain(SCRIPT_SKILL_MODULES.refine);
+    expect(refine).not.toContain(SCRIPT_SKILL_MODULES.handoff);
+    expect(handoff).toContain(SCRIPT_SKILL_MODULES.handoff);
+    expect(handoff).not.toContain(SCRIPT_SKILL_MODULES.refine);
+
+    for (const prompt of [intake, outline, refine, handoff]) {
+      expect(prompt).toContain('"actionCard":null');
+      expect(prompt).toContain('【锁定输出协议');
+      expect(prompt.slice(prompt.indexOf('【锁定输出协议')).trimEnd().endsWith('。')).toBe(true);
+    }
+  });
 });
 
 /* -------------------------------------------------------------------------- */
@@ -535,6 +568,32 @@ describe('chatEditOutline', () => {
     expect(result.outline).toBeNull();
     expect(result.reply).toContain('生成初版');
     expect(result.suggestedQuestions.length).toBeGreaterThan(0);
+    expect(result.actionCard?.questions[0]?.id).toBe('outline-next');
+    expect(result.actionCard?.questions[0]?.options.map((option) => option.label)).toEqual([
+      '生成初版大纲',
+      '先聊故事方向',
+    ]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('returns a next-step actionCard offline when the outline is already complete', async () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    const current = makeOutline();
+
+    const result = await chatEditOutline(
+      { project: META, outline: current, history: [], message: '接下来做什么？' },
+      makeSettings({ mode: 'local_studio' }),
+    );
+
+    expect(result.engine).toBe('local');
+    expect(result.outline).toEqual(current);
+    expect(result.actionCard?.questions[0]?.id).toBe('next-step');
+    expect(result.actionCard?.questions[0]?.options.map((option) => option.label)).toEqual([
+      '去资产定妆',
+      '生成第 1 集剧本',
+      '继续调整大纲',
+    ]);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -606,6 +665,107 @@ describe('chatEditOutline', () => {
       { role: 'assistant', content: '女主最想夺回什么？' },
       { role: 'user', content: '把第3集结尾改狠一点，让假盟友背刺' },
     ]);
+  });
+
+  it('passes through a valid actionCard without disturbing incremental outlinePatch merge', async () => {
+    const current = makeOutline();
+    const actionCard = {
+      title: '大纲改好了，下一步？',
+      questions: [
+        {
+          id: 'next-step',
+          label: '接下来先做什么？',
+          options: [
+            { value: 'assets', label: '去资产定妆', description: '先锁定角色与场景形象' },
+            { value: 'episode-1', label: '生成第 1 集剧本', description: '从第一集开始写' },
+          ],
+        },
+      ],
+      allowNote: true,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        llmChatResponse(
+          JSON.stringify({
+            reply: '已把第 3 集结尾改狠，其他集和人物都没动。',
+            outlineUpdated: true,
+            changesSummary: '把第3集卡点改狠',
+            outlinePatch: {
+              episodes: [{ episodeNumber: 3, cliffhanger: '顾沉在股东会上反手递出录音' }],
+            },
+            suggestedQuestions: ['继续改第 2 集', '先看人物'],
+            actionCard,
+          }),
+        ),
+      ),
+    );
+
+    const result = await chatEditOutline(
+      {
+        project: META,
+        outline: current,
+        history: [],
+        message: '把第 3 集结尾改狠一点',
+      },
+      makeSettings(),
+    );
+
+    expect(result.engine).toBe('llm');
+    expect(result.fallbackReason).toBeUndefined();
+    expect(result.actionCard).toEqual(actionCard);
+    expect(result.outlineUpdated).toBe(true);
+    expect(result.outline?.episodes[2]?.cliffhanger).toBe('顾沉在股东会上反手递出录音');
+    expect(result.outline?.episodes[0]).toEqual(current.episodes[0]);
+    expect(result.outline?.episodes[1]).toEqual(current.episodes[1]);
+    expect(result.outline?.characters).toEqual(current.characters);
+    expect(result.outline?.hookTable).toEqual(current.hookTable);
+    expect(result.outline?.assetHints).toEqual(current.assetHints);
+  });
+
+  it('ignores a malformed actionCard while still merging the outline patch', async () => {
+    const current = makeOutline();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        llmChatResponse(
+          JSON.stringify({
+            reply: '已把第 3 集结尾改严，其他没动。',
+            outlineUpdated: true,
+            changesSummary: '把第3集卡点改严',
+            outlinePatch: {
+              episodes: [{ episodeNumber: 3, cliffhanger: '林夏在股东会现场放出母亲录音' }],
+            },
+            suggestedQuestions: ['继续改第 2 集', '先看人物'],
+            actionCard: {
+              title: '坏卡片',
+              questions: [{ id: 'q', label: 'Q', options: [{ value: '', label: '' }] }],
+            },
+          }),
+        ),
+      ),
+    );
+
+    const result = await chatEditOutline(
+      {
+        project: META,
+        outline: current,
+        history: [],
+        message: '第 3 集结尾再严一点',
+      },
+      makeSettings(),
+    );
+
+    expect(result.engine).toBe('llm');
+    expect(result.fallbackReason).toBeUndefined();
+    expect(result.actionCard ?? null).toBeNull();
+    expect(result.outlineUpdated).toBe(true);
+    expect(result.outline?.episodes[2]?.cliffhanger).toBe('林夏在股东会现场放出母亲录音');
+    expect(result.outline?.episodes[0]).toEqual(current.episodes[0]);
+    expect(result.outline?.episodes[1]).toEqual(current.episodes[1]);
+    expect(result.outline?.characters).toEqual(current.characters);
+    expect(result.outline?.hookTable).toEqual(current.hookTable);
+    expect(result.outline?.assetHints).toEqual(current.assetHints);
   });
 
   it('does not report an update when outlineUpdated is false or the patch changes nothing', async () => {
