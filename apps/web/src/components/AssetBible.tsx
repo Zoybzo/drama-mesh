@@ -309,7 +309,7 @@ export default function AssetBible() {
   const locks = useStudioStore((state) => state.locks);
   const peers = useStudioStore((state) => state.peers);
   const startBatchGenerateAssets = useStudioStore((state) => state.startBatchGenerateAssets);
-  const setActiveTab = useStudioStore((state) => state.setActiveTab);
+  const setActiveStage = useStudioStore((state) => state.setActiveStage);
   const activeEntity = useStudioStore((state) => state.activeEntity);
   const renderJobs = useStudioStore((state) => state.renderJobs);
   const pushToast = useStudioStore((state) => state.pushToast);
@@ -511,6 +511,7 @@ export default function AssetBible() {
   const selectedAsset = selectedAssetId
     ? assets.find((asset) => asset.id === selectedAssetId) ?? null
     : null;
+  const hasScriptScenes = bundle.episodes.length > 0 && bundle.scenes.length > 0;
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
@@ -699,11 +700,18 @@ export default function AssetBible() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setActiveTab('storyboard')}
+                  onClick={() =>
+                    setActiveStage(hasScriptScenes ? 'storyboard_design' : 'script')
+                  }
                   disabled={assets.length === 0}
                   className="btn btn-primary btn-xs"
+                  title={
+                    hasScriptScenes
+                      ? '进入 4. 分镜设计，编排镜头与提示词'
+                      : '进入 3. 剧本场次，按大纲生成或拆解剧本'
+                  }
                 >
-                  下一步：去剧本场次 / 分镜
+                  {hasScriptScenes ? '下一步：去分镜导演台' : '下一步：去剧本场次'}
                   <ArrowRight className="h-3 w-3" />
                 </button>
               </div>
