@@ -652,6 +652,38 @@ export const benchmarkAnalysisReportSchema = z.object({
 });
 
 /* -------------------------------------------------------------------------- */
+/* Conversational project brainstorming                                       */
+/* -------------------------------------------------------------------------- */
+
+export const brainstormMessageSchema = z.object({
+  role: z.enum(['user', 'assistant']),
+  content: z.string().trim().min(1).max(4000),
+});
+
+export const brainstormDraftSchema = z.object({
+  title: optionalText.optional(),
+  logline: optionalText.optional(),
+  genre: optionalText.optional(),
+  aspectRatio: aspectRatioSchema.optional(),
+  visualStyle: z.string().trim().max(80).optional(),
+  targetEpisodes: z.number().int().min(1).max(120).optional(),
+  outlineSourceText: z.string().trim().max(12000).optional(),
+});
+
+export const brainstormProjectSchema = z.object({
+  messages: z.array(brainstormMessageSchema).min(1).max(40),
+  draft: brainstormDraftSchema.optional(),
+});
+
+export const brainstormProjectResponseSchema = z.object({
+  reply: z.string(),
+  draft: brainstormDraftSchema,
+  readyToCreate: z.boolean(),
+  engine: z.enum(['llm', 'local']),
+  suggestedQuestions: z.array(z.string()).max(4).default([]),
+});
+
+/* -------------------------------------------------------------------------- */
 /* Inferred request DTO types                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -706,3 +738,7 @@ export type QualityCheckReportInput = z.infer<typeof qualityCheckReportSchema>;
 export type BatchDryRunPreviewInput = z.infer<typeof batchDryRunPreviewSchema>;
 export type AgentCrewPlanInput = z.infer<typeof agentCrewPlanSchema>;
 export type BenchmarkAnalysisReportInput = z.infer<typeof benchmarkAnalysisReportSchema>;
+export type BrainstormMessage = z.infer<typeof brainstormMessageSchema>;
+export type BrainstormDraft = z.infer<typeof brainstormDraftSchema>;
+export type BrainstormProjectInput = z.infer<typeof brainstormProjectSchema>;
+export type BrainstormProjectResponse = z.infer<typeof brainstormProjectResponseSchema>;

@@ -4,6 +4,7 @@ import {
   aiBreakdownSchema,
   aiPolishScriptSchema,
   batchGenerateAssetsSchema,
+  brainstormProjectSchema,
   generateAssetViewSchema,
   generateEpisodeScriptSchema,
   generateOutlineSchema,
@@ -38,6 +39,7 @@ import {
   runEpisodeQualityCheck,
 } from '../engines/quality-gate.js';
 import { detectImageFormat, generateImageWithProvider } from '../engines/ai-provider.js';
+import { brainstormProjectDraft } from '../engines/brainstorm-engine.js';
 import { renderAssetCard } from '../engines/visual-renderer.js';
 import { newId, type Actor } from '../lib/common.js';
 import { produceShotFrame } from '../services/frame-service.js';
@@ -631,6 +633,15 @@ export function createAiRouter(ctx: RouteContext): Router {
       highlights: result.highlights,
       engine: result.engine,
     });
+  });
+
+  /* --------------------- Conversational project setup --------------------- */
+
+  router.post('/api/ai/brainstorm-project', async (req, res) => {
+    const body = parseBody(brainstormProjectSchema, req);
+    const settings = ctx.store.getSettings();
+    const result = await brainstormProjectDraft(body, settings);
+    res.json(result);
   });
 
   /* --------------------- Outline & episode script ------------------------- */

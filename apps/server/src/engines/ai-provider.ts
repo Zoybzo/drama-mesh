@@ -629,7 +629,10 @@ function sleep(ms: number, signal?: AbortSignal | null): Promise<void> {
 
 export interface LlmChatInput {
   system: string;
-  user: string;
+  /** Latest user message (used when `messages` is omitted). */
+  user?: string;
+  /** Optional full multi-turn history; when non-empty it takes precedence over `user`. */
+  messages?: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>;
   temperature?: number;
   maxTokens?: number;
   timeoutMs?: number;
@@ -672,12 +675,13 @@ export async function tryLlmChat(
   validateExternalUrl(base);
   const url = `${base}/chat/completions`;
   const model = endpoint.model.trim() || 'gpt-4o-mini';
+  const history =
+    input.messages && input.messages.length > 0
+      ? input.messages
+      : [{ role: 'user' as const, content: input.user ?? '' }];
   const body: Record<string, unknown> = {
     model,
-    messages: [
-      { role: 'system', content: input.system },
-      { role: 'user', content: input.user },
-    ],
+    messages: [{ role: 'system', content: input.system }, ...history],
     temperature: input.temperature ?? 0.6,
     stream: false,
   };

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   AlertTriangle,
-  BookOpen,
   CheckCircle2,
   ChevronRight,
   Clapperboard,
@@ -11,6 +10,7 @@ import {
   Film,
   Lightbulb,
   Loader2,
+  MessageSquareText,
   Pencil,
   Plus,
   RefreshCw,
@@ -33,6 +33,7 @@ import {
 import { mediaUrl } from '../lib/api';
 import { useStudioStore } from '../store/useStudioStore';
 import ProjectEditModal from './ProjectEditModal';
+import { BrainstormProjectModal } from './BrainstormProjectModal';
 import {
   aspectLabel,
   cn,
@@ -51,7 +52,7 @@ const ASPECT_NOTES: Record<AspectRatio, string> = {
   '3:4': '漫剧画幅 · 小红书',
 };
 
-type EntryMode = 'idea' | 'adapt' | 'script_import';
+type EntryMode = 'outline' | 'script_import';
 
 interface EntryModeMeta {
   value: EntryMode;
@@ -64,20 +65,12 @@ interface EntryModeMeta {
 
 const ENTRY_MODES: readonly EntryModeMeta[] = [
   {
-    value: 'idea',
-    title: '一句话原创',
-    description: '输入核心脑洞，先生成大纲五件套与分集钩子',
-    modalHint: '创建后先进入「1 故事大纲」，输入核心脑洞生成大纲五件套与分集钩子。',
+    value: 'outline',
+    title: '灵感 / 故事改编',
+    description: '输入一句话脑洞或粘贴小说原文，生成大纲五件套与分集目录',
+    modalHint: '创建后先进入「1 故事大纲」，输入一句话灵感或粘贴小说 / 故事原文，生成大纲五件套、人物小传与分集目录。',
     submitLabel: '创建并进入大纲',
     icon: Lightbulb,
-  },
-  {
-    value: 'adapt',
-    title: '小说 / 故事改编',
-    description: '粘贴网文或梗概，拆解人物小传与分集目录',
-    modalHint: '创建后先进入「1 故事大纲」，粘贴网文或梗概并拆解人物小传与分集目录。',
-    submitLabel: '创建并进入大纲',
-    icon: BookOpen,
   },
   {
     value: 'script_import',
@@ -137,7 +130,8 @@ export default function ProjectHall() {
   const setSettingsModalOpen = useStudioStore((state) => state.setSettingsModalOpen);
 
   const [createOpen, setCreateOpen] = useState(false);
-  const [createMode, setCreateMode] = useState<EntryMode>('idea');
+  const [createMode, setCreateMode] = useState<EntryMode>('outline');
+  const [brainstormOpen, setBrainstormOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ProjectSummary | null>(null);
   const [editTarget, setEditTarget] = useState<ProjectSummary | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -167,8 +161,14 @@ export default function ProjectHall() {
   }, [projects, normalizedQuery]);
 
   const openCreate = (mode: EntryMode) => {
+    setBrainstormOpen(false);
     setCreateMode(mode);
     setCreateOpen(true);
+  };
+
+  const openBrainstorm = () => {
+    setCreateOpen(false);
+    setBrainstormOpen(true);
   };
 
   const handleOpen = async (projectId: string, tab: 'script' | 'storyboard' = 'script') => {
@@ -211,9 +211,37 @@ export default function ProjectHall() {
     }
   };
 
-  const entryCards = ENTRY_MODES.map((mode) => (
-    <ModeCard key={mode.value} mode={mode} onSelect={openCreate} />
-  ));
+  const entryCards = (
+    <>
+      <button
+        type="button"
+        onClick={openBrainstorm}
+        className="group flex items-center gap-3 rounded-[8px] border border-studio-border bg-studio-panel px-4 py-3.5 text-left transition-colors hover:border-studio-border-strong hover:bg-studio-raised"
+      >
+        <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[6px] border border-studio-border bg-studio-raised text-studio-text-secondary transition-colors group-hover:border-studio-accent/45 group-hover:text-studio-accent">
+          <MessageSquareText className="h-4 w-4" />
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex items-center gap-1.5 text-[13px] font-semibold text-studio-text">
+            边聊边构思
+            <span className="rounded-full border border-[#D99B38]/40 bg-[rgba(217,155,56,0.08)] px-1.5 py-0.5 text-[9px] font-medium leading-none text-studio-accent">
+              AI 共创
+            </span>
+          </span>
+          <span
+            className="mt-0.5 block truncate text-[11px] leading-4 text-studio-text-secondary"
+            title="只有模糊想法？先和 AI 聊出剧名、风格与设定，再确认建项"
+          >
+            只有模糊想法？先和 AI 聊出剧名、风格与设定，再确认建项
+          </span>
+        </span>
+        <ChevronRight className="h-4 w-4 shrink-0 text-studio-text-muted transition-colors group-hover:text-studio-accent" />
+      </button>
+      {ENTRY_MODES.map((mode) => (
+        <ModeCard key={mode.value} mode={mode} onSelect={openCreate} />
+      ))}
+    </>
+  );
 
   return (
     <div className="h-full overflow-y-auto bg-studio-bg">
@@ -279,7 +307,7 @@ export default function ProjectHall() {
             ) : null}
             <button
               type="button"
-              onClick={() => openCreate('idea')}
+              onClick={() => openCreate('outline')}
               className="btn btn-primary btn-sm"
             >
               <Plus className="h-3.5 w-3.5" />
@@ -598,7 +626,14 @@ export default function ProjectHall() {
       </main>
 
       {createOpen ? (
-        <CreateProjectDialog initialMode={createMode} onClose={() => setCreateOpen(false)} />
+        <CreateProjectDialog
+          initialMode={createMode}
+          onClose={() => setCreateOpen(false)}
+          onSwitchToBrainstorm={openBrainstorm}
+        />
+      ) : null}
+      {brainstormOpen ? (
+        <BrainstormProjectModal open onClose={() => setBrainstormOpen(false)} />
       ) : null}
       <ProjectEditModal project={editTarget} onClose={() => setEditTarget(null)} />
 
@@ -669,9 +704,11 @@ export default function ProjectHall() {
 function CreateProjectDialog({
   initialMode,
   onClose,
+  onSwitchToBrainstorm,
 }: {
   initialMode: EntryMode;
   onClose: () => void;
+  onSwitchToBrainstorm: () => void;
 }) {
   const createProject = useStudioStore((state) => state.createProject);
   const [mode, setMode] = useState<EntryMode>(initialMode);
@@ -751,15 +788,29 @@ function CreateProjectDialog({
               </p>
             </div>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            disabled={submitting}
-            className="btn btn-ghost !p-1.5"
-            aria-label="关闭新建项目弹窗"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={onSwitchToBrainstorm}
+              disabled={submitting}
+              className="btn btn-secondary btn-sm"
+              title="没想好？去边聊边构思，先和 AI 聊出提案再建项"
+            >
+              <MessageSquareText className="h-3.5 w-3.5 text-studio-accent" />
+              <span className="hidden md:inline">没想好？去边聊边构思</span>
+              <span className="md:hidden">边聊构思</span>
+              <ChevronRight className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={submitting}
+              className="btn btn-ghost !p-1.5"
+              aria-label="关闭新建项目弹窗"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         <div
@@ -774,7 +825,7 @@ function CreateProjectDialog({
                 当前：{currentMode.title}
               </span>
             </div>
-            <div className="grid gap-2 sm:grid-cols-3" role="group" aria-label="启动方式">
+            <div className="grid gap-2 sm:grid-cols-2" role="group" aria-label="启动方式">
               {ENTRY_MODES.map((item) => {
                 const Icon = item.icon;
                 const selected = mode === item.value;

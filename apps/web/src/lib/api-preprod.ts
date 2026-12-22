@@ -1,6 +1,8 @@
 import type {
   Asset,
   AssetReferenceView,
+  BrainstormProjectInput,
+  BrainstormProjectResponse,
   Episode,
   GenerateAssetViewInput,
   GenerateEpisodeScriptInput,
@@ -113,6 +115,14 @@ export const preprodApi = {
     );
   },
 
+  /** Multi-turn conversational project brainstorming (stateless; no DB writes). */
+  brainstormProject(input: BrainstormProjectInput): Promise<BrainstormProjectResponse> {
+    return request<BrainstormProjectResponse>('/api/ai/brainstorm-project', {
+      method: 'POST',
+      body: input,
+    });
+  },
+
   /** Generates a single multi-view reference anchor (front / closeup / side_90 / back / detail). */
   generateAssetView(
     assetId: string,
@@ -130,3 +140,4 @@ export const generateEpisodeScript = preprodApi.generateEpisodeScript;
 export const getEpisodeQualityCheck = preprodApi.getEpisodeQualityCheck;
 export const autoFixEpisodeQuality = preprodApi.autoFixEpisodeQuality;
 export const generateAssetView = preprodApi.generateAssetView;
+export const brainstormProject = preprodApi.brainstormProject;
