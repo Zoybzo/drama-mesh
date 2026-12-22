@@ -55,7 +55,12 @@ export default function ToastContainer() {
               {toast.title ? (
                 <p className="text-[13px] font-semibold text-slate-100">{toast.title}</p>
               ) : null}
-              <p className={cn('text-xs leading-5 text-slate-300', toast.title && 'mt-0.5')}>
+              <p
+                className={cn(
+                  'max-h-40 overflow-y-auto whitespace-pre-wrap break-all text-xs leading-5 text-slate-300 select-text',
+                  toast.title && 'mt-0.5',
+                )}
+              >
                 {toast.message}
               </p>
             </div>

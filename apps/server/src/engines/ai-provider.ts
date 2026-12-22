@@ -532,8 +532,8 @@ export async function fetchWithTimeout(
 
 async function readErrorSnippet(response: Response): Promise<string> {
   try {
-    const text = (await response.text()).replace(/\s+/g, ' ').trim();
-    return text.slice(0, 240);
+    const text = (await response.text()).trim();
+    return text.slice(0, 4000);
   } catch {
     return '';
   }

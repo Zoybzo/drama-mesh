@@ -1,7 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Check,
   CheckCircle2,
   ChevronDown,
+  Copy,
   Cpu,
   ExternalLink,
   Image as ImageIcon,
@@ -35,7 +37,7 @@ import {
 import { getProviderPresets } from '../lib/api-director';
 import { useStudioStore } from '../store/useStudioStore';
 import type { ProviderKind } from '../lib/api';
-import { cn, roleLabel } from '../lib/ui';
+import { cn, copyToClipboard, roleLabel } from '../lib/ui';
 
 interface EndpointDraft {
   enabled: boolean;
@@ -186,6 +188,7 @@ export default function SettingsModal() {
   const [mode, setMode] = useState<ProviderMode>('local_studio');
   const [draft, setDraft] = useState<DraftMap>(EMPTY_DRAFT);
   const [tests, setTests] = useState<Record<ProviderKind, TestState>>(EMPTY_TEST);
+  const [copiedErrorKind, setCopiedErrorKind] = useState<ProviderKind | null>(null);
   const [saving, setSaving] = useState(false);
   const [activeTab, setActiveTab] = useState<'engine' | 'agents'>('engine');
   const [presets, setPresets] = useState<readonly ProviderPreset[]>(PROVIDER_PRESETS);
@@ -1004,24 +1007,18 @@ export default function SettingsModal() {
                                   )}
                                   测试连接
                                 </button>
-                                {test.status === 'done' ? (
-                                  <span
-                                    className={cn(
-                                      'inline-flex min-w-0 items-center gap-1 text-[10px]',
-                                      test.ok ? 'text-emerald-300' : 'text-studio-danger',
-                                    )}
-                                  >
-                                    {test.ok ? (
-                                      <CheckCircle2 className="h-3 w-3 shrink-0" />
-                                    ) : (
-                                      <XCircle className="h-3 w-3 shrink-0" />
-                                    )}
-                                    <span className="max-w-[220px] truncate" title={test.message}>
-                                      {test.ok ? '连接成功' : test.message || '连接失败'}
-                                      {test.ok && test.latencyMs != null
-                                        ? ` · ${test.latencyMs}ms`
-                                        : ''}
+                                {test.status === 'done' && test.ok ? (
+                                  <span className="inline-flex items-center gap-1 text-[10px] text-emerald-300">
+                                    <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                    <span>
+                                      连接成功
+                                      {test.latencyMs != null ? ` · ${test.latencyMs}ms` : ''}
                                     </span>
+                                  </span>
+                                ) : test.status === 'done' && !test.ok ? (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-medium text-studio-danger">
+                                    <XCircle className="h-3 w-3 shrink-0" />
+                                    <span>连接失败</span>
                                   </span>
                                 ) : item.enabled ? (
                                   <span className="text-[10px] text-emerald-300/80">
@@ -1033,6 +1030,47 @@ export default function SettingsModal() {
                                   </span>
                                 )}
                               </div>
+                              {test.status === 'done' && !test.ok ? (
+                                <div
+                                  role="alert"
+                                  className="rounded-[6px] border border-studio-danger/35 bg-studio-danger/10 p-2.5 text-[11px] text-studio-danger"
+                                >
+                                  <div className="mb-1 flex items-center justify-between gap-2">
+                                    <span className="font-medium">完整报错信息</span>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const text = test.message || '连接失败';
+                                        void copyToClipboard(text).then((ok) => {
+                                          if (!ok) return;
+                                          setCopiedErrorKind(meta.kind);
+                                          window.setTimeout(() => {
+                                            setCopiedErrorKind((current) =>
+                                              current === meta.kind ? null : current,
+                                            );
+                                          }, 1800);
+                                        });
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded border border-studio-danger/35 bg-black/20 px-1.5 py-0.5 text-[10px] text-rose-200 transition hover:bg-black/35"
+                                    >
+                                      {copiedErrorKind === meta.kind ? (
+                                        <>
+                                          <Check className="h-2.5 w-2.5" />
+                                          已复制
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-2.5 w-2.5" />
+                                          复制
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                  <pre className="max-h-48 overflow-y-auto whitespace-pre-wrap break-all font-mono text-[10px] leading-4 text-rose-100 select-text">
+                                    {test.message || '连接失败'}
+                                  </pre>
+                                </div>
+                              ) : null}
                             </div>
                           ) : null}
                         </div>
