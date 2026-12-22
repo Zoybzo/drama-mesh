@@ -180,6 +180,23 @@ CREATE TABLE IF NOT EXISTS outline_chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_outline_chat_project ON outline_chat_messages(project_id, created_at);
 
+CREATE TABLE IF NOT EXISTS stage_chat_messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  stage TEXT NOT NULL,
+  episode_id TEXT,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  engine TEXT,
+  changes_summary TEXT,
+  previous_snapshot TEXT,
+  suggested_questions TEXT,
+  action_card TEXT,
+  action_card_submission TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_stage_chat_scope ON stage_chat_messages(project_id, stage, episode_id, created_at);
+
 CREATE TABLE IF NOT EXISTS render_jobs (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

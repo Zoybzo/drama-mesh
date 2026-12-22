@@ -13,6 +13,8 @@ import type {
   FrameTarget,
   OutlineChatMessage,
   PeerPresence,
+  StageChatMessage,
+  StageChatStage,
   Project,
   ProjectBundle,
   ProjectOutline,
@@ -429,6 +431,38 @@ function mapOutlineChat(row: Row): OutlineChatMessage {
     ...(actionCardSubmission ? { actionCardSubmission } : {}),
     createdAt: str(row, 'created_at'),
   };
+}
+
+function mapStageChat(row: Row): StageChatMessage {
+  const rawEngine = optStr(row, 'engine');
+  const rawStage = str(row, 'stage');
+  const stage: StageChatStage =
+    rawStage === 'assets' || rawStage === 'script' || rawStage === 'storyboard'
+      ? rawStage
+      : 'assets';
+  const actionCard = parseOptionalActionCard(row.action_card);
+  const actionCardSubmission = parseOptionalActionCardSubmission(row.action_card_submission);
+  return {
+    id: str(row, 'id'),
+    stage,
+    episodeId: optStr(row, 'episode_id') ?? null,
+    role: str(row, 'role') === 'assistant' ? 'assistant' : 'user',
+    content: str(row, 'content'),
+    engine: rawEngine === 'llm' || rawEngine === 'local' ? rawEngine : null,
+    changesSummary: optStr(row, 'changes_summary') ?? null,
+    suggestedQuestions: jsonArray<unknown>(row.suggested_questions).filter(
+      (item): item is string => typeof item === 'string' && item.trim().length > 0,
+    ),
+    ...(actionCard ? { actionCard } : {}),
+    ...(actionCardSubmission ? { actionCardSubmission } : {}),
+    createdAt: str(row, 'created_at'),
+  };
+}
+
+export interface StageChatPreviousSnapshot {
+  assets?: { updated: Asset[]; createdIds: string[] };
+  scenes?: { updated: ScriptScene[] };
+  shots?: { updated: Shot[] };
 }
 
 function mapJob(row: Row): RenderJob {
@@ -2019,6 +2053,153 @@ export class StudioStore {
 
   clearOutlineChatUndo(messageId: string): void {
     this.db.run('UPDATE outline_chat_messages SET previous_outline = NULL WHERE id = ?', messageId);
+  }
+
+  /* ---------------------------- Stage chat ------------------------------ */
+
+  listStageChat(
+    projectId: string,
+    stage: StageChatStage,
+    episodeId?: string | null,
+  ): StageChatMessage[] {
+    const episode = stage === 'assets' ? null : (episodeId ?? null);
+    const rows =
+      episode === null
+        ? this.db.all<Row>(
+            `SELECT id, project_id, stage, episode_id, role, content, engine, changes_summary,
+                    previous_snapshot, suggested_questions, action_card, action_card_submission, created_at
+             FROM stage_chat_messages
+             WHERE project_id = ? AND stage = ? AND episode_id IS NULL
+             ORDER BY created_at ASC, rowid ASC`,
+            projectId,
+            stage,
+          )
+        : this.db.all<Row>(
+            `SELECT id, project_id, stage, episode_id, role, content, engine, changes_summary,
+                    previous_snapshot, suggested_questions, action_card, action_card_submission, created_at
+             FROM stage_chat_messages
+             WHERE project_id = ? AND stage = ? AND episode_id = ?
+             ORDER BY created_at ASC, rowid ASC`,
+            projectId,
+            stage,
+            episode,
+          );
+    return rows.map(mapStageChat);
+  }
+
+  appendStageChat(input: {
+    projectId: string;
+    stage: StageChatStage;
+    episodeId?: string | null;
+    role: 'user' | 'assistant';
+    content: string;
+    engine?: 'llm' | 'local' | null;
+    changesSummary?: string | null;
+    previousSnapshot?: StageChatPreviousSnapshot | null;
+    suggestedQuestions?: string[];
+    actionCard?: ActionCard | null;
+    actionCardSubmission?: ActionCardSubmission | null;
+  }): StageChatMessage {
+    const id = newId('scm');
+    const ts = nowIso();
+    const episodeId = input.stage === 'assets' ? null : (input.episodeId ?? null);
+    const previousSnapshotJson =
+      input.previousSnapshot === undefined ? null : JSON.stringify(input.previousSnapshot);
+    const questions = (input.suggestedQuestions ?? [])
+      .map((question) => question.trim().slice(0, 200))
+      .filter((question) => question.length > 0)
+      .slice(0, 3);
+    const actionCardJson = input.actionCard ? JSON.stringify(input.actionCard) : null;
+    const actionCardSubmissionJson = input.actionCardSubmission
+      ? JSON.stringify(input.actionCardSubmission)
+      : null;
+    this.db.run(
+      `INSERT INTO stage_chat_messages
+        (id, project_id, stage, episode_id, role, content, engine, changes_summary, previous_snapshot, suggested_questions, action_card, action_card_submission, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.projectId,
+      input.stage,
+      episodeId,
+      input.role,
+      input.content,
+      input.engine ?? null,
+      input.changesSummary ?? null,
+      previousSnapshotJson,
+      questions.length > 0 ? JSON.stringify(questions) : null,
+      actionCardJson,
+      actionCardSubmissionJson,
+      ts,
+    );
+    const row = this.db.get<Row>('SELECT * FROM stage_chat_messages WHERE id = ?', id);
+    return mapStageChat(row!);
+  }
+
+  markStageChatCardSubmitted(
+    projectId: string,
+    messageId: string,
+    submission: ActionCardSubmission,
+  ): StageChatMessage | undefined {
+    const existing = this.db.get<Row>(
+      'SELECT * FROM stage_chat_messages WHERE id = ? AND project_id = ?',
+      messageId,
+      projectId,
+    );
+    if (!existing) return undefined;
+    this.db.run(
+      'UPDATE stage_chat_messages SET action_card_submission = ? WHERE id = ? AND project_id = ?',
+      JSON.stringify(submission),
+      messageId,
+      projectId,
+    );
+    const updated = this.db.get<Row>(
+      'SELECT * FROM stage_chat_messages WHERE id = ? AND project_id = ?',
+      messageId,
+      projectId,
+    );
+    return updated ? mapStageChat(updated) : undefined;
+  }
+
+  getLastUndoableStageChat(
+    projectId: string,
+    stage: StageChatStage,
+    episodeId?: string | null,
+  ): { id: string; previousSnapshot: StageChatPreviousSnapshot } | undefined {
+    const episode = stage === 'assets' ? null : (episodeId ?? null);
+    const row =
+      episode === null
+        ? this.db.get<Row>(
+            `SELECT id, previous_snapshot FROM stage_chat_messages
+             WHERE project_id = ? AND stage = ? AND episode_id IS NULL AND previous_snapshot IS NOT NULL
+             ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+            projectId,
+            stage,
+          )
+        : this.db.get<Row>(
+            `SELECT id, previous_snapshot FROM stage_chat_messages
+             WHERE project_id = ? AND stage = ? AND episode_id = ? AND previous_snapshot IS NOT NULL
+             ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+            projectId,
+            stage,
+            episode,
+          );
+    if (!row) return undefined;
+    const raw = row.previous_snapshot;
+    if (typeof raw !== 'string') return undefined;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+      return {
+        id: str(row, 'id'),
+        previousSnapshot: parsed as StageChatPreviousSnapshot,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  clearStageChatUndo(messageId: string): void {
+    this.db.run('UPDATE stage_chat_messages SET previous_snapshot = NULL WHERE id = ?', messageId);
   }
 
   /* ------------------------------ Jobs ---------------------------------- */
