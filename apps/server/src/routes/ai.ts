@@ -404,7 +404,12 @@ export function createAiRouter(ctx: RouteContext): Router {
     const existingAssets = ctx.store.listAssets(projectId);
 
     // 1) Plan first (may await an LLM); nothing is written if this fails.
-    const plan = await planBreakdown(body.scriptText, { settings, existingAssets });
+    const plan = await planBreakdown(body.scriptText, {
+      settings,
+      existingAssets,
+      pacing: body.pacing,
+      targetDurationSec: body.targetDurationSec,
+    });
 
     const existingEpisodes = ctx.store.listEpisodes(projectId);
     const maxNumber = existingEpisodes.reduce((max, item) => Math.max(max, item.episodeNumber), 0);
