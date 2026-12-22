@@ -429,12 +429,16 @@ export const updatePinSchema = requireAtLeastOneField(
 /* AI engines                                                                  */
 /* -------------------------------------------------------------------------- */
 
+export const breakdownPacingSchema = z.enum(['fast', 'standard', 'slow']);
+
 export const aiBreakdownSchema = z.object({
   scriptText: z.string().trim().min(1),
   episodeTitle: nonEmptyText.optional(),
   episodeNumber: z.number().int().min(1).optional(),
   autoCreateAssets: z.boolean().default(true),
   autoCreateShots: z.boolean().default(true),
+  pacing: breakdownPacingSchema.optional(),
+  targetDurationSec: z.number().min(1.5).max(15).optional(),
 });
 
 export const aiPolishScriptSchema = z.object({
@@ -500,6 +504,16 @@ export const generateEpisodeScriptSchema = z.object({
   episodeNumber: z.number().int().min(1),
   customNotes: optionalText.optional(),
   autoBreakdown: z.boolean().default(false),
+});
+
+export const assetSheetStyleSchema = z.enum([
+  'closeup_turnaround',
+  'headless_turnaround',
+  'portrait',
+]);
+
+export const generateAssetImageSchema = z.object({
+  sheetStyle: assetSheetStyleSchema.optional(),
 });
 
 export const generateAssetViewSchema = z.object({
@@ -809,6 +823,7 @@ export type ClaimShotInput = z.infer<typeof claimShotSchema>;
 export type GenerateFrameInput = z.infer<typeof generateFrameSchema>;
 export type CreatePinInput = z.infer<typeof createPinSchema>;
 export type UpdatePinInput = z.infer<typeof updatePinSchema>;
+export type BreakdownPacing = z.infer<typeof breakdownPacingSchema>;
 export type AiBreakdownInput = z.infer<typeof aiBreakdownSchema>;
 export type AiPolishScriptInput = z.infer<typeof aiPolishScriptSchema>;
 export type RoomPinInput = z.infer<typeof roomPinSchema>;
@@ -823,6 +838,8 @@ export type TtsProviderInput = z.infer<typeof ttsProviderInputSchema>;
 export type ProviderSettingsInput = z.infer<typeof providerSettingsInputSchema>;
 export type GenerateOutlineInput = z.infer<typeof generateOutlineSchema>;
 export type GenerateEpisodeScriptInput = z.infer<typeof generateEpisodeScriptSchema>;
+export type AssetSheetStyle = z.infer<typeof assetSheetStyleSchema>;
+export type GenerateAssetImageInput = z.infer<typeof generateAssetImageSchema>;
 export type GenerateAssetViewInput = z.infer<typeof generateAssetViewSchema>;
 export type ExtractLastFrameInput = z.infer<typeof extractLastFrameSchema>;
 export type BatchPreviewShotsInput = z.infer<typeof batchPreviewShotsSchema>;
