@@ -35,13 +35,14 @@ import {
   type BatchDryRunPreview,
   type AssetReferenceView,
   type AssetType,
+  type ProjectOutline,
   type ReferenceViewKind,
   type UpdateAssetInput,
   type WardrobeItemInput,
 } from '@drama-mesh/shared';
 import { mediaUrl } from '../lib/api';
 import { previewBatchAssets } from '../lib/api-director';
-import { generateAssetView } from '../lib/api-preprod';
+import { generateAssetView, importAssetsFromOutline } from '../lib/api-preprod';
 import { useStudioStore } from '../store/useStudioStore';
 import BatchDryRunModal from './BatchDryRunModal';
 import {
@@ -134,6 +135,107 @@ const ISSUE_FILTER_LABEL: Record<Exclude<IssueFilter, 'all'>, string> = {
   stale_views: '视图过期',
 };
 
+export interface PendingOutlineAsset {
+  type: AssetType;
+  name: string;
+  summary: string;
+  appearancePrompt: string;
+  voiceProfile: string;
+  note: string;
+  role: string;
+  tags: string[];
+}
+
+function outlineAssetKey(type: AssetType, name: string): string {
+  return `${type}:${name.trim().toLowerCase()}`;
+}
+
+/**
+ * Mirrors the server's outline → asset derivation so the UI preview always
+ * matches what `POST /api/projects/:projectId/assets/import-from-outline`
+ * will create. Existing assets are excluded by `(type, lowercased name)`.
+ */
+export function derivePendingOutlineAssets(
+  outline: ProjectOutline | null | undefined,
+  existingAssets: Asset[],
+): PendingOutlineAsset[] {
+  if (!outline) return [];
+  const characters = outline.characters ?? [];
+  const charactersByName = new Map<string, (typeof characters)[number]>();
+  for (const character of characters) {
+    const key = (character.name ?? '').trim().toLowerCase();
+    if (!key || charactersByName.has(key)) continue;
+    charactersByName.set(key, character);
+  }
+
+  const drafts: PendingOutlineAsset[] = [];
+  const seen = new Set<string>();
+  const addDraft = (
+    type: AssetType,
+    rawName: string,
+    note: string,
+    isNarrativeProp?: boolean,
+  ): void => {
+    const name = rawName.trim();
+    if (!name) return;
+    const key = outlineAssetKey(type, name);
+    if (seen.has(key)) return;
+    seen.add(key);
+
+    const trimmedNote = note.trim();
+    let summary = '';
+    let appearancePrompt = '';
+    let voiceProfile = '';
+    let role = '';
+    if (type === 'character') {
+      const character = charactersByName.get(name.toLowerCase());
+      role = character?.role?.trim() ?? '';
+      const parts: string[] = [];
+      const pushPart = (value: string | undefined): void => {
+        const trimmed = (value ?? '').trim();
+        if (!trimmed || parts.includes(trimmed)) return;
+        parts.push(trimmed);
+      };
+      pushPart(trimmedNote);
+      pushPart(character?.role);
+      pushPart(character?.motivation);
+      pushPart(character?.arc);
+      summary = parts.join('；');
+      appearancePrompt = character?.appearanceHint?.trim() || trimmedNote;
+      voiceProfile = character?.voiceHint?.trim() ?? '';
+    } else {
+      summary = trimmedNote;
+      appearancePrompt = trimmedNote;
+    }
+
+    const tags: string[] = [];
+    if (isNarrativeProp === true) tags.push('叙事关键道具');
+    tags.push('大纲导入');
+    drafts.push({
+      type,
+      name,
+      summary,
+      appearancePrompt,
+      voiceProfile,
+      note: trimmedNote,
+      role,
+      tags,
+    });
+  };
+
+  for (const hint of outline.assetHints ?? []) {
+    addDraft(hint.type, hint.name, hint.note ?? '', hint.isNarrativeProp);
+  }
+  for (const character of characters) {
+    addDraft('character', character.name, '', undefined);
+  }
+
+  const existingKeys = new Set(
+    existingAssets.map((asset) => outlineAssetKey(asset.type, asset.name)),
+  );
+  return drafts.filter((draft) => !existingKeys.has(outlineAssetKey(draft.type, draft.name)));
+}
+
 interface WardrobeDraft {
   key: string;
   id?: string;
@@ -211,6 +313,7 @@ export default function AssetBible() {
   const activeEntity = useStudioStore((state) => state.activeEntity);
   const renderJobs = useStudioStore((state) => state.renderJobs);
   const pushToast = useStudioStore((state) => state.pushToast);
+  const refreshBundle = useStudioStore((state) => state.refreshBundle);
 
   const [query, setQuery] = useState('');
   const [typeFilter, setTypeFilter] = useState<'all' | AssetType>('all');
@@ -220,8 +323,13 @@ export default function AssetBible() {
   const [batchStarting, setBatchStarting] = useState(false);
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const [batchDryRun, setBatchDryRun] = useState<BatchDryRunPreview | null>(null);
+  const [importingOutline, setImportingOutline] = useState(false);
 
   const assets = bundle?.assets ?? [];
+  const pendingOutlineAssets = useMemo(
+    () => derivePendingOutlineAssets(bundle?.project.outline, assets),
+    [bundle?.project.outline, assets],
+  );
   const shots = bundle?.shots ?? [];
   const assetsWithImage = assets.filter((asset) => Boolean(asset.referenceImageUrl)).length;
   const missingImageCount = assets.length - assetsWithImage;
@@ -312,6 +420,30 @@ export default function AssetBible() {
       });
     } finally {
       setBatchStarting(false);
+    }
+  };
+
+  const handleImportOutlineAssets = async () => {
+    if (!bundle || importingOutline) return;
+    setImportingOutline(true);
+    try {
+      const result = await importAssetsFromOutline(bundle.project.id);
+      await refreshBundle();
+      const skippedNote =
+        result.skippedCount > 0 ? `，跳过 ${result.skippedCount} 个已存在资产` : '';
+      pushToast({
+        tone: 'success',
+        title: '大纲资产已导入',
+        message: `已从大纲导入 ${result.created.length} 个资产${skippedNote}`,
+      });
+    } catch (error) {
+      pushToast({
+        tone: 'error',
+        title: '从大纲导入失败',
+        message: messageOf(error, '无法导入大纲资产，请稍后重试'),
+      });
+    } finally {
+      setImportingOutline(false);
     }
   };
 
@@ -506,6 +638,24 @@ export default function AssetBible() {
                 />
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                {pendingOutlineAssets.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleImportOutlineAssets()}
+                    disabled={importingOutline}
+                    className="btn btn-outline btn-xs"
+                    title="从故事大纲的叙事资产清单一键导入尚未创建的资产，已存在的资产不会被覆盖"
+                  >
+                    {importingOutline ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3 w-3" />
+                    )}
+                    {importingOutline
+                      ? '正在导入…'
+                      : `从大纲导入 (${pendingOutlineAssets.length})`}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => void handleBatchGenerate()}
@@ -605,7 +755,42 @@ export default function AssetBible() {
       {/* Grid */}
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto max-w-[1500px] px-4 py-5 sm:px-6">
-          {filtered.length === 0 ? (
+          {assets.length === 0 && pendingOutlineAssets.length > 0 ? (
+            <OutlineImportPreview
+              items={pendingOutlineAssets}
+              busy={importingOutline}
+              onImport={() => void handleImportOutlineAssets()}
+              onCreate={() => setCreateOpen(true)}
+            />
+          ) : (
+            <>
+              {assets.length > 0 && pendingOutlineAssets.length > 0 ? (
+                <div className="mb-4 flex flex-wrap items-center gap-2 rounded-xl border border-amber-400/35 bg-amber-400/[0.08] px-3 py-2">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-300" />
+                  <span className="text-xs font-medium text-amber-100">
+                    大纲里还有{' '}
+                    <span className="font-mono font-bold text-amber-200">
+                      {pendingOutlineAssets.length}
+                    </span>{' '}
+                    个叙事资产未建卡
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleImportOutlineAssets()}
+                    disabled={importingOutline}
+                    className="btn btn-outline btn-xs ml-auto"
+                    title="一键补齐大纲中尚未建卡的叙事资产，已存在资产不会被覆盖"
+                  >
+                    {importingOutline ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Upload className="h-3 w-3" />
+                    )}
+                    {importingOutline ? '导入中…' : '一键补齐'}
+                  </button>
+                </div>
+              ) : null}
+              {filtered.length === 0 ? (
             <div className="panel flex flex-col items-center justify-center gap-3 px-6 py-16 text-center">
               <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-amber-400/30 bg-amber-400/10 text-amber-300">
                 {assets.length === 0 ? (
@@ -841,6 +1026,8 @@ export default function AssetBible() {
               })}
             </div>
           )}
+            </>
+          )}
         </div>
       </div>
 
@@ -870,6 +1057,98 @@ export default function AssetBible() {
         />
       ) : null}
     </div>
+  );
+}
+
+function OutlineImportPreview({
+  items,
+  busy,
+  onImport,
+  onCreate,
+}: {
+  items: PendingOutlineAsset[];
+  busy: boolean;
+  onImport: () => void;
+  onCreate: () => void;
+}) {
+  const characterCount = items.filter((item) => item.type === 'character').length;
+  const sceneCount = items.filter((item) => item.type === 'scene').length;
+  const propCount = items.filter((item) => item.type === 'prop').length;
+  return (
+    <section className="panel overflow-hidden">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.07] bg-gradient-to-r from-amber-400/[0.08] via-transparent to-transparent px-4 py-3.5 sm:px-5">
+        <div className="flex items-start gap-2.5">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/35 bg-amber-400/10 text-amber-300">
+            <Sparkles className="h-4.5 w-4.5" />
+          </div>
+          <div>
+            <h3 className="text-sm font-bold text-white">大纲已提取叙事资产，可直接一键建卡</h3>
+            <p className="mt-0.5 text-[11px] leading-4 text-slate-400">
+              共 {items.length} 项：角色 {characterCount} · 场景 {sceneCount} · 道具 {propCount}。导入后写入定妆库，可继续补充设定并生成视觉卡。
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={onCreate}
+            disabled={busy}
+            className="btn btn-secondary btn-sm"
+          >
+            <Plus className="h-3.5 w-3.5" />
+            手动新建资产
+          </button>
+          <button
+            type="button"
+            onClick={onImport}
+            disabled={busy}
+            className="btn btn-primary btn-sm"
+          >
+            {busy ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Upload className="h-3.5 w-3.5" />
+            )}
+            {busy ? '正在导入…' : `一键导入全部 (${items.length})`}
+          </button>
+        </div>
+      </div>
+      <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
+        {items.map((item) => {
+          const style = TYPE_STYLE[item.type];
+          const Icon = style.icon;
+          const isKeyProp = item.tags.includes('叙事关键道具');
+          const detail = [item.role, item.note].filter(Boolean).join(' · ') || item.summary;
+          return (
+            <div
+              key={`${item.type}:${item.name.toLowerCase()}`}
+              className="rounded-xl border border-white/[0.07] bg-[#161618] p-3 transition hover:border-amber-400/35"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold',
+                    style.badge,
+                  )}
+                >
+                  <Icon className="h-3 w-3" />
+                  {assetTypeLabel(item.type)}
+                </span>
+                {isKeyProp ? (
+                  <span className="rounded-full border border-amber-400/40 bg-amber-400/10 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200">
+                    关键道具
+                  </span>
+                ) : null}
+              </div>
+              <h4 className="mt-2 truncate text-sm font-bold text-white">{item.name}</h4>
+              <p className="mt-1 line-clamp-2 min-h-[32px] text-[11px] leading-4 text-slate-400">
+                {detail || '大纲已列出，等待补充设定…'}
+              </p>
+            </div>
+          );
+        })}
+      </div>
+    </section>
   );
 }
 

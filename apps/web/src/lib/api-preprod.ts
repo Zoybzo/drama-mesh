@@ -65,6 +65,13 @@ export interface GenerateAssetViewResponse {
   revision: number;
 }
 
+export interface ImportOutlineAssetsResponse {
+  created: Asset[];
+  skippedCount: number;
+  totalHints: number;
+  revision: number;
+}
+
 export type {
   ActionCard,
   ActionCardOption,
@@ -201,6 +208,14 @@ export const preprodApi = {
       body: input,
     });
   },
+
+  /** Idempotently imports narrative assets from the saved story outline. */
+  importAssetsFromOutline(projectId: string): Promise<ImportOutlineAssetsResponse> {
+    return request<ImportOutlineAssetsResponse>(
+      `/api/projects/${enc(projectId)}/assets/import-from-outline`,
+      { method: 'POST' },
+    );
+  },
 };
 
 export const generateOutline = preprodApi.generateOutline;
@@ -213,3 +228,4 @@ export const getOutlineChat = preprodApi.getOutlineChat;
 export const seedOutlineChat = preprodApi.seedOutlineChat;
 export const sendOutlineChatMessage = preprodApi.sendOutlineChatMessage;
 export const undoOutlineChat = preprodApi.undoOutlineChat;
+export const importAssetsFromOutline = preprodApi.importAssetsFromOutline;
