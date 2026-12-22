@@ -94,6 +94,7 @@ export const QUALITY_STAGE_VALUES = [
   'timeline',
 ] as const;
 export const PROVIDER_PRESET_KINDS = [
+  'opencode_go',
   'siliconflow',
   'compshare',
   'qiniu_ai',
@@ -715,6 +716,14 @@ export interface ProviderPreset {
 }
 
 export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
+  {
+    id: 'opencode_go',
+    name: 'OpenCode Go',
+    description: '官方 OpenAI 兼容聚合端点，覆盖 DeepSeek / GLM / Kimi 等模型，适合剧本拆解与对话构思。',
+    llm: { baseUrl: 'https://opencode.ai/inference/go/openai/v1', model: 'deepseek-v4.1-flash' },
+    docsHint: '在 OpenCode Go 控制台创建 API Key，使用官方 OpenAI 兼容端点 https://opencode.ai/inference/go/openai/v1；默认推荐 deepseek-v4.1-flash，也可一键切换 deepseek-v4-pro / glm-5.3 / kimi-k3.1-pro。',
+    perkBadge: '推荐',
+  },
   {
     id: 'siliconflow',
     name: '硅基流动 SiliconFlow',

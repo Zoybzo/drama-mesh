@@ -9,6 +9,7 @@ import {
   Lightbulb,
   Loader2,
   MessageSquareText,
+  RotateCcw,
   Send,
   Sparkles,
   Wand2,
@@ -53,6 +54,18 @@ interface DraftFormState {
 }
 
 type SubmitStage = 'idle' | 'creating' | 'outlining';
+
+interface PersistedBrainstormState {
+  messages: ChatEntry[];
+  draft: DraftFormState;
+  engine: 'llm' | 'local' | null;
+  autoOutline: boolean;
+  autoOutlineTouched: boolean;
+}
+
+const DRAFT_STORAGE_KEY = 'dramamesh.brainstorm_draft.v1';
+const PERSISTED_MESSAGES_LIMIT = 200;
+const PERSISTED_MESSAGE_CONTENT_LIMIT = 12000;
 
 const EMPTY_DRAFT: DraftFormState = {
   title: '',
@@ -169,6 +182,89 @@ function mergeServerDraft(
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasMeaningfulDraft(draft: DraftFormState): boolean {
+  return (
+    draft.title.trim().length > 0 ||
+    draft.logline.trim().length > 0 ||
+    draft.genre.trim().length > 0 ||
+    draft.aspectRatio.length > 0 ||
+    draft.visualStyle.length > 0 ||
+    draft.targetEpisodesInput.trim().length > 0 ||
+    draft.outlineSourceText.trim().length > 0
+  );
+}
+
+function sanitizeDraft(raw: unknown): DraftFormState {
+  if (!isRecord(raw)) return EMPTY_DRAFT;
+  const text = (key: keyof DraftFormState, maxLength: number): string => {
+    const value = raw[key];
+    return typeof value === 'string' ? value.slice(0, maxLength) : '';
+  };
+  const aspectRatioRaw = raw.aspectRatio;
+  const visualStyleRaw = raw.visualStyle;
+  return {
+    title: text('title', 80),
+    logline: text('logline', 500),
+    genre: text('genre', 60),
+    aspectRatio:
+      typeof aspectRatioRaw === 'string' && isAspectRatio(aspectRatioRaw) ? aspectRatioRaw : '',
+    visualStyle:
+      typeof visualStyleRaw === 'string' && isVisualStyle(visualStyleRaw) ? visualStyleRaw : '',
+    targetEpisodesInput: text('targetEpisodesInput', 16),
+    outlineSourceText: text('outlineSourceText', 12000),
+  };
+}
+
+function sanitizeMessages(raw: unknown): ChatEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const sanitized: ChatEntry[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    if (typeof item.id !== 'string' || item.id.length === 0) continue;
+    if (item.role !== 'user' && item.role !== 'assistant') continue;
+    if (typeof item.content !== 'string') continue;
+    const suggestions = Array.isArray(item.suggestions)
+      ? item.suggestions
+          .filter((suggestion): suggestion is string => typeof suggestion === 'string')
+          .map((suggestion) => suggestion.slice(0, 500))
+          .slice(0, 4)
+      : [];
+    sanitized.push({
+      id: item.id.slice(0, 120),
+      role: item.role,
+      content: item.content.slice(0, PERSISTED_MESSAGE_CONTENT_LIMIT),
+      ...(suggestions.length > 0 ? { suggestions } : {}),
+    });
+  }
+  return sanitized.slice(-PERSISTED_MESSAGES_LIMIT);
+}
+
+function loadPersistedState(): PersistedBrainstormState | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.localStorage.getItem(DRAFT_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed)) return null;
+    const messages = sanitizeMessages(parsed.messages);
+    const draft = sanitizeDraft(parsed.draft);
+    const engine =
+      parsed.engine === 'llm' || parsed.engine === 'local' ? parsed.engine : null;
+    const autoOutline = parsed.autoOutline === true;
+    const autoOutlineTouched = parsed.autoOutlineTouched === true;
+    const hasContent =
+      messages.length > 0 || hasMeaningfulDraft(draft) || engine !== null;
+    if (!hasContent) return null;
+    return { messages, draft, engine, autoOutline, autoOutlineTouched };
+  } catch {
+    return null;
+  }
+}
+
 function FieldStatus({ filled }: { filled: boolean }) {
   return (
     <span
@@ -199,20 +295,31 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
   const refreshBundle = useStudioStore((state) => state.refreshBundle);
   const pushToast = useStudioStore((state) => state.pushToast);
 
-  const [messages, setMessages] = useState<ChatEntry[]>([]);
+  const [initialPersisted] = useState<PersistedBrainstormState | null>(() =>
+    loadPersistedState(),
+  );
+  const [messages, setMessages] = useState<ChatEntry[]>(() => initialPersisted?.messages ?? []);
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [inputError, setInputError] = useState('');
-  const [engine, setEngine] = useState<'llm' | 'local' | null>(null);
-  const [draft, setDraft] = useState<DraftFormState>(EMPTY_DRAFT);
-  const [autoOutline, setAutoOutline] = useState(false);
-  const [autoOutlineTouched, setAutoOutlineTouched] = useState(false);
+  const [engine, setEngine] = useState<'llm' | 'local' | null>(
+    () => initialPersisted?.engine ?? null,
+  );
+  const [draft, setDraft] = useState<DraftFormState>(
+    () => initialPersisted?.draft ?? EMPTY_DRAFT,
+  );
+  const [autoOutline, setAutoOutline] = useState(() => initialPersisted?.autoOutline ?? false);
+  const [autoOutlineTouched, setAutoOutlineTouched] = useState(
+    () => initialPersisted?.autoOutlineTouched ?? false,
+  );
+  const [restored, setRestored] = useState(() => initialPersisted !== null);
   const [submitStage, setSubmitStage] = useState<SubmitStage>('idle');
   const [createError, setCreateError] = useState('');
 
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const skipPersistRef = useRef(false);
 
   const submitting = submitStage !== 'idle';
   const hasOutline = draft.outlineSourceText.trim().length > 0;
@@ -230,6 +337,28 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     if (autoOutlineTouched) return;
     setAutoOutline(draft.outlineSourceText.trim().length > 0);
   }, [autoOutlineTouched, draft.outlineSourceText]);
+
+  useEffect(() => {
+    if (skipPersistRef.current || typeof window === 'undefined') return;
+    try {
+      const hasContent =
+        messages.length > 0 || hasMeaningfulDraft(draft) || engine !== null;
+      if (hasContent) {
+        const payload: PersistedBrainstormState = {
+          messages,
+          draft,
+          engine,
+          autoOutline,
+          autoOutlineTouched,
+        };
+        window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(payload));
+      } else {
+        window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+      }
+    } catch {
+      /* localStorage unavailable (private mode / quota) — keep state in memory */
+    }
+  }, [messages, draft, engine, autoOutline, autoOutlineTouched]);
 
   useEffect(() => {
     const el = chatScrollRef.current;
@@ -250,6 +379,26 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     setInput('');
     setInputError('');
     setEngine(null);
+    inputRef.current?.focus();
+  };
+
+  const restartDraft = () => {
+    if (sending || submitting) return;
+    skipPersistRef.current = false;
+    setMessages([]);
+    setInput('');
+    setInputError('');
+    setEngine(null);
+    setDraft(EMPTY_DRAFT);
+    setAutoOutline(false);
+    setAutoOutlineTouched(false);
+    setCreateError('');
+    setRestored(false);
+    try {
+      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      /* ignore */
+    }
     inputRef.current?.focus();
   };
 
@@ -300,6 +449,7 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
       setEngine(response.engine);
       setDraft((prev) => mergeServerDraft(prev, snapshot, response.draft));
     } catch (error) {
+      setMessages((prev) => prev.filter((message) => message.id !== userMessage.id));
       setInputError(messageOf(error, '发送失败，请检查网络或稍后重试'));
       setInput((prev) => prev || content);
     } finally {
@@ -347,6 +497,13 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     if (!project) {
       setSubmitStage('idle');
       return;
+    }
+
+    skipPersistRef.current = true;
+    try {
+      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      /* ignore */
     }
 
     if (generate) {
@@ -450,6 +607,16 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
               <div className="flex shrink-0 items-center gap-1">
                 <button
                   type="button"
+                  onClick={restartDraft}
+                  disabled={sending || submitting}
+                  className="btn btn-ghost btn-sm"
+                  title="清空对话、右侧提案与本地草稿，重新开始"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">重新开始</span>
+                </button>
+                <button
+                  type="button"
                   onClick={resetChat}
                   disabled={sending || (messages.length === 0 && !input)}
                   className="btn btn-ghost btn-sm"
@@ -469,6 +636,14 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
                 </button>
               </div>
             </header>
+
+            {restored && (
+              <div className="flex shrink-0 items-center gap-1.5 border-b border-studio-border-soft bg-[rgba(217,155,56,0.06)] px-4 py-1.5 text-[11px] text-studio-text-secondary">
+                <RotateCcw className="h-3 w-3 shrink-0 text-studio-accent" />
+                <span>已恢复上次构思</span>
+                <span className="text-studio-text-muted">· 对话与右侧提案已自动保存</span>
+              </div>
+            )}
 
             <div ref={chatScrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-4 py-4">
               {/* Greeting + inspiration starters */}

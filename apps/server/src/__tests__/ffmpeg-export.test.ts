@@ -1677,11 +1677,12 @@ describe('Wave 4B extract-last-frame, dry-run previews, production pack, loudnor
     expect(probedDuration).toBeLessThan(shots.length * 1.0);
   });
 
-  it('serves nine platform provider presets and persists/deletes agent prompt overrides', async () => {
+  it('serves ten platform provider presets and persists/deletes agent prompt overrides', async () => {
     const presetsRes = await api<any>(t.baseUrl, 'GET', '/api/settings/presets');
     expect(presetsRes.status).toBe(200);
-    expect(presetsRes.body.presets).toHaveLength(9);
+    expect(presetsRes.body.presets).toHaveLength(10);
     expect(presetsRes.body.presets.map((preset: any) => preset.id)).toEqual([
+      'opencode_go',
       'siliconflow',
       'compshare',
       'qiniu_ai',
@@ -1696,6 +1697,10 @@ describe('Wave 4B extract-last-frame, dry-run previews, production pack, loudnor
       expect(preset.name).toBeTruthy();
       expect(preset.docsHint).toBeTruthy();
     }
+    const opencodeGo = presetsRes.body.presets.find((preset: any) => preset.id === 'opencode_go');
+    expect(opencodeGo?.llm?.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1');
+    expect(opencodeGo?.llm?.model).toBe('deepseek-v4.1-flash');
+    expect(opencodeGo?.signupUrl).toBeUndefined();
 
     const base = localProviderSettings();
     const saveRes = await api<any>(t.baseUrl, 'PUT', '/api/settings/providers', {

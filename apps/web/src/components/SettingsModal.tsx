@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2,
+  ChevronDown,
   Cpu,
   ExternalLink,
   Image as ImageIcon,
@@ -49,6 +50,16 @@ interface EndpointDraft {
 
 type DraftMap = Record<ProviderKind, EndpointDraft>;
 type TestState = { status: 'idle' | 'testing' | 'done'; ok?: boolean; message?: string; latencyMs?: number };
+type ExpandedMap = Record<ProviderKind, boolean>;
+
+const PROVIDER_KINDS: ProviderKind[] = ['llm', 'image', 'video', 'tts'];
+
+const OPENCODE_GO_MODEL_PRESETS = [
+  'deepseek-v4.1-flash',
+  'deepseek-v4-pro',
+  'glm-5.3',
+  'kimi-k3.1-pro',
+] as const;
 
 const EMPTY_DRAFT: DraftMap = {
   llm: { enabled: false, baseUrl: '', apiKey: '', model: '' },
@@ -64,6 +75,13 @@ const EMPTY_TEST: Record<ProviderKind, TestState> = {
   tts: { status: 'idle' },
 };
 
+const DEFAULT_EXPANDED: ExpandedMap = {
+  llm: true,
+  image: false,
+  video: false,
+  tts: false,
+};
+
 const PROVIDER_META: Array<{
   kind: ProviderKind;
   title: string;
@@ -71,43 +89,38 @@ const PROVIDER_META: Array<{
   icon: typeof Cpu;
   baseUrlPlaceholder: string;
   modelPlaceholder: string;
-  accent: string;
 }> = [
   {
     kind: 'llm',
-    title: 'LLM 剧本大脑',
-    subtitle: '剧本拆解 · 台词润色 · 分镜提示词',
+    title: 'LLM 剧本与对话大脑',
+    subtitle: '剧本拆解 · 对话构思 · 分镜提示词',
     icon: Sparkles,
     baseUrlPlaceholder: 'https://api.openai.com/v1',
-    modelPlaceholder: 'gpt-4o-mini / deepseek-chat',
-    accent: 'text-amber-300 border-amber-400/30 bg-amber-400/10',
+    modelPlaceholder: 'gpt-4o-mini / deepseek-v4.1-flash',
   },
   {
     kind: 'image',
-    title: 'Image 定妆与关键帧',
-    subtitle: '角色定妆卡 · 首尾帧画面生成',
+    title: 'Image 生图',
+    subtitle: '角色定妆 · 首尾帧画面',
     icon: ImageIcon,
     baseUrlPlaceholder: 'https://api.openai.com/v1',
     modelPlaceholder: 'gpt-image-1 / flux-schnell',
-    accent: 'text-cyan-300 border-cyan-400/30 bg-cyan-400/10',
   },
   {
     kind: 'video',
-    title: 'Video 镜头视频',
+    title: 'Video 视频',
     subtitle: '图生视频 · 镜头动态预演',
     icon: Video,
     baseUrlPlaceholder: 'https://api.example.com/v1',
     modelPlaceholder: 'video-model-id',
-    accent: 'text-violet-300 border-violet-400/30 bg-violet-400/10',
   },
   {
     kind: 'tts',
-    title: 'TTS 角色配音',
+    title: 'TTS 配音',
     subtitle: '角色音色 · 对白自动配音',
     icon: Mic,
     baseUrlPlaceholder: 'https://api.openai.com/v1',
     modelPlaceholder: 'tts-1 / cosyvoice',
-    accent: 'text-emerald-300 border-emerald-400/30 bg-emerald-400/10',
   },
 ];
 
@@ -179,6 +192,8 @@ export default function SettingsModal() {
   const [activePresetId, setActivePresetId] = useState<string | null>(null);
   const [agentPrompts, setAgentPrompts] = useState<AgentPromptOverrides>({});
   const [dirty, setDirty] = useState(false);
+  const [expanded, setExpanded] = useState<ExpandedMap>(DEFAULT_EXPANDED);
+  const [videoAdvancedOpen, setVideoAdvancedOpen] = useState(false);
   const dirtyRef = useRef(false);
 
   useEffect(() => {
@@ -187,6 +202,8 @@ export default function SettingsModal() {
     if (!settingsModalOpen) return;
     setTests(EMPTY_TEST);
     setActivePresetId(null);
+    setExpanded({ ...DEFAULT_EXPANDED });
+    setVideoAdvancedOpen(false);
     const state = useStudioStore.getState();
     if (!state.providers && !state.providersLoading) {
       void loadProviders();
@@ -233,7 +250,7 @@ export default function SettingsModal() {
   }, [settingsModalOpen, setSettingsModalOpen]);
 
   const hybridConfiguredCount = useMemo(() => {
-    return (['llm', 'image', 'video', 'tts'] as ProviderKind[]).filter(
+    return PROVIDER_KINDS.filter(
       (kind) => draft[kind].enabled && draft[kind].baseUrl.trim(),
     ).length;
   }, [draft]);
@@ -252,6 +269,10 @@ export default function SettingsModal() {
     presets.find((item) => item.id === activePresetId) ??
     PROVIDER_PRESETS.find((item) => item.id === activePresetId) ??
     null;
+
+  const showOpenCodeModels =
+    activePresetId === 'opencode_go' ||
+    draft.llm.baseUrl.includes('opencode.ai/inference/go');
 
   const buildInput = (): ProviderSettingsInput => {
     const normalizedAgentPrompts: AgentPromptOverrides = {};
@@ -312,8 +333,7 @@ export default function SettingsModal() {
     setActivePresetId(preset.id);
     setDraft((current) => {
       const next: DraftMap = { ...current };
-      const kinds: ProviderKind[] = ['llm', 'image', 'video', 'tts'];
-      for (const kind of kinds) {
+      for (const kind of PROVIDER_KINDS) {
         const presetEndpoint = preset[kind];
         if (!presetEndpoint) continue;
         const existing = current[kind];
@@ -377,8 +397,8 @@ export default function SettingsModal() {
     if (mode === 'local_studio') {
       pushToast({
         tone: 'info',
-        title: '离线 Local Studio',
-        message: '当前为零配置离线引擎，无需外部连接；切换到混合模式后可测试外部 API。',
+        title: '离线预演',
+        message: '当前为零配置离线引擎，无需外部连接；切换到在线模型（API）后可测试外部 API。',
       });
       return;
     }
@@ -421,28 +441,33 @@ export default function SettingsModal() {
         if (event.target === event.currentTarget) setSettingsModalOpen(false);
       }}
     >
-      <div className="modal-card max-w-4xl" role="dialog" aria-modal="true" aria-label="AI 引擎设置">
+      <div
+        className="modal-card max-w-3xl overflow-hidden"
+        role="dialog"
+        aria-modal="true"
+        aria-label="AI 引擎设置"
+      >
         {/* Header */}
-        <div className="flex items-center justify-between gap-4 border-b border-studio-border/80 px-6 py-4">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-amber-400/35 bg-amber-400/10 text-amber-300">
-              <Cpu className="h-5 w-5" />
+        <div className="flex items-center justify-between gap-4 border-b border-studio-border bg-studio-panel/60 px-5 py-3.5">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[8px] border border-studio-border bg-studio-raised text-studio-accent">
+              <Cpu className="h-4 w-4" />
             </div>
-            <div>
-              <h2 className="text-base font-bold tracking-tight text-white">
+            <div className="min-w-0">
+              <h2 className="truncate text-sm font-semibold tracking-tight text-studio-text">
                 {activeTab === 'engine' ? 'AI 引擎设置' : 'AI 剧组 Agent 提示词'}
               </h2>
-              <p className="text-[11px] text-slate-400">
+              <p className="truncate text-[11px] text-studio-text-secondary">
                 {activeTab === 'engine'
-                  ? '默认零配置离线运行；也可接入外部兼容 API 获得更强的拆解与生图能力。'
-                  : '在线定制 5 类剧组 Agent 的 System Prompt，留空即恢复内置默认。'}
+                  ? '离线零配置即可创作，也可接入外部兼容 API 获得更强的拆解与生图能力。'
+                  : '按需定制 5 类剧组 Agent 的 System Prompt，留空即恢复内置默认。'}
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={() => setSettingsModalOpen(false)}
-            className="rounded-lg border border-studio-border bg-studio-panel/70 p-2 text-slate-400 transition hover:text-white"
+            className="shrink-0 rounded-[6px] border border-studio-border bg-studio-bg p-1.5 text-studio-text-secondary transition-colors hover:border-studio-border-strong hover:text-studio-text"
             aria-label="关闭 AI 引擎设置"
           >
             <X className="h-4 w-4" />
@@ -450,11 +475,14 @@ export default function SettingsModal() {
         </div>
 
         {/* Body */}
-        <div className="space-y-5 overflow-y-auto px-6 py-5" style={{ maxHeight: 'calc(88vh - 140px)' }}>
+        <div
+          className="min-h-0 space-y-4 overflow-y-auto px-5 py-4"
+          style={{ maxHeight: 'calc(88vh - 150px)' }}
+        >
           {/* Top tabs */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border/70 pb-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-studio-border-soft pb-3">
             <div
-              className="inline-flex rounded-xl border border-studio-border bg-black/30 p-0.5"
+              className="inline-flex rounded-[8px] border border-studio-border bg-studio-bg p-0.5"
               role="tablist"
               aria-label="AI 设置分类"
             >
@@ -464,10 +492,10 @@ export default function SettingsModal() {
                 aria-selected={activeTab === 'engine'}
                 onClick={() => setActiveTab('engine')}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-semibold transition',
+                  'inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[11px] font-semibold transition-colors',
                   activeTab === 'engine'
-                    ? 'bg-amber-400/15 text-amber-200 shadow-[inset_0_0_0_1px_rgba(245,158,11,0.35)]'
-                    : 'text-slate-400 hover:text-slate-100',
+                    ? 'bg-[rgba(217,155,56,0.14)] text-studio-accent'
+                    : 'text-studio-text-secondary hover:text-studio-text',
                 )}
               >
                 <Cpu className="h-3.5 w-3.5" />
@@ -479,22 +507,22 @@ export default function SettingsModal() {
                 aria-selected={activeTab === 'agents'}
                 onClick={() => setActiveTab('agents')}
                 className={cn(
-                  'inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-semibold transition',
+                  'inline-flex items-center gap-1.5 rounded-[6px] px-3 py-1.5 text-[11px] font-semibold transition-colors',
                   activeTab === 'agents'
-                    ? 'bg-violet-500/20 text-violet-100 shadow-[inset_0_0_0_1px_rgba(139,92,246,0.4)]'
-                    : 'text-slate-400 hover:text-slate-100',
+                    ? 'bg-[rgba(217,155,56,0.14)] text-studio-accent'
+                    : 'text-studio-text-secondary hover:text-studio-text',
                 )}
               >
                 <Wand2 className="h-3.5 w-3.5" />
                 AI 剧组 Agent 提示词
                 {agentOverrideCount > 0 ? (
-                  <span className="rounded-full border border-violet-400/40 bg-violet-500/20 px-1.5 py-0.5 text-[9px] font-bold text-violet-100">
+                  <span className="rounded-full border border-[#D99B38]/40 bg-[rgba(217,155,56,0.12)] px-1.5 py-0.5 text-[9px] font-semibold leading-none text-studio-accent">
                     {agentOverrideCount}
                   </span>
                 ) : null}
               </button>
             </div>
-            <span className="text-[10px] text-slate-500">
+            <span className="text-[10px] text-studio-text-muted">
               {activeTab === 'engine'
                 ? '配置外部模型端点与运行模式'
                 : '定制剧组 5 类 Agent 的 System Prompt'}
@@ -503,487 +531,536 @@ export default function SettingsModal() {
 
           {activeTab === 'engine' ? (
             <>
-          {/* Mode selector */}
-          <section>
-            <div className="eyebrow mb-2">运行模式</div>
-            <div className="grid gap-3 sm:grid-cols-2">
-              <button
-                type="button"
-                onClick={() => {
-                  markDirty();
-                  setMode('local_studio');
-                }}
-                className={cn(
-                  'group relative overflow-hidden rounded-xl border p-4 text-left transition',
-                  mode === 'local_studio'
-                    ? 'border-amber-400/60 bg-amber-400/[0.08] shadow-[0_0_0_1px_rgba(245,158,11,0.25),0_12px_30px_-18px_rgba(245,158,11,0.4)]'
-                    : 'border-studio-border bg-studio-panel/60 hover:border-studio-border-strong hover:bg-studio-raised/60',
-                )}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Zap className="h-4 w-4 text-amber-300" />
-                    <span className="text-sm font-bold text-white">离线 Local Studio 引擎</span>
-                  </div>
-                  <span
+              {/* Compact mode switch */}
+              <section className="flex flex-wrap items-center justify-between gap-2.5">
+                <div
+                  className="inline-flex rounded-[8px] border border-studio-border bg-studio-bg p-0.5"
+                  role="group"
+                  aria-label="运行模式"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'local_studio'}
+                    onClick={() => {
+                      markDirty();
+                      setMode('local_studio');
+                    }}
                     className={cn(
-                      'mt-0.5 h-4 w-4 shrink-0 rounded-full border-2 transition',
+                      'inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-[11px] font-medium transition-colors',
                       mode === 'local_studio'
-                        ? 'border-amber-400 bg-amber-400 shadow-[inset_0_0_0_2px_#111520]'
-                        : 'border-slate-600',
+                        ? 'bg-[rgba(217,155,56,0.16)] text-studio-accent'
+                        : 'text-studio-text-secondary hover:text-studio-text',
                     )}
-                  />
+                    title="离线预演：免 Key 本地合成"
+                  >
+                    <Zap className="h-3 w-3" />
+                    离线预演
+                    <span className="hidden text-[10px] font-normal text-studio-text-muted sm:inline">
+                      免 Key 本地合成
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={mode === 'hybrid'}
+                    onClick={() => {
+                      markDirty();
+                      setMode('hybrid');
+                    }}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 rounded-[6px] px-2.5 py-1.5 text-[11px] font-medium transition-colors',
+                      mode === 'hybrid'
+                        ? 'bg-[rgba(217,155,56,0.16)] text-studio-accent'
+                        : 'text-studio-text-secondary hover:text-studio-text',
+                    )}
+                    title="在线模型（API）：调用外部 API，失败自动回退本地"
+                  >
+                    <Wand2 className="h-3 w-3" />
+                    在线模型（API）
+                    <span className="hidden text-[10px] font-normal text-studio-text-muted sm:inline">
+                      失败自动回退本地
+                    </span>
+                  </button>
                 </div>
-                <p className="mt-2 text-[11px] leading-5 text-slate-400">
-                  零配置、免密钥、开箱即用。使用内置确定性剧本拆解、SVG 分镜画面生成与本地合成管线，特别适合局域网演示与离线创作。
-                </p>
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  <span className="chip !py-0.5 !text-[10px]">免 API Key</span>
-                  <span className="chip !py-0.5 !text-[10px]">离线可用</span>
-                  <span className="chip !py-0.5 !text-[10px]">内置合成</span>
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  markDirty();
-                  setMode('hybrid');
-                }}
-                className={cn(
-                  'group relative overflow-hidden rounded-xl border p-4 text-left transition',
-                  mode === 'hybrid'
-                    ? 'border-cyan-400/60 bg-cyan-400/[0.08] shadow-[0_0_0_1px_rgba(34,211,238,0.25),0_12px_30px_-18px_rgba(34,211,238,0.4)]'
-                    : 'border-studio-border bg-studio-panel/60 hover:border-studio-border-strong hover:bg-studio-raised/60',
-                )}
-              >
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Wand2 className="h-4 w-4 text-cyan-300" />
-                    <span className="text-sm font-bold text-white">混合模式（外部 API）</span>
-                  </div>
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-studio-text-secondary">
                   <span
                     className={cn(
-                      'mt-0.5 h-4 w-4 shrink-0 rounded-full border-2 transition',
-                      mode === 'hybrid'
-                        ? 'border-cyan-400 bg-cyan-400 shadow-[inset_0_0_0_2px_#111520]'
-                        : 'border-slate-600',
+                      'h-1.5 w-1.5 rounded-full',
+                      hybridConfiguredCount > 0 ? 'bg-emerald-400' : 'bg-studio-text-muted',
                     )}
                   />
-                </div>
-                <p className="mt-2 text-[11px] leading-5 text-slate-400">
-                  对接 OpenAI 兼容的 LLM / 生图 / 图生视频 / 语音接口。未启用或调用失败的能力会自动回退到离线 Local Studio，创作不中断。
-                </p>
-                <div className="mt-3 flex flex-wrap gap-1.5">
-                  <span className="chip !py-0.5 !text-[10px]">OpenAI 兼容</span>
-                  <span className="chip !py-0.5 !text-[10px]">已启用 {hybridConfiguredCount} 项</span>
-                </div>
-              </button>
-            </div>
-            {mode === 'local_studio' ? (
-              <div className="mt-3 flex items-center gap-2 rounded-lg border border-emerald-400/25 bg-emerald-400/[0.06] px-3 py-2 text-[11px] text-emerald-200">
-                <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                当前所有 AI 能力由本机离线引擎提供，无需联网或填写任何密钥；下方外部 API 配置将被保留但不会调用。
-              </div>
-            ) : (
-              <div className="mt-3 flex items-center gap-2 rounded-lg border border-cyan-400/25 bg-cyan-400/[0.06] px-3 py-2 text-[11px] text-cyan-200">
-                <Sparkles className="h-3.5 w-3.5 shrink-0" />
-                混合模式已启用：开启并填写对应服务后优先调用外部 API，失败自动回退本地引擎。
-              </div>
-            )}
-          </section>
-
-          {/* Platform presets (hybrid mode) */}
-          {mode === 'hybrid' ? (
-            <section>
-              <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                <div className="eyebrow">主流平台一键模板</div>
-                <span className="text-[10px] text-slate-500">
-                  点击自动填充 Base URL / 推荐 Model / 异步模式 · 不覆盖已填 API Key
+                  已启用 {hybridConfiguredCount}/4 项
                 </span>
-              </div>
-              <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
-                {presets.map((preset) => {
-                  const selected = activePresetId === preset.id;
-                  return (
-                    <div
-                      key={preset.id}
-                      className={cn(
-                        'flex flex-col justify-between rounded-xl border p-2.5 text-left transition',
-                        selected
-                          ? 'border-cyan-400/60 bg-cyan-400/[0.08] shadow-[0_0_0_1px_rgba(34,211,238,0.25)]'
-                          : 'border-studio-border bg-studio-panel/55 hover:border-cyan-400/35 hover:bg-studio-raised/50',
-                      )}
-                    >
-                      <button
-                        type="button"
-                        onClick={() => applyPreset(preset)}
-                        aria-pressed={selected}
-                        className="w-full text-left focus:outline-none"
-                      >
-                        <div className="flex items-start justify-between gap-2">
-                          <span className="flex flex-wrap items-center gap-1.5 text-[11px] font-bold text-white">
-                            <span>{preset.name}</span>
-                            {preset.perkBadge ? (
-                              <span className="rounded-full border border-amber-400/35 bg-amber-400/15 px-1.5 py-0.5 text-[9px] font-medium text-amber-200">
-                                {preset.perkBadge}
-                              </span>
-                            ) : null}
-                          </span>
-                          {selected ? (
-                            <span className="shrink-0 rounded-full border border-cyan-400/40 bg-cyan-400/15 px-1.5 py-0.5 text-[9px] font-semibold text-cyan-200">
-                              已套用
-                            </span>
-                          ) : (
-                            <span className="shrink-0 rounded-full border border-studio-border bg-black/25 px-1.5 py-0.5 text-[9px] text-slate-400">
-                              一键填入
-                            </span>
-                          )}
-                        </div>
-                        <p className="mt-1 line-clamp-2 text-[10px] leading-4 text-slate-400">
-                          {preset.description}
-                        </p>
-                      </button>
-                      {preset.signupUrl ? (
-                        <div className="mt-2 flex items-center justify-end border-t border-white/5 pt-1.5">
-                          <a
-                            href={preset.signupUrl}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[10px] font-medium text-cyan-300 transition hover:text-cyan-200"
-                          >
-                            <span>{preset.signupLabel ?? '获取 API Key'}</span>
-                            <ExternalLink className="h-2.5 w-2.5" />
-                          </a>
-                        </div>
-                      ) : null}
-                    </div>
-                  );
-                })}
-              </div>
-              {activePreset ? (
-                <div className="mt-2 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-cyan-400/25 bg-cyan-400/[0.05] px-3 py-2 text-[10px] leading-4 text-cyan-100/90">
-                  <div className="flex items-start gap-2">
-                    <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-cyan-300" />
-                    <span>
-                      <strong className="font-semibold text-cyan-100">
-                        {activePreset.name} 接入提示：
-                      </strong>
-                      {activePreset.docsHint} 已有 API Key 保持不变，补填缺失的 Key 后即可保存并测试连接。
+              </section>
+
+              {/* Quick platform pills */}
+              {mode === 'hybrid' ? (
+                <section>
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    <span className="eyebrow !mb-0">快速选平台</span>
+                    <span className="text-[10px] text-studio-text-muted">
+                      点选自动启用对应能力并填入端点与推荐模型 · 不覆盖已填 API Key
                     </span>
                   </div>
-                  {activePreset.signupUrl ? (
-                    <a
-                      href={activePreset.signupUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md border border-cyan-400/40 bg-cyan-400/15 px-2 py-1 text-[10px] font-semibold text-cyan-100 transition hover:bg-cyan-400/25"
-                    >
-                      <span>{activePreset.signupLabel ?? '前往获取 API Key'}</span>
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  ) : null}
-                </div>
-              ) : (
-                <p className="mt-2 text-[10px] leading-4 text-slate-500">
-                  选择上方任一平台模板即可一键填入端点地址、推荐模型与异步轮询模式，仅需补填 API Key。推荐平台链接含新人体验额度，同时支持本项目维护。
-                </p>
-              )}
-            </section>
-          ) : null}
-
-          {/* Provider cards */}
-          <section>
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="eyebrow">外部能力接入（混合模式生效）</div>
-              <span className="text-[10px] text-slate-500">
-                留空 API Key 会保留服务端已存密钥 · 测试连接前会自动保存当前配置
-              </span>
-            </div>
-
-            {providersLoading && !providers ? (
-              <div className="grid gap-3 sm:grid-cols-2">
-                {[0, 1, 2, 3].map((index) => (
-                  <div key={index} className="studio-skeleton h-48 rounded-xl" />
-                ))}
-              </div>
-            ) : (
-              <div className="grid gap-3 lg:grid-cols-2">
-                {PROVIDER_META.map((meta) => {
-                  const Icon = meta.icon;
-                  const item = draft[meta.kind];
-                  const publicEndpoint = providers
-                    ? publicEndpointFor(providers, meta.kind)
-                    : null;
-                  const test = tests[meta.kind];
-                  const isTts = meta.kind === 'tts';
-                  const disabled = mode === 'local_studio';
-                  return (
-                    <div
-                      key={meta.kind}
-                      className={cn(
-                        'rounded-xl border border-studio-border bg-studio-panel/55 p-4 transition',
-                        disabled && 'opacity-70',
-                      )}
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-center gap-2.5">
-                          <div
-                            className={cn(
-                              'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border',
-                              meta.accent,
-                            )}
-                          >
-                            <Icon className="h-4 w-4" />
-                          </div>
-                          <div>
-                            <div className="text-xs font-bold text-white">{meta.title}</div>
-                            <div className="text-[10px] text-slate-500">{meta.subtitle}</div>
-                          </div>
-                        </div>
+                  <div className="flex flex-wrap gap-1.5" role="group" aria-label="快速选平台">
+                    {presets.map((preset) => {
+                      const selected = activePresetId === preset.id;
+                      return (
                         <button
+                          key={preset.id}
                           type="button"
-                          role="switch"
-                          aria-checked={item.enabled}
-                          aria-label={`启用 ${meta.title}`}
-                          disabled={disabled}
-                          onClick={() => {
-                            if (disabled) return;
-                            patchDraft(meta.kind, { enabled: !item.enabled });
-                          }}
-                          title={disabled ? '离线 Local Studio 模式下外部端点不可启用' : undefined}
+                          aria-pressed={selected}
+                          onClick={() => applyPreset(preset)}
                           className={cn(
-                            'relative mt-0.5 h-5 w-9 shrink-0 rounded-full border transition disabled:cursor-not-allowed disabled:opacity-45',
-                            item.enabled
-                              ? 'border-emerald-400/60 bg-emerald-500/30'
-                              : 'border-studio-border bg-black/40',
+                            'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition-colors',
+                            selected
+                              ? 'border-[#D99B38]/70 bg-[rgba(217,155,56,0.14)] text-studio-text'
+                              : 'border-studio-border bg-studio-bg text-studio-text-secondary hover:border-studio-border-strong hover:text-studio-text',
                           )}
                         >
-                          <span
-                            className={cn(
-                              'absolute top-0.5 h-3.5 w-3.5 rounded-full transition-all',
-                              item.enabled
-                                ? 'left-[18px] bg-emerald-300 shadow-[0_0_10px_rgba(16,185,129,0.7)]'
-                                : 'left-0.5 bg-slate-500',
-                            )}
-                          />
-                        </button>
-                      </div>
-
-                      <div className="mt-3 space-y-2.5">
-                        <label className="block">
-                          <span className="studio-label !mb-1 !text-[10px]">Base URL</span>
-                          <input
-                            type="text"
-                            value={item.baseUrl}
-                            onChange={(event) =>
-                              patchDraft(meta.kind, { baseUrl: event.target.value })
-                            }
-                            placeholder={meta.baseUrlPlaceholder}
-                            className="studio-input !py-1.5 text-xs"
-                            disabled={disabled}
-                          />
-                        </label>
-                        <div className="grid gap-2.5 sm:grid-cols-2">
-                          <label className="block">
-                            <span className="studio-label !mb-1 !text-[10px]">API Key</span>
-                            <input
-                              type="password"
-                              value={item.apiKey}
-                              onChange={(event) =>
-                                patchDraft(meta.kind, { apiKey: event.target.value })
-                              }
-                              placeholder={
-                                item.clearApiKey
-                                  ? '保存后将清空已存密钥'
-                                  : publicEndpoint?.hasApiKey
-                                    ? `${publicEndpoint.apiKeyMasked || '已存储'}（留空保留）`
-                                    : 'sk-...'
-                              }
-                              autoComplete="off"
-                              className="studio-input !py-1.5 text-xs"
-                              disabled={disabled}
-                            />
-                          </label>
-                          <label className="block">
-                            <span className="studio-label !mb-1 !text-[10px]">Model</span>
-                            <input
-                              type="text"
-                              value={item.model}
-                              onChange={(event) =>
-                                patchDraft(meta.kind, { model: event.target.value })
-                              }
-                              placeholder={meta.modelPlaceholder}
-                              className="studio-input !py-1.5 text-xs"
-                              disabled={disabled}
-                            />
-                          </label>
-                        </div>
-                        {isTts ? (
-                          <label className="block">
-                            <span className="studio-label !mb-1 !text-[10px]">默认音色 Default Voice</span>
-                            <input
-                              type="text"
-                              value={item.defaultVoice ?? ''}
-                              onChange={(event) =>
-                                patchDraft(meta.kind, { defaultVoice: event.target.value })
-                              }
-                              placeholder="alloy / nova / zh-CN-XiaoxiaoNeural"
-                              className="studio-input !py-1.5 text-xs"
-                              disabled={disabled}
-                            />
-                          </label>
-                        ) : null}
-
-                        {meta.kind === 'video' ? (
-                          <div className="grid gap-2.5 border-t border-studio-border-soft/70 pt-2.5 sm:grid-cols-2">
-                            <label className="block">
-                              <span className="studio-label !mb-1 !text-[10px]">
-                                异步模式 Async Mode
-                              </span>
-                              <select
-                                value={item.asyncMode ?? 'auto'}
-                                onChange={(event) =>
-                                  patchDraft(meta.kind, {
-                                    asyncMode: event.target.value as VideoAsyncMode,
-                                  })
-                                }
-                                className="studio-input !py-1.5 text-xs"
-                                disabled={disabled}
-                              >
-                                <option value="auto">自动识别（推荐）</option>
-                                <option value="sync">同步返回</option>
-                                <option value="async">异步任务轮询</option>
-                              </select>
-                              <span className="mt-1 block text-[9px] leading-4 text-slate-500">
-                                自动识别兼容多数异步图生视频网关；异步模式将轮询任务状态直至完成。
-                              </span>
-                            </label>
-                            <label className="block">
-                              <span className="studio-label !mb-1 !text-[10px]">
-                                轮询路径 Poll Path（可选）
-                              </span>
-                              <input
-                                type="text"
-                                value={item.pollPath ?? ''}
-                                onChange={(event) =>
-                                  patchDraft(meta.kind, {
-                                    pollPath: event.target.value,
-                                  })
-                                }
-                                placeholder="/v1/videos/{taskId}（留空自动拼接）"
-                                className="studio-input !py-1.5 text-xs"
-                                disabled={disabled}
-                              />
-                              <span className="mt-1 block text-[9px] leading-4 text-slate-500">
-                                兼容任意异步图生视频网关，可用 {'{taskId}'} 占位符。
-                              </span>
-                            </label>
-                          </div>
-                        ) : null}
-
-                        {publicEndpoint?.hasApiKey ? (
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-emerald-300/90">
-                            <span className="flex items-center gap-1.5">
-                              <ShieldCheck className="h-3 w-3" />
-                              {item.clearApiKey
-                                ? '保存后将清空服务端已存密钥'
-                                : `服务端已保存密钥：${publicEndpoint.apiKeyMasked || '••••••••'}`}
-                            </span>
-                            <button
-                              type="button"
-                              disabled={disabled}
-                              onClick={() =>
-                                patchDraft(meta.kind, {
-                                  clearApiKey: !item.clearApiKey,
-                                  apiKey: '',
-                                })
-                              }
-                              className={cn(
-                                'rounded-md border px-1.5 py-0.5 text-[10px] font-semibold transition disabled:cursor-not-allowed disabled:opacity-45',
-                                item.clearApiKey
-                                  ? 'border-amber-400/50 bg-amber-400/15 text-amber-200'
-                                  : 'border-rose-400/35 bg-rose-500/10 text-rose-200 hover:border-rose-300/60',
-                              )}
-                              title={
-                                item.clearApiKey
-                                  ? '点击撤销清空，保留已存密钥'
-                                  : '保存配置时清空服务端已存密钥'
-                              }
-                            >
-                              {item.clearApiKey ? '撤销清空' : '清空已存密钥'}
-                            </button>
-                          </div>
-                        ) : null}
-
-                        <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
-                          <button
-                            type="button"
-                            onClick={() => void handleTest(meta.kind)}
-                            disabled={disabled || test.status === 'testing'}
-                            className="btn btn-secondary btn-xs disabled:cursor-not-allowed disabled:opacity-50"
-                            title={
-                              disabled
-                                ? '离线模式下无需测试外部连接'
-                                : '保存当前配置并测试外部 API 连通性'
-                            }
-                          >
-                            {test.status === 'testing' ? (
-                              <Loader2 className="h-3 w-3 animate-spin" />
-                            ) : (
-                              <Cpu className="h-3 w-3" />
-                            )}
-                            测试连接
-                          </button>
-                          {test.status === 'done' ? (
+                          <span>{preset.name}</span>
+                          {preset.perkBadge ? (
                             <span
                               className={cn(
-                                'inline-flex min-w-0 items-center gap-1 text-[10px]',
-                                test.ok ? 'text-emerald-300' : 'text-rose-300',
+                                'rounded-full px-1.5 py-px text-[9px] font-semibold leading-none',
+                                selected
+                                  ? 'bg-[#D99B38]/25 text-studio-accent-bright'
+                                  : 'bg-[rgba(217,155,56,0.1)] text-studio-accent',
                               )}
                             >
-                              {test.ok ? (
-                                <CheckCircle2 className="h-3 w-3 shrink-0" />
-                              ) : (
-                                <XCircle className="h-3 w-3 shrink-0" />
-                              )}
-                              <span className="max-w-[190px] truncate" title={test.message}>
-                                {test.ok ? '连接成功' : test.message || '连接失败'}
-                                {test.ok && test.latencyMs != null ? ` · ${test.latencyMs}ms` : ''}
-                              </span>
+                              {preset.perkBadge}
                             </span>
-                          ) : (
-                            <span className="text-[10px] text-slate-600">
-                              {item.enabled ? '已启用' : '未启用'}
-                            </span>
-                          )}
-                        </div>
-                      </div>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {activePreset ? (
+                    <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-studio-border-soft bg-studio-bg px-2.5 py-1.5 text-[11px] leading-4 text-studio-text-secondary">
+                      <span className="min-w-0">
+                        <span className="font-medium text-studio-text">{activePreset.name}</span>
+                        <span className="text-studio-text-muted"> · {activePreset.docsHint}</span>
+                      </span>
+                      {activePreset.signupUrl ? (
+                        <a
+                          href={activePreset.signupUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium text-studio-accent transition-colors hover:text-studio-accent-bright"
+                        >
+                          <span>{activePreset.signupLabel ?? '前往获取 API Key'}</span>
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      ) : null}
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </section>
+                  ) : (
+                    <p className="mt-2 text-[10px] leading-4 text-studio-text-muted">
+                      选择上方平台胶囊即可一键填入端点地址、推荐模型与异步轮询模式，仅需补填 API Key。
+                    </p>
+                  )}
+                </section>
+              ) : null}
 
-          <div className="flex items-center justify-between rounded-lg border border-studio-border-soft bg-black/20 px-3 py-2 text-[10px] text-slate-500">
-            <span>
-              当前操作者：{roleLabel(identity.role)} · {identity.name}
-            </span>
-            <span>设置全局生效，所有局域网连接设备共享同一引擎配置</span>
-          </div>
+              {/* Progressive provider accordion */}
+              <section>
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                  <span className="eyebrow !mb-0">能力配置</span>
+                  <span className="text-[10px] text-studio-text-muted">
+                    测试连接前会自动保存当前配置
+                  </span>
+                </div>
+
+                {providersLoading && !providers ? (
+                  <div className="space-y-2">
+                    {[0, 1, 2, 3].map((index) => (
+                      <div key={index} className="studio-skeleton h-11 rounded-[8px]" />
+                    ))}
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    {PROVIDER_META.map((meta) => {
+                      const Icon = meta.icon;
+                      const item = draft[meta.kind];
+                      const publicEndpoint = providers
+                        ? publicEndpointFor(providers, meta.kind)
+                        : null;
+                      const test = tests[meta.kind];
+                      const isTts = meta.kind === 'tts';
+                      const isExpanded = expanded[meta.kind];
+                      const disabled = mode === 'local_studio';
+                      const apiKeyPlaceholder = item.clearApiKey
+                        ? '保存后将清空已存密钥'
+                        : publicEndpoint?.hasApiKey
+                          ? `${publicEndpoint.apiKeyMasked || '已存储'}（留空保留）`
+                          : 'sk-...';
+                      return (
+                        <div
+                          key={meta.kind}
+                          className={cn(
+                            'overflow-hidden rounded-[8px] border bg-studio-panel/70 transition-colors',
+                            isExpanded ? 'border-studio-border-strong' : 'border-studio-border',
+                            disabled && 'opacity-75',
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2 px-3 py-2.5">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpanded((current) => ({
+                                  ...current,
+                                  [meta.kind]: !current[meta.kind],
+                                }))
+                              }
+                              aria-expanded={isExpanded}
+                              className="flex min-w-0 flex-1 items-center gap-2.5 text-left focus:outline-none"
+                            >
+                              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] border border-studio-border bg-studio-raised text-studio-accent">
+                                <Icon className="h-3.5 w-3.5" />
+                              </span>
+                              <span className="min-w-0 flex-1">
+                                <span className="flex flex-wrap items-center gap-1.5">
+                                  <span className="truncate text-[12px] font-semibold text-studio-text">
+                                    {meta.title}
+                                  </span>
+                                  {item.enabled ? (
+                                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-1.5 py-px text-[9px] font-medium leading-none text-emerald-300">
+                                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                      已启用
+                                    </span>
+                                  ) : (
+                                    <span className="rounded-full border border-studio-border-soft bg-studio-bg px-1.5 py-px text-[9px] leading-none text-studio-text-muted">
+                                      未开启
+                                    </span>
+                                  )}
+                                  {publicEndpoint?.hasApiKey ? (
+                                    <span className="inline-flex items-center gap-1 text-[9px] leading-none text-studio-text-secondary">
+                                      <ShieldCheck className="h-2.5 w-2.5" />
+                                      {item.clearApiKey ? '待清空 Key' : '已存 Key'}
+                                    </span>
+                                  ) : null}
+                                </span>
+                                <span className="mt-1 block truncate text-[10px] text-studio-text-muted">
+                                  {meta.subtitle}
+                                </span>
+                              </span>
+                            </button>
+                            <div className="flex shrink-0 items-center gap-1.5">
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={item.enabled}
+                                aria-label={`启用 ${meta.title}`}
+                                disabled={disabled}
+                                onClick={() => {
+                                  if (disabled) return;
+                                  patchDraft(meta.kind, { enabled: !item.enabled });
+                                }}
+                                title={
+                                  disabled ? '离线预演模式下外部端点不可启用' : undefined
+                                }
+                                className={cn(
+                                  'relative h-5 w-9 shrink-0 rounded-full border transition-colors disabled:cursor-not-allowed disabled:opacity-45',
+                                  item.enabled
+                                    ? 'border-emerald-400/50 bg-emerald-500/25'
+                                    : 'border-studio-border bg-studio-bg',
+                                )}
+                              >
+                                <span
+                                  className={cn(
+                                    'absolute top-0.5 h-3.5 w-3.5 rounded-full transition-all',
+                                    item.enabled
+                                      ? 'left-[18px] bg-emerald-300'
+                                      : 'left-0.5 bg-studio-text-muted',
+                                  )}
+                                />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpanded((current) => ({
+                                    ...current,
+                                    [meta.kind]: !current[meta.kind],
+                                  }))
+                                }
+                                aria-label={isExpanded ? `收起 ${meta.title}` : `展开 ${meta.title}`}
+                                className="rounded-[6px] p-1 text-studio-text-muted transition-colors hover:bg-studio-raised hover:text-studio-text"
+                              >
+                                <ChevronDown
+                                  className={cn(
+                                    'h-3.5 w-3.5 transition-transform',
+                                    isExpanded && 'rotate-180',
+                                  )}
+                                />
+                              </button>
+                            </div>
+                          </div>
+
+                          {isExpanded ? (
+                            <div className="space-y-2.5 border-t border-studio-border-soft bg-studio-bg/40 px-3 py-3">
+                              <div className="grid gap-2.5 sm:grid-cols-2">
+                                <label className="block">
+                                  <span className="studio-label !mb-1 !text-[10px]">API Key</span>
+                                  <input
+                                    type="password"
+                                    value={item.apiKey}
+                                    onChange={(event) =>
+                                      patchDraft(meta.kind, { apiKey: event.target.value })
+                                    }
+                                    placeholder={apiKeyPlaceholder}
+                                    autoComplete="off"
+                                    className="studio-input !py-1.5 text-xs"
+                                    disabled={disabled}
+                                  />
+                                </label>
+                                <label className="block">
+                                  <span className="studio-label !mb-1 !text-[10px]">模型 Model</span>
+                                  <input
+                                    type="text"
+                                    value={item.model}
+                                    onChange={(event) =>
+                                      patchDraft(meta.kind, { model: event.target.value })
+                                    }
+                                    placeholder={meta.modelPlaceholder}
+                                    className="studio-input !py-1.5 text-xs"
+                                    disabled={disabled}
+                                  />
+                                </label>
+                              </div>
+
+                              {meta.kind === 'llm' && showOpenCodeModels ? (
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className="text-[10px] text-studio-text-muted">
+                                    OpenCode Go 常用模型
+                                  </span>
+                                  {OPENCODE_GO_MODEL_PRESETS.map((model) => {
+                                    const selectedModel = item.model.trim() === model;
+                                    return (
+                                      <button
+                                        key={model}
+                                        type="button"
+                                        disabled={disabled}
+                                        aria-pressed={selectedModel}
+                                        onClick={() => patchDraft('llm', { model })}
+                                        className={cn(
+                                          'rounded-full border px-2 py-0.5 text-[10px] transition-colors disabled:cursor-not-allowed disabled:opacity-50',
+                                          selectedModel
+                                            ? 'border-[#D99B38]/70 bg-[rgba(217,155,56,0.14)] text-studio-text'
+                                            : 'border-studio-border bg-studio-bg text-studio-text-secondary hover:border-studio-border-strong hover:text-studio-text',
+                                        )}
+                                      >
+                                        {model}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              ) : null}
+
+                              <label className="block">
+                                <span className="studio-label !mb-1 !text-[10px]">Base URL</span>
+                                <input
+                                  type="text"
+                                  value={item.baseUrl}
+                                  onChange={(event) =>
+                                    patchDraft(meta.kind, { baseUrl: event.target.value })
+                                  }
+                                  placeholder={meta.baseUrlPlaceholder}
+                                  className="studio-input !py-1.5 text-xs"
+                                  disabled={disabled}
+                                />
+                              </label>
+
+                              {isTts ? (
+                                <label className="block">
+                                  <span className="studio-label !mb-1 !text-[10px]">
+                                    默认音色 Default Voice
+                                  </span>
+                                  <input
+                                    type="text"
+                                    value={item.defaultVoice ?? ''}
+                                    onChange={(event) =>
+                                      patchDraft(meta.kind, {
+                                        defaultVoice: event.target.value,
+                                      })
+                                    }
+                                    placeholder="alloy / nova / zh-CN-XiaoxiaoNeural"
+                                    className="studio-input !py-1.5 text-xs"
+                                    disabled={disabled}
+                                  />
+                                </label>
+                              ) : null}
+
+                              {meta.kind === 'video' ? (
+                                <div className="rounded-[6px] border border-studio-border-soft bg-studio-bg/60">
+                                  <button
+                                    type="button"
+                                    onClick={() => setVideoAdvancedOpen((open) => !open)}
+                                    aria-expanded={videoAdvancedOpen}
+                                    className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-[10px] text-studio-text-secondary transition-colors hover:text-studio-text"
+                                  >
+                                    <span>高级选项 · 异步模式与轮询路径</span>
+                                    <ChevronDown
+                                      className={cn(
+                                        'h-3 w-3 transition-transform',
+                                        videoAdvancedOpen && 'rotate-180',
+                                      )}
+                                    />
+                                  </button>
+                                  {videoAdvancedOpen ? (
+                                    <div className="grid gap-2.5 border-t border-studio-border-soft px-2.5 py-2.5 sm:grid-cols-2">
+                                      <label className="block">
+                                        <span className="studio-label !mb-1 !text-[10px]">
+                                          异步模式 Async Mode
+                                        </span>
+                                        <select
+                                          value={item.asyncMode ?? 'auto'}
+                                          onChange={(event) =>
+                                            patchDraft('video', {
+                                              asyncMode: event.target.value as VideoAsyncMode,
+                                            })
+                                          }
+                                          className="studio-input !py-1.5 text-xs"
+                                          disabled={disabled}
+                                        >
+                                          <option value="auto">自动识别（推荐）</option>
+                                          <option value="sync">同步返回</option>
+                                          <option value="async">异步任务轮询</option>
+                                        </select>
+                                        <span className="mt-1 block text-[9px] leading-4 text-studio-text-muted">
+                                          自动识别兼容多数异步图生视频网关；异步模式将轮询任务状态直至完成。
+                                        </span>
+                                      </label>
+                                      <label className="block">
+                                        <span className="studio-label !mb-1 !text-[10px]">
+                                          轮询路径 Poll Path（可选）
+                                        </span>
+                                        <input
+                                          type="text"
+                                          value={item.pollPath ?? ''}
+                                          onChange={(event) =>
+                                            patchDraft('video', { pollPath: event.target.value })
+                                          }
+                                          placeholder="/v1/videos/{taskId}（留空自动拼接）"
+                                          className="studio-input !py-1.5 text-xs"
+                                          disabled={disabled}
+                                        />
+                                        <span className="mt-1 block text-[9px] leading-4 text-studio-text-muted">
+                                          兼容任意异步图生视频网关，可用 {'{taskId}'} 占位符。
+                                        </span>
+                                      </label>
+                                    </div>
+                                  ) : null}
+                                </div>
+                              ) : null}
+
+                              {publicEndpoint?.hasApiKey ? (
+                                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-studio-text-secondary">
+                                  <span className="flex items-center gap-1.5">
+                                    <ShieldCheck className="h-3 w-3 shrink-0 text-emerald-300" />
+                                    {item.clearApiKey
+                                      ? '保存后将清空服务端已存密钥'
+                                      : `服务端已保存密钥：${publicEndpoint.apiKeyMasked || '••••••••'}`}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    disabled={disabled}
+                                    onClick={() =>
+                                      patchDraft(meta.kind, {
+                                        clearApiKey: !item.clearApiKey,
+                                        apiKey: '',
+                                      })
+                                    }
+                                    className={cn(
+                                      'rounded-[6px] border px-1.5 py-0.5 text-[10px] font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-45',
+                                      item.clearApiKey
+                                        ? 'border-[#D99B38]/50 bg-[rgba(217,155,56,0.14)] text-studio-accent'
+                                        : 'border-studio-border bg-studio-bg text-studio-text-secondary hover:border-studio-danger/50 hover:text-studio-danger',
+                                    )}
+                                    title={
+                                      item.clearApiKey
+                                        ? '点击撤销清空，保留已存密钥'
+                                        : '保存配置时清空服务端已存密钥'
+                                    }
+                                  >
+                                    {item.clearApiKey ? '撤销清空' : '清空已存密钥'}
+                                  </button>
+                                </div>
+                              ) : null}
+
+                              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleTest(meta.kind)}
+                                  disabled={disabled || test.status === 'testing'}
+                                  className="btn btn-secondary btn-xs disabled:cursor-not-allowed disabled:opacity-50"
+                                  title={
+                                    disabled
+                                      ? '离线预演模式下无需测试外部连接'
+                                      : '保存当前配置并测试外部 API 连通性'
+                                  }
+                                >
+                                  {test.status === 'testing' ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : (
+                                    <Cpu className="h-3 w-3" />
+                                  )}
+                                  测试连接
+                                </button>
+                                {test.status === 'done' ? (
+                                  <span
+                                    className={cn(
+                                      'inline-flex min-w-0 items-center gap-1 text-[10px]',
+                                      test.ok ? 'text-emerald-300' : 'text-studio-danger',
+                                    )}
+                                  >
+                                    {test.ok ? (
+                                      <CheckCircle2 className="h-3 w-3 shrink-0" />
+                                    ) : (
+                                      <XCircle className="h-3 w-3 shrink-0" />
+                                    )}
+                                    <span className="max-w-[220px] truncate" title={test.message}>
+                                      {test.ok ? '连接成功' : test.message || '连接失败'}
+                                      {test.ok && test.latencyMs != null
+                                        ? ` · ${test.latencyMs}ms`
+                                        : ''}
+                                    </span>
+                                  </span>
+                                ) : item.enabled ? (
+                                  <span className="text-[10px] text-emerald-300/80">
+                                    将调用外部 API，失败自动回退本地
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-studio-text-muted">
+                                    开启后优先使用外部 API
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </section>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-studio-border-soft bg-studio-bg/60 px-3 py-2 text-[10px] text-studio-text-muted">
+                <span>
+                  当前操作者：{roleLabel(identity.role)} · {identity.name}
+                </span>
+                <span>设置全局生效，所有局域网连接设备共享同一引擎配置</span>
+              </div>
             </>
           ) : (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-violet-400/25 bg-violet-500/[0.06] px-4 py-3">
-                <div>
-                  <div className="flex items-center gap-1.5 text-xs font-bold text-violet-100">
-                    <Wand2 className="h-3.5 w-3.5" />
+            <div className="space-y-3.5">
+              <div className="flex flex-wrap items-start justify-between gap-3 rounded-[8px] border border-studio-border bg-studio-panel/60 px-3.5 py-3">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5 text-[12px] font-semibold text-studio-text">
+                    <Wand2 className="h-3.5 w-3.5 text-studio-accent" />
                     AI 剧组 Agent 提示词定制
                   </div>
-                  <p className="mt-1 max-w-[560px] text-[10px] leading-4 text-slate-400">
-                    在线微调大纲架构师、分集编剧、美术总监、分镜导演、质量审查员 5 类剧组 Agent 的 System Prompt。
-                    留空表示使用内置默认提示词；已自定义 {agentOverrideCount} / {AGENT_ROLES.length} 项，将随「保存」一并提交。
+                  <p className="mt-1 max-w-[560px] text-[10px] leading-4 text-studio-text-secondary">
+                    在线微调大纲架构师、分集编剧、美术总监、分镜导演、质量审查员 5 类剧组 Agent 的
+                    System Prompt。留空表示使用内置默认提示词；已自定义 {agentOverrideCount} /{' '}
+                    {AGENT_ROLES.length} 项，将随「保存配置」一并提交。
                   </p>
                 </div>
                 <button
@@ -1001,7 +1078,7 @@ export default function SettingsModal() {
                 </button>
               </div>
 
-              <div className="space-y-3">
+              <div className="space-y-2.5">
                 {AGENT_ROLES.map((role) => {
                   const value = agentPrompts[role.value] ?? '';
                   const customized = value.trim().length > 0;
@@ -1009,24 +1086,24 @@ export default function SettingsModal() {
                     <div
                       key={role.value}
                       className={cn(
-                        'rounded-xl border bg-studio-panel/55 p-4 transition',
-                        customized
-                          ? 'border-violet-400/35 shadow-[0_0_0_1px_rgba(139,92,246,0.12)]'
-                          : 'border-studio-border',
+                        'rounded-[8px] border bg-studio-panel/55 p-3.5 transition-colors',
+                        customized ? 'border-[#D99B38]/45' : 'border-studio-border',
                       )}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-xs font-bold text-white">{role.label}</span>
-                          <span className="text-[10px] text-slate-500">
+                          <span className="text-xs font-semibold text-studio-text">
+                            {role.label}
+                          </span>
+                          <span className="text-[10px] text-studio-text-muted">
                             {role.labelEn} · <span className="font-mono">{role.value}</span>
                           </span>
                           <span
                             className={cn(
-                              'rounded-full border px-1.5 py-0.5 text-[9px] font-semibold',
+                              'rounded-full border px-1.5 py-0.5 text-[9px] font-semibold leading-none',
                               customized
-                                ? 'border-violet-400/40 bg-violet-500/15 text-violet-200'
-                                : 'border-slate-600/50 bg-slate-800/50 text-slate-400',
+                                ? 'border-[#D99B38]/40 bg-[rgba(217,155,56,0.12)] text-studio-accent'
+                                : 'border-studio-border-soft bg-studio-bg text-studio-text-muted',
                             )}
                           >
                             {customized ? '已自定义' : '内置默认'}
@@ -1050,7 +1127,7 @@ export default function SettingsModal() {
                           恢复默认
                         </button>
                       </div>
-                      <p className="mt-1.5 text-[10px] leading-4 text-slate-400">
+                      <p className="mt-1.5 text-[10px] leading-4 text-studio-text-secondary">
                         {AGENT_ROLE_HINTS[role.value]}
                       </p>
                       <textarea
@@ -1068,7 +1145,7 @@ export default function SettingsModal() {
                         aria-label={`${role.label} System Prompt`}
                         className="studio-input mt-2 resize-y font-mono text-[11px] leading-5"
                       />
-                      <div className="mt-1 flex items-center justify-between text-[9px] text-slate-500">
+                      <div className="mt-1 flex items-center justify-between text-[9px] text-studio-text-muted">
                         <span>
                           {customized
                             ? '将覆盖服务端内置 System Prompt'
@@ -1081,7 +1158,7 @@ export default function SettingsModal() {
                 })}
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-studio-border-soft bg-black/20 px-3 py-2 text-[10px] text-slate-500">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-[6px] border border-studio-border-soft bg-studio-bg/60 px-3 py-2 text-[10px] text-studio-text-muted">
                 <span>
                   当前操作者：{roleLabel(identity.role)} · {identity.name}
                 </span>
@@ -1092,27 +1169,32 @@ export default function SettingsModal() {
         </div>
 
         {/* Footer */}
-        <div className="flex items-center justify-end gap-2 border-t border-studio-border/80 bg-black/20 px-6 py-3.5">
-          <button
-            type="button"
-            onClick={() => setSettingsModalOpen(false)}
-            className="btn btn-secondary btn-sm"
-          >
-            取消
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleSave()}
-            disabled={saving}
-            className="btn btn-primary btn-sm"
-          >
-            {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-            {saving
-              ? '保存中…'
-              : activeTab === 'agents'
-                ? '保存 Agent 提示词'
-                : '保存引擎配置'}
-          </button>
+        <div className="flex items-center justify-between gap-3 border-t border-studio-border bg-studio-panel/60 px-5 py-3">
+          <p className="min-w-0 truncate text-[10px] text-studio-text-muted">
+            留空 API Key 会保留服务端已存密钥
+          </p>
+          <div className="flex shrink-0 items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setSettingsModalOpen(false)}
+              className="btn btn-secondary btn-sm"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleSave()}
+              disabled={saving}
+              className="btn btn-primary btn-sm"
+            >
+              {saving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Save className="h-3.5 w-3.5" />
+              )}
+              {saving ? '保存中…' : '保存配置'}
+            </button>
+          </div>
         </div>
       </div>
     </div>

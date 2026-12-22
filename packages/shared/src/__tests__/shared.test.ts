@@ -1216,6 +1216,7 @@ describe('Wave 4 shared domain contracts & schemas', () => {
       'quality_reviewer',
     ]);
     expect(PROVIDER_PRESET_KINDS).toEqual([
+      'opencode_go',
       'siliconflow',
       'compshare',
       'qiniu_ai',
@@ -1236,6 +1237,10 @@ describe('Wave 4 shared domain contracts & schemas', () => {
       }
       expect(providerPresetKindSchema.safeParse(preset.id).success).toBe(true);
     }
+    const opencodeGo = PROVIDER_PRESETS.find((preset) => preset.id === 'opencode_go');
+    expect(opencodeGo?.llm?.baseUrl).toBe('https://opencode.ai/inference/go/openai/v1');
+    expect(opencodeGo?.llm?.model).toBe('deepseek-v4.1-flash');
+    expect(opencodeGo?.signupUrl).toBeUndefined();
   });
 
   it('validates outline schemas and optional project outline updates', () => {
