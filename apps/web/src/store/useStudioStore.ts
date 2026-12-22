@@ -18,6 +18,7 @@ import type {
   Episode,
   ExportMp4Options,
   FrameTarget,
+  GenerateAssetImageInput,
   HealthInfo,
   NetworkInfo,
   PeerPresence,
@@ -181,7 +182,10 @@ export interface StudioState {
     options?: { silent?: boolean },
   ) => Promise<Asset | null>;
   deleteAsset: (assetId: string) => Promise<boolean>;
-  generateAssetImage: (assetId: string) => Promise<Asset | null>;
+  generateAssetImage: (
+    assetId: string,
+    input?: GenerateAssetImageInput,
+  ) => Promise<Asset | null>;
   uploadFile: (
     file: File,
   ) => Promise<{ url: string; filename: string; mimeType: string; size: number } | null>;
@@ -1841,10 +1845,10 @@ export const useStudioStore = create<StudioState>((set, get) => {
       }
     },
 
-    generateAssetImage: async (assetId) => {
+    generateAssetImage: async (assetId, input) => {
       const originProjectId = get().bundle?.project.id;
       try {
-        const res = await api.generateAssetImage(assetId);
+        const res = await api.generateAssetImage(assetId, input);
         const current = get().bundle;
         if (!current || current.project.id !== originProjectId) return res.asset;
         set({

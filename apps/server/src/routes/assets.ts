@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   createAssetSchema,
+  generateAssetImageSchema,
   updateAssetSchema,
   type Asset,
   type AssetType,
@@ -197,7 +198,19 @@ export function createAssetsRouter(ctx: RouteContext): Router {
     const existing = ctx.store.getAsset(assetId);
     if (!existing) throw new HttpError(404, '资产不存在', 'ASSET_NOT_FOUND');
     const project = requireProject(ctx, existing.projectId);
-    const image = await produceAssetCardImage(ctx.store, project, existing);
+    const parsed = generateAssetImageSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const detail = issue
+        ? issue.path.length > 0
+          ? `${issue.path.join('.')}: ${issue.message}`
+          : issue.message
+        : 'Invalid input';
+      throw new HttpError(400, detail, 'VALIDATION_ERROR');
+    }
+    const image = await produceAssetCardImage(ctx.store, project, existing, {
+      sheetStyle: parsed.data.sheetStyle,
+    });
     const saved = ctx.media.saveBuffer(image.buffer, image.extension, `asset-${existing.type}-`);
     const actor = getActor(req);
     const asset = ctx.store.updateAsset(assetId, { referenceImageUrl: saved.url }, actor.name);

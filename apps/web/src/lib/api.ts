@@ -15,6 +15,7 @@ import type {
   Episode,
   ExportMp4Options,
   FrameTarget,
+  GenerateAssetImageInput,
   HealthInfo,
   NetworkInfo,
   Project,
@@ -445,14 +446,17 @@ export const api = {
       method: 'DELETE',
       headers: extra?.headers,
     }),
-  generateAssetImage: (assetId: string) =>
+  generateAssetImage: (assetId: string, input?: GenerateAssetImageInput) =>
     request<{
       asset: Asset;
       imageUrl: string;
       revision: number;
       engine?: string;
       fallbackReason?: string;
-    }>(`/api/assets/${enc(assetId)}/generate-image`, { method: 'POST' }),
+    }>(`/api/assets/${enc(assetId)}/generate-image`, {
+      method: 'POST',
+      ...(input?.sheetStyle ? { body: input } : {}),
+    }),
   batchGenerateAssets: (
     projectId: string,
     input: BatchGenerateAssetsInput,

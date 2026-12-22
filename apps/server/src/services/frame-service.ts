@@ -3,6 +3,7 @@ import path from 'node:path';
 import {
   compileShotPrompt,
   type Asset,
+  type AssetSheetStyle,
   type CompiledShotPrompt,
   type FrameTarget,
   type Project,
@@ -221,14 +222,42 @@ export interface ProducedAssetImage {
   fallbackReason?: string;
 }
 
-export function assetCardAspectRatio(asset: Asset): '3:4' | '16:9' {
-  return asset.type === 'scene' ? '16:9' : '3:4';
+const CHARACTER_SHEET_STYLE_PROMPTS: Record<AssetSheetStyle, string> = {
+  closeup_turnaround:
+    'Composition spec: character design sheet, clean neutral studio background, left side high-detail head-and-shoulders close-up portrait, right side full-body front/side/back three-view turnaround, consistent face, hair and costume across all views, no text labels.',
+  headless_turnaround:
+    'Composition spec: character costume turnaround sheet, clean neutral studio background, full-body front/side/back three-view without head emphasis / cropped at neck for pure outfit consistency, crisp fabric folds and silhouette, no text labels.',
+  portrait:
+    'Composition spec: single full-body or three-quarter character standing portrait, clean uncluttered studio background, crisp lighting highlighting face and costume details.',
+};
+
+export function assetCardAspectRatio(
+  asset: Asset,
+  sheetStyle?: AssetSheetStyle,
+): '3:4' | '16:9' {
+  if (asset.type === 'scene') return '16:9';
+  if (
+    asset.type === 'character' &&
+    (sheetStyle === 'closeup_turnaround' || sheetStyle === 'headless_turnaround')
+  ) {
+    return '16:9';
+  }
+  return '3:4';
 }
 
-export function buildAssetCardPrompt(project: Project, asset: Asset): string {
+export function buildAssetCardPrompt(
+  project: Project,
+  asset: Asset,
+  options?: { sheetStyle?: AssetSheetStyle },
+): string {
+  const sheetStylePrompt =
+    asset.type === 'character' && options?.sheetStyle
+      ? CHARACTER_SHEET_STYLE_PROMPTS[options.sheetStyle]
+      : '';
   return [
     `Cinematic ${asset.type} concept art card for an original short drama titled "${project.title}".`,
     `Visual style: ${project.visualStyle}. Subject name: ${asset.name}.`,
+    sheetStylePrompt,
     asset.summary ? `Summary: ${asset.summary}.` : '',
     asset.appearancePrompt ? `Appearance: ${asset.appearancePrompt}.` : '',
     asset.wardrobes.length > 0 ? `Wardrobe: ${asset.wardrobes.map((w) => `${w.name} ${w.description}`).join('; ')}.` : '',
@@ -242,12 +271,13 @@ export async function produceAssetCardImage(
   store: StudioStore,
   project: Project,
   asset: Asset,
+  options?: { sheetStyle?: AssetSheetStyle },
 ): Promise<ProducedAssetImage> {
   const settings = store.getSettings();
-  const aspectRatio = assetCardAspectRatio(asset);
+  const aspectRatio = assetCardAspectRatio(asset, options?.sheetStyle);
   let fallbackReason: string | undefined;
   if (settings.mode === 'hybrid' && settings.image.enabled) {
-    const prompt = buildAssetCardPrompt(project, asset);
+    const prompt = buildAssetCardPrompt(project, asset, options);
     try {
       const remote = await generateImageWithProvider(settings, prompt, {
         aspectRatio,
