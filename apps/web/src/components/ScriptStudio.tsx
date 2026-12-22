@@ -17,6 +17,7 @@ import {
   LockOpen,
   MapPin,
   MessageSquareText,
+  PanelRightOpen,
   Pencil,
   Plus,
   Save,
@@ -38,6 +39,7 @@ import type {
 } from '@drama-mesh/shared';
 import { generateEpisodeScript } from '../lib/api-preprod';
 import { useStudioStore } from '../store/useStudioStore';
+import { StageCopilotPanel } from './StageCopilotPanel';
 import { StageHeader } from './StageHeader';
 import StagingCanvasModal from './StagingCanvasModal';
 import {
@@ -49,6 +51,8 @@ import {
   makeId,
   splitHookTags,
 } from '../lib/ui';
+
+const SCRIPT_COPILOT_OPEN_KEY = 'dramamesh.script_copilot_open';
 
 const SAMPLE_SCRIPT = `第1集 雨夜回响
 
@@ -133,6 +137,22 @@ export default function ScriptStudio() {
     Record<number, 'script' | 'breakdown' | null>
   >({});
   const [outlineCompareOpen, setOutlineCompareOpen] = useState(false);
+  const [copilotOpen, setCopilotOpen] = useState(() => {
+    try {
+      return window.localStorage.getItem(SCRIPT_COPILOT_OPEN_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
+
+  const setCopilotOpenPersisted = (open: boolean) => {
+    setCopilotOpen(open);
+    try {
+      window.localStorage.setItem(SCRIPT_COPILOT_OPEN_KEY, open ? '1' : '0');
+    } catch {
+      // Ignore storage failures (e.g. private mode).
+    }
+  };
   const editingRef = useRef<string | null>(null);
   const outlineBusyRef = useRef<Set<number>>(new Set());
   const projectOutline = bundle?.project?.outline ?? null;
@@ -437,7 +457,8 @@ export default function ScriptStudio() {
   const totalDialogueLines = scenes.reduce((sum, scene) => sum + scene.dialogueLines.length, 0);
   const totalHookScenes = scenes.filter((scene) => splitHookTags(scene.hookTag).length > 0).length;
   return (
-    <div className="flex h-full overflow-hidden">
+    <div className="flex h-full min-h-0 flex-col overflow-hidden">
+      <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Episode sidebar */}
       <aside className="hidden w-[248px] shrink-0 flex-col border-r border-studio-border/70 bg-studio-panel/40 backdrop-blur-sm md:flex xl:w-[272px]">
         <div className="flex items-center justify-between border-b border-studio-border/70 px-3.5 py-3">
@@ -664,6 +685,21 @@ export default function ScriptStudio() {
           }
           secondaryActions={
             <>
+              <button
+                type="button"
+                onClick={() => setCopilotOpenPersisted(!copilotOpen)}
+                aria-pressed={copilotOpen}
+                className={cn(
+                  'inline-flex h-7 items-center gap-1 rounded-md border px-2 text-[11px] font-medium transition',
+                  copilotOpen
+                    ? 'border-[#D99B38]/50 bg-[#D99B38]/15 text-[#D99B38] hover:bg-[#D99B38]/20'
+                    : 'border-white/[0.07] bg-[#1C1C1F] text-[#A1A1AA] hover:border-white/[0.12] hover:text-[#EAEAE6]',
+                )}
+                title="展开或收起剧本 AI 助手，按当前分集对话润色台词与场次"
+              >
+                <PanelRightOpen className="h-3.5 w-3.5" />
+                AI 助手
+              </button>
               <button
                 type="button"
                 onClick={() => setActiveStage('outline')}
@@ -1097,6 +1133,29 @@ export default function ScriptStudio() {
           </div>
         </div>
       </section>
+
+        {copilotOpen ? (
+          <StageCopilotPanel
+            projectId={bundle.project.id}
+            stage="script"
+            episodeId={activeEpisode?.id ?? null}
+            title="剧本 AI 助手"
+            subtitle={
+              activeEpisode
+                ? `当前：EP ${String(activeEpisode.episodeNumber).padStart(2, '0')} · ${activeEpisode.title}`
+                : '全项目剧本讨论'
+            }
+            emptyHint="说说想改哪一场、哪句台词或开头钩子。没提到的场次会自动保留。"
+            placeholder="说说想怎么改剧本… 例如「把第 1 场前 3 秒冲突再拉紧一点」"
+            quickStarters={[
+              '强化第 1 场前 3 秒钩子',
+              '把本集台词改得更口语有张力',
+              '检查本集场次和结尾卡点是否衔接大纲',
+            ]}
+            onClose={() => setCopilotOpenPersisted(false)}
+          />
+        ) : null}
+      </div>
 
       {/* Modals */}
       {episodeDialog ? (
