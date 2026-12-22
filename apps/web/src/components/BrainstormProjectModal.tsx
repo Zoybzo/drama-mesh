@@ -745,7 +745,7 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
                 className="flex shrink-0 items-start gap-2 border-b border-[#D99B38]/35 bg-[rgba(217,155,56,0.1)] px-4 py-2 text-[11px] leading-5 text-amber-100"
               >
                 <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-studio-accent" />
-                <div className="min-w-0 flex-1 whitespace-pre-wrap break-all select-text">
+                <div className="max-h-36 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-all select-text">
                   {fallbackWarning}
                 </div>
                 <button

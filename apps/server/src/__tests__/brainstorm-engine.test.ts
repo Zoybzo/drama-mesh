@@ -349,6 +349,26 @@ describe('brainstormProjectDraft', () => {
     expect(result.fallbackReason).toContain('max_tokens');
     expect(result.fallbackReason).toContain('8192');
   });
+
+  it('repairs LLM JSON with raw unescaped newlines and trailing commas', async () => {
+    const dirtyJson = [
+      '{"reply":"这一版我看明白了。',
+      '键盘与琴键的互换很干净。","draft":{"title":"回车键的余音","logline":"加班职员在幻觉中弹琴',
+      '醒来按下辞职确认键。",},"readyToCreate":true,"suggestedQuestions":["做单集短片",],}',
+    ].join('\n');
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => llmResponse(dirtyJson)),
+    );
+    const result = await brainstormProjectDraft(
+      { messages: [{ role: 'user', content: '我想拍一个短片' }] },
+      makeSettings(),
+    );
+    expect(result.engine).toBe('llm');
+    expect(result.draft.title).toBe('回车键的余音');
+    expect(result.reply).toContain('键盘与琴键');
+    expect(result.suggestedQuestions).toEqual(['做单集短片']);
+  });
 });
 
 describe('buildBrainstormSystemPrompt', () => {

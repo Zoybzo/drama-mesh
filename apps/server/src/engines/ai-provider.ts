@@ -324,6 +324,100 @@ export async function assertSafeExternalUrl(
 /* JSON extraction from LLM text                                               */
 /* -------------------------------------------------------------------------- */
 
+function repairJsonString(raw: string): string {
+  // 1) Escape raw unescaped control chars only inside JSON string literals.
+  let out = '';
+  let inString = false;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (inString) {
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        out += ch;
+        inString = false;
+        continue;
+      }
+      const code = ch.charCodeAt(0);
+      if (ch === '\n') {
+        out += '\\n';
+        continue;
+      }
+      if (ch === '\r') {
+        out += '\\r';
+        continue;
+      }
+      if (ch === '\t') {
+        out += '\\t';
+        continue;
+      }
+      if (code < 0x20) {
+        out += `\\u${code.toString(16).padStart(4, '0')}`;
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    out += ch;
+  }
+  // 2) Remove trailing commas before } or ] outside strings.
+  let cleaned = '';
+  inString = false;
+  escaped = false;
+  for (let i = 0; i < out.length; i += 1) {
+    const ch = out[i]!;
+    if (inString) {
+      if (escaped) {
+        cleaned += ch;
+        escaped = false;
+      } else if (ch === '\\') {
+        cleaned += ch;
+        escaped = true;
+      } else {
+        if (ch === '"') inString = false;
+        cleaned += ch;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      cleaned += ch;
+      continue;
+    }
+    if (ch === ',') {
+      let j = i + 1;
+      while (j < out.length && /\s/.test(out[j]!)) j += 1;
+      if (j < out.length && (out[j] === '}' || out[j] === ']')) {
+        continue;
+      }
+    }
+    cleaned += ch;
+  }
+  return cleaned;
+}
+
+function tryParseJson(candidate: string): unknown {
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    try {
+      return JSON.parse(repairJsonString(candidate));
+    } catch {
+      return undefined;
+    }
+  }
+}
+
 export function extractJsonFromText(text: string): unknown {
   if (typeof text !== 'string') return null;
   let candidate = text.trim();
@@ -331,39 +425,34 @@ export function extractJsonFromText(text: string): unknown {
   // Strip markdown code fences if present.
   const fenceMatch = candidate.match(/```(?:json)?\s*([\s\S]*?)```/i);
   if (fenceMatch?.[1]) candidate = fenceMatch[1].trim();
-  try {
-    return JSON.parse(candidate);
-  } catch {
-    // Scan for balanced JSON object / array respecting strings.
-    const startIndex = candidate.search(/[[{]/);
-    if (startIndex >= 0) {
-      const openChar = candidate[startIndex];
-      const closeChar = openChar === '{' ? '}' : ']';
-      let depth = 0;
-      let inString = false;
-      let escaped = false;
-      for (let i = startIndex; i < candidate.length; i += 1) {
-        const ch = candidate[i];
-        if (inString) {
-          if (escaped) escaped = false;
-          else if (ch === '\\') escaped = true;
-          else if (ch === '"') inString = false;
-          continue;
-        }
-        if (ch === '"') {
-          inString = true;
-          continue;
-        }
-        if (ch === openChar) depth += 1;
-        else if (ch === closeChar) {
-          depth -= 1;
-          if (depth === 0) {
-            try {
-              return JSON.parse(candidate.slice(startIndex, i + 1));
-            } catch {
-              return null;
-            }
-          }
+  const direct = tryParseJson(candidate);
+  if (direct !== undefined) return direct;
+  // Scan for balanced JSON object / array respecting strings.
+  const startIndex = candidate.search(/[[{]/);
+  if (startIndex >= 0) {
+    const openChar = candidate[startIndex];
+    const closeChar = openChar === '{' ? '}' : ']';
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let i = startIndex; i < candidate.length; i += 1) {
+      const ch = candidate[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === '\\') escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') {
+        inString = true;
+        continue;
+      }
+      if (ch === openChar) depth += 1;
+      else if (ch === closeChar) {
+        depth -= 1;
+        if (depth === 0) {
+          const sliceParsed = tryParseJson(candidate.slice(startIndex, i + 1));
+          return sliceParsed !== undefined ? sliceParsed : null;
         }
       }
     }

@@ -766,8 +766,8 @@ export async function brainstormProjectDraft(
     }
     const parsed = parseLlmBrainstormReply(rawReply, base, local);
     if (!parsed) {
-      const preview = rawReply.replace(/\s+/g, ' ').trim().slice(0, 240);
-      const reason = `LLM 返回内容无法解析为有效提案 JSON，已回退本地引导（开头：${preview}）`;
+      const preview = rawReply.trim().slice(0, 4000);
+      const reason = `LLM 返回内容无法解析为有效提案 JSON，已回退本地引导：${preview}`;
       console.warn(`[brainstorm] ${reason}`);
       return { ...local, fallbackReason: reason };
     }
