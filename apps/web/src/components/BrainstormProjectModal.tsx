@@ -78,7 +78,7 @@ const EMPTY_DRAFT: DraftFormState = {
 };
 
 const GREETING =
-  '嗨，我是你的短剧策划搭档。不用先填表，先说说脑子里那个模糊的念头——一句话、一个画面，甚至一句「最近好想看…」都行。我会边聊边帮你敲定剧名、梗概、题材、画幅和视觉风格，右边会实时整理成提案，随时可以手改。';
+  '我是你的短剧总策划搭档。先别管格式，直接甩一个念头——一句话、一个画面都行；我会每轮抛出一个反差方向陪你挑，边聊边落进右侧提案卡，随时可手改。';
 
 const IDEA_STARTERS = [
   '我想做一部港风悬疑短剧，还没想好剧名',
@@ -328,6 +328,17 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     () => VISUAL_STYLES.find((style) => style.value === draft.visualStyle),
     [draft.visualStyle],
   );
+  const filledFieldCount = useMemo(() => {
+    let count = 0;
+    if (draft.title.trim()) count += 1;
+    if (draft.logline.trim()) count += 1;
+    if (draft.genre.trim()) count += 1;
+    if (isAspectRatio(draft.aspectRatio)) count += 1;
+    if (isVisualStyle(draft.visualStyle)) count += 1;
+    if (normalizeEpisodes(draft.targetEpisodesInput) !== undefined) count += 1;
+    if (draft.outlineSourceText.trim()) count += 1;
+    return count;
+  }, [draft]);
   const defaultStyle = useMemo(
     () => VISUAL_STYLES.find((style) => style.value === DEFAULT_VISUAL_STYLE) ?? VISUAL_STYLES[0],
     [],
@@ -779,6 +790,17 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
               <div className="flex items-center gap-2">
                 <Wand2 className="h-3.5 w-3.5 text-studio-accent" />
                 <h2 className="text-[13px] font-semibold text-studio-text">实时提案卡</h2>
+                <span
+                  title="已敲定的提案字段数量"
+                  className={cn(
+                    'inline-flex items-center rounded-full border px-1.5 py-0.5 text-[10px] font-medium leading-none',
+                    filledFieldCount === 7
+                      ? 'border-[#D99B38]/45 bg-[rgba(217,155,56,0.1)] text-studio-accent'
+                      : 'border-studio-border-soft bg-studio-bg text-studio-text-muted',
+                  )}
+                >
+                  已定 {filledFieldCount}/7
+                </span>
               </div>
               <span className="text-[10px] text-studio-text-muted">可随时手改</span>
             </header>

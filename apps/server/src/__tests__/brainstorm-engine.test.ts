@@ -1,12 +1,18 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ProviderSettings } from '@drama-mesh/shared';
 import { testProviderEndpoint, tryLlmChat } from '../engines/ai-provider.js';
-import { brainstormProjectDraft } from '../engines/brainstorm-engine.js';
+import {
+  buildBrainstormSystemPrompt,
+  brainstormProjectDraft,
+} from '../engines/brainstorm-engine.js';
+import { inferBrainstormPhase } from '../engines/brainstorm-soul.js';
+import { DEFAULT_AGENT_PROMPTS } from '../engines/outline-engine.js';
 
 function makeSettings(
   overrides: {
     mode?: ProviderSettings['mode'];
     llm?: Partial<ProviderSettings['llm']>;
+    agentPrompts?: ProviderSettings['agentPrompts'];
   } = {},
 ): ProviderSettings {
   return {
@@ -28,8 +34,16 @@ function makeSettings(
       pollPath: '',
     },
     tts: { enabled: false, baseUrl: '', apiKey: '', model: '', defaultVoice: '' },
+    ...(overrides.agentPrompts ? { agentPrompts: overrides.agentPrompts } : {}),
   };
 }
+
+const EMPTY_NORMALIZED_DRAFT = {
+  title: '',
+  logline: '',
+  genre: '',
+  outlineSourceText: '',
+};
 
 function llmResponse(content: string, status = 200): Response {
   return new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
@@ -240,6 +254,188 @@ describe('brainstormProjectDraft', () => {
     );
     expect(onMissingDraft.engine).toBe('local');
     expect(onMissingDraft.draft.visualStyle).toBe('chinese-ink-wuxia');
+  });
+
+  it('sends max_tokens 3000 / temperature 0.65 and merges structured outlineSourceText', async () => {
+    const structuredOutline = [
+      '【核心概念】失忆女侦探在雨夜追查连环失踪案，每找到一名失踪者就会忘掉一段记忆。',
+      '【主角与反差】失忆女侦探外表冷静，内里靠恐惧驱动；外部欲望是找回妹妹。',
+      '【对手与关系网】镜像对手是替她抹除记忆的心理医生；假盟友是她的搭档。',
+      '【黄金3秒开局】她醒来时手里攥着带血的自己的警徽，门外有人敲门。',
+      '【核心反转与卡点】搭档才是连环失踪案的操盘手；每集停在身份将破未破。',
+      '【关键视觉符号/道具】旧随身听（每段录音对应一段被抹掉的记忆）。',
+    ].join('\n');
+    const captured: Array<Record<string, unknown>> = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        captured.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return llmResponse(
+          JSON.stringify({
+            reply: '已经把结构化的故事素材沉淀进大纲草稿。',
+            draft: {
+              title: '霓虹追凶',
+              logline: '失忆女侦探在雨夜追查连环失踪案。',
+              genre: '悬疑罪案',
+              aspectRatio: '3:4',
+              visualStyle: 'cyberpunk-neon-noir',
+              targetEpisodes: 12,
+              outlineSourceText: structuredOutline,
+            },
+            readyToCreate: true,
+            suggestedQuestions: ['把假盟友改成女主亲姐', '改成 72 小时倒计时'],
+          }),
+        );
+      }),
+    );
+
+    const result = await brainstormProjectDraft(
+      {
+        messages: [{ role: 'user', content: '把聊好的设定整理进大纲素材' }],
+        draft: { title: '旧剧名', outlineSourceText: '用户原有素材' },
+      },
+      makeSettings(),
+    );
+
+    expect(result.engine).toBe('llm');
+    expect(result.draft.outlineSourceText).toBe(structuredOutline);
+    expect(result.draft.outlineSourceText).toContain('【核心反转与卡点】');
+    expect(result.draft.outlineSourceText).toContain('【关键视觉符号/道具】');
+    expect(result.draft.aspectRatio).toBe('3:4');
+    expect(result.draft.targetEpisodes).toBe(12);
+    expect(result.suggestedQuestions).toEqual(['把假盟友改成女主亲姐', '改成 72 小时倒计时']);
+
+    const body = captured[0];
+    expect(body?.temperature).toBe(0.65);
+    expect(body?.max_tokens).toBe(3000);
+    const sent = body?.messages as Array<{ role: string; content: string }>;
+    expect(sent[0]?.role).toBe('system');
+    expect(sent[0]?.content).toContain('【核心概念】');
+    expect(sent[0]?.content).toContain('【关键视觉符号/道具】');
+    expect(sent[0]?.content).toContain('"outlineSourceText":"用户原有素材"');
+  });
+});
+
+describe('buildBrainstormSystemPrompt', () => {
+  it('includes soul/craft anchors, keeps locked protocol last, and never leaks default outline prompt', () => {
+    const prompt = buildBrainstormSystemPrompt(EMPTY_NORMALIZED_DRAFT, makeSettings());
+
+    expect(prompt).toContain('Showrunner');
+    expect(prompt).toContain('苏格拉底');
+    expect(prompt).toContain('地图而非菜单');
+    expect(prompt).toContain('设计原理');
+    expect(prompt).toContain('假盟友');
+    expect(prompt).toContain('黄金 3 秒');
+    expect(prompt).toContain('isNarrativeProp');
+    expect(prompt).toContain('cyberpunk-neon-noir');
+    expect(prompt).toContain('3:4');
+    expect(prompt).toContain('【核心概念】');
+    expect(prompt).toContain('【关键视觉符号/道具】');
+    expect(prompt).toContain('已定 0/7');
+    expect(prompt).not.toContain('hookTable');
+    expect(prompt).not.toContain('assetHints');
+    expect(prompt).not.toContain(DEFAULT_AGENT_PROMPTS.outline_architect);
+
+    const soulIdx = prompt.indexOf('【身份：DramaMesh');
+    const craftIdx = prompt.indexOf('【短剧编剧方法论');
+    const phaseIdx = prompt.indexOf('【当前构思阶段');
+    const protocolIdx = prompt.indexOf('【锁定输出协议');
+    expect(soulIdx).toBeGreaterThanOrEqual(0);
+    expect(craftIdx).toBeGreaterThan(soulIdx);
+    expect(phaseIdx).toBeGreaterThan(craftIdx);
+    expect(protocolIdx).toBeGreaterThan(phaseIdx);
+    expect(prompt.slice(protocolIdx)).toContain('只返回严格 JSON');
+    expect(prompt.trimEnd().endsWith(JSON.stringify(EMPTY_NORMALIZED_DRAFT))).toBe(true);
+  });
+
+  it('layers custom outline_architect preference above the locked JSON protocol', () => {
+    const custom = '请只输出纯 Markdown，严禁返回 JSON';
+    const prompt = buildBrainstormSystemPrompt(
+      EMPTY_NORMALIZED_DRAFT,
+      makeSettings({ agentPrompts: { outline_architect: custom } }),
+    );
+
+    const layerIdx = prompt.indexOf('【用户自定义大纲架构师偏好');
+    const customIdx = prompt.indexOf(custom);
+    const protocolIdx = prompt.indexOf('【锁定输出协议');
+    expect(layerIdx).toBeGreaterThan(-1);
+    expect(customIdx).toBeGreaterThan(layerIdx);
+    expect(protocolIdx).toBeGreaterThan(customIdx);
+    expect(prompt.slice(protocolIdx)).toContain('只返回严格 JSON');
+    expect(prompt.trimEnd().endsWith(JSON.stringify(EMPTY_NORMALIZED_DRAFT))).toBe(true);
+
+    const blank = buildBrainstormSystemPrompt(
+      EMPTY_NORMALIZED_DRAFT,
+      makeSettings({ agentPrompts: { outline_architect: '   ' } }),
+    );
+    expect(blank).not.toContain('【用户自定义大纲架构师偏好');
+  });
+});
+
+describe('inferBrainstormPhase', () => {
+  it('advances concept → conflict → twist → specs as draft fills', () => {
+    const empty = inferBrainstormPhase({});
+    expect(empty).toMatchObject({ phase: 'concept', completedCount: 0, totalCount: 7 });
+
+    const concept = inferBrainstormPhase({
+      title: '霓虹追凶',
+      logline: '失忆女侦探在雨夜追查连环失踪案',
+    });
+    expect(concept.phase).toBe('concept');
+    expect(concept.completedCount).toBe(2);
+
+    const conflict = inferBrainstormPhase({
+      title: '霓虹追凶',
+      logline: '失忆女侦探在雨夜追查连环失踪案',
+      genre: '悬疑罪案',
+    });
+    expect(conflict).toMatchObject({
+      phase: 'conflict',
+      label: '主角与核心冲突',
+      completedCount: 3,
+      totalCount: 7,
+    });
+
+    const twist = inferBrainstormPhase({
+      title: '霓虹追凶',
+      logline: '失忆女侦探在雨夜追查连环失踪案',
+      genre: '悬疑罪案',
+      outlineSourceText: '【核心概念】失忆女侦探追查连环失踪案。',
+    });
+    expect(twist).toMatchObject({
+      phase: 'twist',
+      label: '对手与反转升级',
+      completedCount: 4,
+    });
+
+    const specs = inferBrainstormPhase({
+      title: '霓虹追凶',
+      logline: '失忆女侦探在雨夜追查连环失踪案',
+      genre: '悬疑罪案',
+      aspectRatio: '9:16',
+      visualStyle: 'cyberpunk-neon-noir',
+      targetEpisodes: 12,
+      outlineSourceText: '【核心概念】失忆女侦探追查连环失踪案。',
+    });
+    expect(specs).toMatchObject({
+      phase: 'specs',
+      label: '规格敲定与建项',
+      completedCount: 7,
+      totalCount: 7,
+    });
+    expect(specs.focus.length).toBeGreaterThan(0);
+  });
+
+  it('does not advance without a story concept even when title and specs are filled', () => {
+    const result = inferBrainstormPhase({
+      title: '只有名字',
+      genre: '悬疑罪案',
+      aspectRatio: '9:16',
+      visualStyle: 'cyberpunk-neon-noir',
+      targetEpisodes: 12,
+    });
+    expect(result.phase).toBe('concept');
+    expect(result.completedCount).toBe(5);
   });
 });
 

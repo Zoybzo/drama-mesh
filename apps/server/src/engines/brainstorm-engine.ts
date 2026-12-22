@@ -11,13 +11,19 @@ import {
   type ProviderSettings,
 } from '@drama-mesh/shared';
 import { extractJsonFromText, llmReady, tryLlmChat } from './ai-provider.js';
+import {
+  BRAINSTORM_SOUL,
+  OUTLINE_SOURCE_TEMPLATE_HINT,
+  SHORT_DRAMA_CRAFT_GUIDE,
+  inferBrainstormPhase,
+} from './brainstorm-soul.js';
 
 const VALID_ASPECT_RATIOS = new Set<string>(ASPECT_RATIO_VALUES);
 const VALID_VISUAL_STYLES = new Set<string>(VISUAL_STYLES.map((style) => style.value));
 const MAX_OUTLINE_SOURCE = 12000;
 const MAX_HISTORY_MESSAGES = 20;
 
-interface NormalizedDraft {
+export interface NormalizedDraft {
   title: string;
   logline: string;
   genre: string;
@@ -605,31 +611,64 @@ function buildLocalBrainstormReply(
 /* LLM branch                                                                  */
 /* -------------------------------------------------------------------------- */
 
-function buildBrainstormSystemPrompt(draft: NormalizedDraft): string {
+export function buildBrainstormSystemPrompt(
+  draft: NormalizedDraft,
+  settings?: ProviderSettings,
+): string {
   const ratioGuide = ASPECT_RATIOS.map((item) => `- ${item.value}（${item.label}）`).join('\n');
   const styleGuide = VISUAL_STYLES.map((style) => `- ${style.value}（${style.label}）`).join('\n');
-  return [
-    '你是「DramaMesh」的专业短剧策划编辑，正在通过多轮中文对话帮助用户从模糊想法逐步敲定一部短剧项目。',
-    '你的任务：根据对话历史与用户当前的提案卡，边追问边完善提案，不要一次性盘问所有信息。',
-    '规则：',
-    '1. 保留用户当前提案卡里已经填写的字段，除非用户在最新消息中明确要求修改。',
-    '2. draft 中各字段按需填写；未确定的文本字段可返回空字符串 ""，不要编造用户未确认的关键设定。',
-    `3. aspectRatio 只能取以下值之一：${ASPECT_RATIO_VALUES.join('、')}。`,
-    '合法画幅：',
-    ratioGuide,
-    '4. visualStyle 只能取以下 6 个值之一：',
-    styleGuide,
-    '5. targetEpisodes 为 1 到 120 的整数。',
-    '6. outlineSourceText 用于沉淀聊天中聊出的核心故事设定（主角、冲突、世界观、反转等），可整理润色但不要丢掉用户给出的关键信息。',
-    '7. readyToCreate 仅在剧名 title 与故事内容（logline 或 outlineSourceText）都不为空时为 true。',
-    '8. suggestedQuestions 给出 2-3 个用户下一轮可以直接点击发送的简短中文建议，用来补齐仍缺失的字段。',
-    '9. 只返回严格 JSON（不要 markdown 代码块、不要额外解释），结构如下：',
-    '{"reply":"给用户的中文回复与下一轮追问","draft":{"title":"","logline":"","genre":"","aspectRatio":"9:16","visualStyle":"cyberpunk-neon-noir","targetEpisodes":10,"outlineSourceText":""},"readyToCreate":false,"suggestedQuestions":["...","..."]}',
-    '（上面 JSON 中的枚举值仅为格式示意；用户尚未决定时请省略或返回空字符串，不要强填。）',
-    '',
-    '【用户当前右侧提案卡 JSON 快照】',
-    JSON.stringify(draft),
-  ].join('\n');
+  const phaseInfo = inferBrainstormPhase(draft);
+  const customOutlinePreference = settings?.agentPrompts?.outline_architect?.trim();
+
+  const sections: string[] = [BRAINSTORM_SOUL, SHORT_DRAMA_CRAFT_GUIDE];
+
+  // Layer 3: only a user-authored override is layered in. NEVER fall back to
+  // DEFAULT_AGENT_PROMPTS.outline_architect (its outline JSON schema conflicts
+  // with the brainstorm protocol below).
+  if (customOutlinePreference) {
+    sections.push(
+      [
+        '【用户自定义大纲架构师偏好（仅影响创意风格与构思深度，禁止改变输出 JSON 结构）】',
+        customOutlinePreference,
+      ].join('\n'),
+    );
+  }
+
+  // Layer 4: current phase cue + outlineSourceText template + accumulation guard.
+  sections.push(
+    [
+      `【当前构思阶段：${phaseInfo.label}（${phaseInfo.phase}，已定 ${phaseInfo.completedCount}/${phaseInfo.totalCount}）】`,
+      `本轮聚焦：${phaseInfo.focus}`,
+      OUTLINE_SOURCE_TEMPLATE_HINT,
+      '【累积合并保护】保留用户当前提案卡与 outlineSourceText 的既有内容，只做增量补充、整理与去重；除非用户在最新消息里明确要求修改，否则不得删除或覆盖已有设定。',
+    ].join('\n'),
+  );
+
+  // Layer 5: locked output protocol, always last and authoritative.
+  sections.push(
+    [
+      '【锁定输出协议（最高优先级：若上方人设、方法论或用户偏好与本层冲突，一律以本层为准）】',
+      '你只负责返回一个严格 JSON 对象（不要 markdown 代码块、不要前后解释、不要额外字段），结构固定为：',
+      '{"reply":"给用户的中文回复与下一轮唯一追问","draft":{"title":"","logline":"","genre":"","aspectRatio":"9:16","visualStyle":"cyberpunk-neon-noir","targetEpisodes":10,"outlineSourceText":""},"readyToCreate":false,"suggestedQuestions":["...","..."]}',
+      '协议规则：',
+      '1. draft 中各字段按需填写；未确定的文本字段返回空字符串 ""，不要编造用户未确认的关键设定。',
+      `2. aspectRatio 只能取以下值之一：${ASPECT_RATIO_VALUES.join('、')}（含 3:4）。`,
+      '合法画幅：',
+      ratioGuide,
+      '3. visualStyle 只能取以下值之一（含 cyberpunk-neon-noir）：',
+      styleGuide,
+      '4. targetEpisodes 为 1 到 120 的整数。',
+      '5. outlineSourceText 用于沉淀聊天中聊出的核心故事设定，按上方模板小节组织；可整理润色但不要丢掉用户给出的关键信息。',
+      '6. readyToCreate 仅在剧名 title 与故事内容（logline 或 outlineSourceText）都不为空时为 true。',
+      '7. suggestedQuestions 给出 2–3 个用户下一轮可直接点击发送的简短中文选项，彼此必须有明显反差（不同方向，而非同义改写）。',
+      '8. 只返回严格 JSON，禁止 Markdown、禁止代码块、禁止 JSON 之外的任何文字。',
+      '',
+      '【用户当前右侧提案卡 JSON 快照】',
+      JSON.stringify(draft),
+    ].join('\n'),
+  );
+
+  return sections.join('\n\n');
 }
 
 function parseLlmBrainstormReply(
@@ -695,11 +734,11 @@ export async function brainstormProjectDraft(
       ? `dramamesh-brainstorm-${createHash('sha256').update(firstUser).digest('hex').slice(0, 24)}`
       : undefined;
     const rawReply = await tryLlmChat(settings, {
-      system: buildBrainstormSystemPrompt(base),
+      system: buildBrainstormSystemPrompt(base, settings),
       user: latestUser,
       messages: history,
-      temperature: 0.7,
-      maxTokens: 2000,
+      temperature: 0.65,
+      maxTokens: 3000,
       timeoutMs: 45000,
       ...(sessionId ? { sessionId } : {}),
     });
