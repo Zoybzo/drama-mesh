@@ -32,6 +32,7 @@ import {
   ASSET_TYPES,
   REFERENCE_VIEW_KINDS,
   type Asset,
+  type AssetSheetStyle,
   type BatchDryRunPreview,
   type AssetReferenceView,
   type AssetType,
@@ -127,13 +128,61 @@ const TYPE_STYLE: Record<
   },
 };
 
-type IssueFilter = 'all' | 'missing_image' | 'missing_lock' | 'stale_views';
+type IssueFilter = 'all' | 'missing_image' | 'missing_lock' | 'stale_views' | 'unused';
 
 const ISSUE_FILTER_LABEL: Record<Exclude<IssueFilter, 'all'>, string> = {
   missing_image: '缺定妆图',
   missing_lock: '缺连戏词',
   stale_views: '视图过期',
+  unused: '未引用',
 };
+
+const SHEET_STYLE_STORAGE_KEY = 'dramamesh.asset_sheet_style';
+const CHARACTER_SHEET_STYLE_OPTIONS: ReadonlyArray<{
+  value: AssetSheetStyle;
+  label: string;
+  hint: string;
+}> = [
+  {
+    value: 'closeup_turnaround',
+    label: '头肩+三视图',
+    hint: '左侧头肩特写 + 右侧正/侧/背全身三视图，适合锁脸又锁装',
+  },
+  {
+    value: 'headless_turnaround',
+    label: '无头三视图',
+    hint: '颈部以下正/侧/背服装结构三视图，适合纯锁穿搭',
+  },
+  {
+    value: 'portrait',
+    label: '单立绘',
+    hint: '竖幅角色立绘定妆卡，适合海报与主卡展示',
+  },
+];
+
+function readStoredAssetSheetStyle(): AssetSheetStyle {
+  try {
+    const stored = window.localStorage.getItem(SHEET_STYLE_STORAGE_KEY);
+    if (
+      stored === 'closeup_turnaround' ||
+      stored === 'headless_turnaround' ||
+      stored === 'portrait'
+    ) {
+      return stored;
+    }
+  } catch {
+    // localStorage may be unavailable (private mode / embedded webview); use default.
+  }
+  return 'closeup_turnaround';
+}
+
+function persistAssetSheetStyle(style: AssetSheetStyle): void {
+  try {
+    window.localStorage.setItem(SHEET_STYLE_STORAGE_KEY, style);
+  } catch {
+    // Ignore storage failures; the selection still applies to this session.
+  }
+}
 
 export interface PendingOutlineAsset {
   type: AssetType;
@@ -471,6 +520,11 @@ export default function AssetBible() {
     return map;
   }, [shots]);
 
+  const unusedAssetCount =
+    shots.length > 0
+      ? assets.filter((asset) => (referenceCounts.get(asset.id) ?? 0) === 0).length
+      : 0;
+
   const counts = useMemo(() => {
     return {
       all: assets.length,
@@ -492,6 +546,9 @@ export default function AssetBible() {
         if (issueFilter === 'stale_views') {
           return Boolean(asset.referenceViews?.some((view) => view.stale));
         }
+        if (issueFilter === 'unused') {
+          return shots.length > 0 && (referenceCounts.get(asset.id) ?? 0) === 0;
+        }
         return true;
       })
       .filter((asset) => {
@@ -504,7 +561,7 @@ export default function AssetBible() {
         );
       })
       .sort((a, b) => a.type.localeCompare(b.type) || a.name.localeCompare(b.name));
-  }, [assets, typeFilter, issueFilter, query]);
+  }, [assets, typeFilter, issueFilter, query, referenceCounts, shots.length]);
 
   if (!bundle) return null;
 
@@ -637,6 +694,29 @@ export default function AssetBible() {
                     )
                   }
                 />
+                {shots.length > 0 ? (
+                  <StatusMetric
+                    active={issueFilter === 'unused'}
+                    label="未引用"
+                    value={String(unusedAssetCount)}
+                    hint="点击筛选尚未被任何分镜引用的资产"
+                    icon={
+                      <Clapperboard
+                        className={cn(
+                          'h-3.5 w-3.5',
+                          unusedAssetCount > 0 ? 'text-[#D99B38]' : 'text-zinc-600',
+                        )}
+                      />
+                    }
+                    onClick={() =>
+                      toggleIssueFilter(
+                        'unused',
+                        unusedAssetCount,
+                        '所有资产都已被分镜引用。',
+                      )
+                    }
+                  />
+                ) : null}
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
                 {pendingOutlineAssets.length > 0 ? (
@@ -972,9 +1052,19 @@ export default function AssetBible() {
                     <div className="p-3.5">
                       <div className="flex items-start justify-between gap-2">
                         <h3 className="truncate text-sm font-bold text-white">{asset.name}</h3>
-                        <span className="timecode shrink-0 rounded bg-black/30 px-1.5 py-0.5 text-[10px] text-slate-400">
-                          引 {refCount} 镜
-                        </span>
+                        {shots.length > 0 && refCount === 0 ? (
+                          <span
+                            className="inline-flex shrink-0 items-center gap-1 rounded-full border border-[#D99B38]/60 bg-[#D99B38]/15 px-1.5 py-0.5 text-[10px] font-bold text-[#F0C67A]"
+                            title="该资产尚未被当前项目的任何分镜引用，可在分镜导演台绑定或清理冗余资产"
+                          >
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            未引用
+                          </span>
+                        ) : (
+                          <span className="timecode shrink-0 rounded bg-black/30 px-1.5 py-0.5 text-[10px] text-slate-400">
+                            引 {refCount} 镜
+                          </span>
+                        )}
                       </div>
                       <p className="mt-1 line-clamp-2 min-h-[32px] text-[11px] leading-4 text-slate-400">
                         {asset.summary || asset.appearancePrompt || '尚未填写资产简介与外观提示词…'}
@@ -1050,6 +1140,7 @@ export default function AssetBible() {
           key={selectedAsset.id}
           asset={selectedAsset}
           refCount={referenceCounts.get(selectedAsset.id) ?? 0}
+          hasShots={shots.length > 0}
           onClose={() => setSelectedAssetId(null)}
         />
       ) : null}
@@ -1480,10 +1571,12 @@ function CreateAssetModal({ onClose }: { onClose: () => void }) {
 function AssetEditorDrawer({
   asset,
   refCount,
+  hasShots,
   onClose,
 }: {
   asset: Asset;
   refCount: number;
+  hasShots: boolean;
   onClose: () => void;
 }) {
   const identity = useStudioStore((state) => state.identity);
@@ -1504,6 +1597,9 @@ function AssetEditorDrawer({
   const [draft, setDraft] = useState<AssetDraft>(() => makeDraft(asset));
   const [saving, setSaving] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [sheetStyle, setSheetStyle] = useState<AssetSheetStyle>(() =>
+    readStoredAssetSheetStyle(),
+  );
   const [uploading, setUploading] = useState(false);
   const [uploadingWardrobeKey, setUploadingWardrobeKey] = useState<string | null>(null);
   const [generatingViewKind, setGeneratingViewKind] = useState<ReferenceViewKind | null>(null);
@@ -1563,6 +1659,9 @@ function AssetEditorDrawer({
   );
   const style = TYPE_STYLE[draft.type];
   const Icon = style.icon;
+  const activeSheetStyleOption =
+    CHARACTER_SHEET_STYLE_OPTIONS.find((option) => option.value === sheetStyle) ??
+    CHARACTER_SHEET_STYLE_OPTIONS[0];
 
   const dirty = useMemo(() => {
     const base = makeDraft(asset);
@@ -1639,7 +1738,10 @@ function AssetEditorDrawer({
       }
       pushToast({ tone: 'info', message: '已先自动保存资产草稿，正在生成定妆视觉卡…' });
     }
-    const updated = await generateAssetImage(asset.id);
+    const updated = await generateAssetImage(
+      asset.id,
+      draft.type === 'character' ? { sheetStyle } : undefined,
+    );
     setGenerating(false);
     if (updated) {
       lastAssetVersionRef.current = assetVersionOf(updated);
@@ -2152,6 +2254,56 @@ function AssetEditorDrawer({
               </div>
             </div>
           </div>
+
+          {hasShots && refCount === 0 ? (
+            <div className="flex items-center gap-1.5 rounded-xl border border-[#D99B38]/35 bg-[#D99B38]/[0.07] px-3 py-2 text-[11px] text-[#F0D19A]">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#D99B38]" />
+              <span>尚未被任何分镜引用，记得在分镜导演台绑定到对应镜头</span>
+            </div>
+          ) : null}
+
+          {draft.type === 'character' ? (
+            <section className="panel-inset flex flex-wrap items-center gap-2 px-3 py-2.5">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-300">
+                <Camera className="h-3.5 w-3.5 text-[#D99B38]" />
+                出图规格
+              </div>
+              <div
+                className="inline-flex flex-wrap items-center gap-1 rounded-full border border-[#D99B38]/30 bg-black/30 p-1"
+                role="group"
+                aria-label="角色出图构图规格"
+              >
+                {CHARACTER_SHEET_STYLE_OPTIONS.map((option) => {
+                  const active = sheetStyle === option.value;
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      onClick={() => {
+                        setSheetStyle(option.value);
+                        persistAssetSheetStyle(option.value);
+                      }}
+                      title={`${option.label}：${option.hint}`}
+                      aria-pressed={active}
+                      className={cn(
+                        'rounded-full px-2.5 py-1 text-[11px] font-semibold transition',
+                        active
+                          ? 'bg-[#D99B38] text-[#1A1408] shadow-[0_2px_10px_-4px_rgba(217,155,56,0.85)]'
+                          : 'text-zinc-400 hover:bg-[#D99B38]/10 hover:text-amber-100',
+                      )}
+                    >
+                      {option.label}
+                    </button>
+                  );
+                })}
+              </div>
+              {activeSheetStyleOption ? (
+                <p className="w-full text-[10px] leading-4 text-zinc-500">
+                  {activeSheetStyleOption.hint}
+                </p>
+              ) : null}
+            </section>
+          ) : null}
 
           {/* Basic fields */}
           <section className="panel-inset space-y-3 p-3.5">
