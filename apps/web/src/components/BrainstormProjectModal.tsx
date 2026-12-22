@@ -16,20 +16,26 @@ import {
   X,
 } from 'lucide-react';
 import type {
+  ActionCard,
+  ActionCardSubmission,
   AspectRatio,
   BrainstormDraft,
   BrainstormMessage,
   BrainstormProjectInput,
   CreateProjectInput,
+  SeedOutlineChatMessageInput,
 } from '@drama-mesh/shared';
 import {
   ASPECT_RATIOS,
   DEFAULT_VISUAL_STYLE,
   VISUAL_STYLES,
+  actionCardSchema,
+  actionCardSubmissionSchema,
 } from '@drama-mesh/shared';
 import { brainstormProject, generateOutline, seedOutlineChat } from '../lib/api-preprod';
 import { cn, messageOf } from '../lib/ui';
 import { useStudioStore } from '../store/useStudioStore';
+import { ActionCardView } from './ActionCard';
 
 interface BrainstormProjectModalProps {
   open: boolean;
@@ -41,6 +47,8 @@ interface ChatEntry {
   role: 'user' | 'assistant';
   content: string;
   suggestions?: string[];
+  actionCard?: ActionCard | null;
+  actionCardSubmission?: ActionCardSubmission | null;
 }
 
 interface DraftFormState {
@@ -78,7 +86,7 @@ const EMPTY_DRAFT: DraftFormState = {
 };
 
 const GREETING =
-  '你好，我是 DramaMesh 的策划助手。有想法、片段或者想讨论的问题直接发给我，我们边聊边整理，右侧提案随时可以手动改。';
+  '你好，我是 DramaMesh 的策划助手。有想法直接发给我，我们边聊边整理，右侧提案随时可改。';
 
 const IDEA_STARTERS = [
   '我想做一部港风悬疑短剧，还没想好剧名',
@@ -219,6 +227,18 @@ function sanitizeDraft(raw: unknown): DraftFormState {
   };
 }
 
+function sanitizeActionCard(raw: unknown): ActionCard | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const parsed = actionCardSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
+function sanitizeActionCardSubmission(raw: unknown): ActionCardSubmission | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const parsed = actionCardSubmissionSchema.safeParse(raw);
+  return parsed.success ? parsed.data : null;
+}
+
 function sanitizeMessages(raw: unknown): ChatEntry[] {
   if (!Array.isArray(raw)) return [];
   const sanitized: ChatEntry[] = [];
@@ -233,11 +253,15 @@ function sanitizeMessages(raw: unknown): ChatEntry[] {
           .map((suggestion) => suggestion.slice(0, 500))
           .slice(0, 4)
       : [];
+    const actionCard = sanitizeActionCard(item.actionCard);
+    const actionCardSubmission = sanitizeActionCardSubmission(item.actionCardSubmission);
     sanitized.push({
       id: item.id.slice(0, 120),
       role: item.role,
       content: item.content.slice(0, PERSISTED_MESSAGE_CONTENT_LIMIT),
       ...(suggestions.length > 0 ? { suggestions } : {}),
+      ...(actionCard ? { actionCard } : {}),
+      ...(actionCardSubmission ? { actionCardSubmission } : {}),
     });
   }
   return sanitized.slice(-PERSISTED_MESSAGES_LIMIT);
@@ -416,10 +440,18 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     inputRef.current?.focus();
   };
 
-  const sendMessage = async (preset?: string) => {
+  const sendMessage = async (
+    preset?: string,
+    cardSubmission?: { messageId: string; submission: ActionCardSubmission },
+  ) => {
     if (sending) return;
     const content = (preset ?? input).trim();
     if (!content) return;
+
+    const previousSubmission = cardSubmission
+      ? (messages.find((message) => message.id === cardSubmission.messageId)
+          ?.actionCardSubmission ?? null)
+      : null;
 
     const userMessage: ChatEntry = { id: nextMessageId(), role: 'user', content };
     const history: BrainstormMessage[] = messages
@@ -435,7 +467,16 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     ];
     const snapshot = draft;
 
-    setMessages((prev) => [...prev, userMessage]);
+    setMessages((prev) => {
+      const marked = cardSubmission
+        ? prev.map((message) =>
+            message.id === cardSubmission.messageId
+              ? { ...message, actionCardSubmission: cardSubmission.submission }
+              : message,
+          )
+        : prev;
+      return [...marked, userMessage];
+    });
     setInput('');
     setInputError('');
     setSending(true);
@@ -451,6 +492,7 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
         .map((item) => item.trim())
         .filter(Boolean)
         .slice(0, 4);
+      const actionCard = response.actionCard ?? null;
       setMessages((prev) => [
         ...prev,
         {
@@ -458,13 +500,22 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
           role: 'assistant',
           content: reply,
           suggestions,
+          ...(actionCard ? { actionCard } : {}),
         },
       ]);
       setEngine(response.engine);
       setFallbackWarning(response.fallbackReason?.trim() ?? '');
       setDraft((prev) => mergeServerDraft(prev, snapshot, response.draft));
     } catch (error) {
-      setMessages((prev) => prev.filter((message) => message.id !== userMessage.id));
+      setMessages((prev) => {
+        const withoutOptimisticUser = prev.filter((message) => message.id !== userMessage.id);
+        if (!cardSubmission) return withoutOptimisticUser;
+        return withoutOptimisticUser.map((message) =>
+          message.id === cardSubmission.messageId
+            ? { ...message, actionCardSubmission: previousSubmission }
+            : message,
+        );
+      });
       setInputError(messageOf(error, '发送失败，请检查网络或稍后重试'));
       setInput((prev) => prev || content);
     } finally {
@@ -517,8 +568,17 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     // Best-effort hand-off: persist the brainstorm conversation to SQLite so
     // 「1 故事大纲」 can keep chatting from it. Never blocks or rolls back creation.
     try {
-      const messagesToSeed: BrainstormMessage[] = messages
-        .map((entry) => ({ role: entry.role, content: entry.content.trim().slice(0, 4000) }))
+      const messagesToSeed: SeedOutlineChatMessageInput[] = messages
+        .map((entry) => {
+          const actionCard = sanitizeActionCard(entry.actionCard);
+          const actionCardSubmission = sanitizeActionCardSubmission(entry.actionCardSubmission);
+          return {
+            role: entry.role,
+            content: entry.content.trim().slice(0, 4000),
+            ...(actionCard ? { actionCard } : {}),
+            ...(actionCardSubmission ? { actionCardSubmission } : {}),
+          };
+        })
         .filter((entry) => entry.content.length > 0)
         .slice(-40);
       if (messagesToSeed.length > 0) {
@@ -634,7 +694,7 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
                     )}
                   </div>
                   <p className="truncate text-[11px] text-studio-text-secondary">
-                    先聊出想法，再确认建项；右侧提案可随时手改
+                    边聊边定提案，右侧可随时手改
                   </p>
                 </div>
               </div>
@@ -744,22 +804,34 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
                       <div className="whitespace-pre-wrap break-words rounded-[8px] rounded-tl-[2px] border border-studio-border bg-studio-raised px-3 py-2.5 text-[12px] leading-5 text-studio-text">
                         {message.content}
                       </div>
-                      {message.suggestions && message.suggestions.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {message.suggestions.map((question) => (
-                            <button
-                              key={question}
-                              type="button"
-                              disabled={sending}
-                              onClick={() => void sendMessage(question)}
-                              className="inline-flex items-center gap-1 rounded-full border border-studio-border bg-studio-bg px-2.5 py-1 text-left text-[11px] text-studio-text-secondary transition-colors hover:border-[#D99B38] hover:text-studio-text disabled:cursor-not-allowed disabled:opacity-50"
-                            >
-                              <ArrowRight className="h-3 w-3 shrink-0 text-studio-accent" />
-                              {question}
-                            </button>
-                          ))}
-                        </div>
+                      {message.actionCard && (
+                        <ActionCardView
+                          card={message.actionCard}
+                          submission={message.actionCardSubmission}
+                          disabled={sending || submitting}
+                          onSubmit={(submission, summary) =>
+                            void sendMessage(summary, { messageId: message.id, submission })
+                          }
+                        />
                       )}
+                      {(!message.actionCard || message.actionCardSubmission) &&
+                        message.suggestions &&
+                        message.suggestions.length > 0 && (
+                          <div className="flex flex-wrap gap-1.5">
+                            {message.suggestions.map((question) => (
+                              <button
+                                key={question}
+                                type="button"
+                                disabled={sending}
+                                onClick={() => void sendMessage(question)}
+                                className="inline-flex items-center gap-1 rounded-full border border-studio-border bg-studio-bg px-2.5 py-1 text-left text-[11px] text-studio-text-secondary transition-colors hover:border-[#D99B38] hover:text-studio-text disabled:cursor-not-allowed disabled:opacity-50"
+                              >
+                                <ArrowRight className="h-3 w-3 shrink-0 text-studio-accent" />
+                                {question}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                     </div>
                   </div>
                 ),
