@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowRight,
   BookOpenText,
@@ -147,6 +148,7 @@ export default function OutlineStudio() {
   const [visualStyle, setVisualStyle] = useState(project?.visualStyle ?? '');
   const [engine, setEngine] = useState('');
   const [generating, setGenerating] = useState(false);
+  const [fallbackWarning, setFallbackWarning] = useState('');
   const [error, setError] = useState('');
   const [actionError, setActionError] = useState('');
   const [episodeBusy, setEpisodeBusy] = useState<{
@@ -247,6 +249,7 @@ export default function OutlineStudio() {
     setDirectoryOpen(false);
     setEpisodesExpanded(true);
     setCopilotOpen(true);
+    setFallbackWarning('');
     setError('');
     setActionError('');
     setEpisodeBusy(null);
@@ -560,11 +563,21 @@ export default function OutlineStudio() {
       tabTouchedRef.current = true;
       setCopilotTab('chat');
       setCopilotOpen(true);
-      pushToast({
-        tone: 'success',
-        title: '大纲五件套已生成',
-        message: `《${result.project.title}》已生成 ${result.outline.episodes.length} 集分集梗概${result.engine ? ` · ${result.engine}` : ''} · 可在右侧对话继续局部调整大纲`,
-      });
+      if (result.fallbackReason) {
+        setFallbackWarning(result.fallbackReason);
+        pushToast({
+          tone: 'warning',
+          title: '大纲已回退本地引擎生成',
+          message: result.fallbackReason,
+        });
+      } else {
+        setFallbackWarning('');
+        pushToast({
+          tone: 'success',
+          title: '大纲五件套已生成',
+          message: `《${result.project.title}》已生成 ${result.outline.episodes.length} 集分集梗概${result.engine ? ` · ${result.engine}` : ''} · 可在右侧对话继续局部调整大纲`,
+        });
+      }
     } catch (err) {
       setError(messageOf(err, '生成大纲失败，请稍后重试'));
     } finally {
@@ -722,11 +735,21 @@ export default function OutlineStudio() {
         setActiveEpisodeId(matchedEpisode.id);
       }
       setActiveStage('script');
-      pushToast({
-        tone: 'success',
-        title: `第 ${result.episodeNumber} 集剧本已生成`,
-        message: `${result.title || '未命名分集'} · ${result.scriptText.length} 字${result.engine ? ` · ${result.engine}` : ''}${autoBreakdown ? ' · 已自动拆解分镜' : ''}`,
-      });
+      if (result.fallbackReason) {
+        setFallbackWarning(result.fallbackReason);
+        pushToast({
+          tone: 'warning',
+          title: `第 ${result.episodeNumber} 集剧本已回退本地引擎生成`,
+          message: result.fallbackReason,
+        });
+      } else {
+        setFallbackWarning('');
+        pushToast({
+          tone: 'success',
+          title: `第 ${result.episodeNumber} 集剧本已生成`,
+          message: `${result.title || '未命名分集'} · ${result.scriptText.length} 字${result.engine ? ` · ${result.engine}` : ''}${autoBreakdown ? ' · 已自动拆解分镜' : ''}`,
+        });
+      }
     } catch (err) {
       setActionError(messageOf(err, '生成分集剧本失败，请稍后重试'));
     } finally {
@@ -1024,6 +1047,25 @@ export default function OutlineStudio() {
             copilotOpen && 'hidden md:block',
           )}
         >
+          {fallbackWarning && (
+            <div
+              role="alert"
+              className="sticky top-0 z-20 flex shrink-0 items-start gap-2 border-b border-[#D99B38]/35 bg-[rgba(217,155,56,0.1)] px-4 py-2 text-[11px] leading-5 text-amber-100"
+            >
+              <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D99B38]" />
+              <div className="max-h-36 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-all select-text">
+                {fallbackWarning}
+              </div>
+              <button
+                type="button"
+                onClick={() => setFallbackWarning('')}
+                className="shrink-0 rounded p-0.5 text-amber-200/70 transition hover:text-amber-100"
+                aria-label="关闭降级提示"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
           {!outline ? (
             <div className="flex h-full min-h-[420px] flex-col items-center justify-center px-6 py-12 text-center">
               <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-white/[0.08] bg-[#161618] text-[#D99B38]">

@@ -32,6 +32,7 @@ export interface GenerateOutlineResponse {
   project: Project;
   outline: ProjectOutline;
   engine: string;
+  fallbackReason?: string;
   revision: number;
 }
 
@@ -40,6 +41,7 @@ export interface GenerateEpisodeScriptResponse {
   title: string;
   scriptText: string;
   engine: string;
+  fallbackReason?: string;
   breakdown?: unknown;
   episode?: Episode;
   revision?: number;
