@@ -7,10 +7,16 @@ import type {
   GenerateAssetViewInput,
   GenerateEpisodeScriptInput,
   GenerateOutlineInput,
+  OutlineChatHistoryResponse,
+  OutlineChatRequestInput,
+  OutlineChatSeedResponse,
+  OutlineChatSendResponse,
+  OutlineChatUndoResponse,
   Project,
   ProjectOutline,
   QualityAutoFixInput,
   QualityCheckReport,
+  SeedOutlineChatInput,
 } from '@drama-mesh/shared';
 import { request } from './api';
 
@@ -59,8 +65,19 @@ export type {
   GenerateAssetViewInput,
   GenerateEpisodeScriptInput,
   GenerateOutlineInput,
+  OutlineChatHistoryResponse,
+  OutlineChatMessage,
+  OutlineChatRequestInput,
+  OutlineChatSeedResponse,
+  OutlineChatSendResponse,
+  OutlineChatUndoResponse,
   QualityAutoFixInput,
-};
+  SeedOutlineChatInput,
+  OutlineChatPhase,
+  OutlineChatRole,
+} from '@drama-mesh/shared';
+
+export type { OutlineChatEngine } from '@drama-mesh/shared';
 
 function enc(value: string): string {
   return encodeURIComponent(value);
@@ -123,6 +140,49 @@ export const preprodApi = {
     });
   },
 
+  /** Loads the persisted outline chat history (seeded brainstorm + outline edits). */
+  getOutlineChat(projectId: string): Promise<OutlineChatHistoryResponse> {
+    return request<OutlineChatHistoryResponse>(
+      `/api/projects/${enc(projectId)}/ai/outline-chat`,
+    );
+  },
+
+  /** Idempotently seeds pre-creation brainstorm messages; ignored if history exists. */
+  seedOutlineChat(
+    projectId: string,
+    input: SeedOutlineChatInput,
+  ): Promise<OutlineChatSeedResponse> {
+    return request<OutlineChatSeedResponse>(
+      `/api/projects/${enc(projectId)}/ai/outline-chat/seed`,
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+  },
+
+  /** Sends one message in the outline chat and applies any incremental patch to the outline. */
+  sendOutlineChatMessage(
+    projectId: string,
+    input: OutlineChatRequestInput,
+  ): Promise<OutlineChatSendResponse> {
+    return request<OutlineChatSendResponse>(
+      `/api/projects/${enc(projectId)}/ai/outline-chat`,
+      {
+        method: 'POST',
+        body: input,
+      },
+    );
+  },
+
+  /** Restores the previous outline snapshot stored on the latest undoable assistant message. */
+  undoOutlineChat(projectId: string): Promise<OutlineChatUndoResponse> {
+    return request<OutlineChatUndoResponse>(
+      `/api/projects/${enc(projectId)}/ai/outline-chat/undo`,
+      { method: 'POST' },
+    );
+  },
+
   /** Generates a single multi-view reference anchor (front / closeup / side_90 / back / detail). */
   generateAssetView(
     assetId: string,
@@ -141,3 +201,7 @@ export const getEpisodeQualityCheck = preprodApi.getEpisodeQualityCheck;
 export const autoFixEpisodeQuality = preprodApi.autoFixEpisodeQuality;
 export const generateAssetView = preprodApi.generateAssetView;
 export const brainstormProject = preprodApi.brainstormProject;
+export const getOutlineChat = preprodApi.getOutlineChat;
+export const seedOutlineChat = preprodApi.seedOutlineChat;
+export const sendOutlineChatMessage = preprodApi.sendOutlineChatMessage;
+export const undoOutlineChat = preprodApi.undoOutlineChat;

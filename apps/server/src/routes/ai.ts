@@ -8,8 +8,10 @@ import {
   generateAssetViewSchema,
   generateEpisodeScriptSchema,
   generateOutlineSchema,
+  outlineChatRequestSchema,
   qualityAutoFixSchema,
   REFERENCE_VIEW_KINDS,
+  seedOutlineChatSchema,
 } from '@drama-mesh/shared';
 import type {
   Asset,
@@ -40,6 +42,7 @@ import {
 } from '../engines/quality-gate.js';
 import { detectImageFormat, generateImageWithProvider } from '../engines/ai-provider.js';
 import { brainstormProjectDraft } from '../engines/brainstorm-engine.js';
+import { chatEditOutline } from '../engines/outline-chat-engine.js';
 import { renderAssetCard } from '../engines/visual-renderer.js';
 import { newId, type Actor } from '../lib/common.js';
 import { produceShotFrame } from '../services/frame-service.js';
@@ -672,6 +675,132 @@ export function createAiRouter(ctx: RouteContext): Router {
       outline: result.outline,
       engine: result.engine,
       ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+      revision,
+    });
+  });
+
+  /* ------------------- Persistent outline chat & undo --------------------- */
+
+  router.get('/api/projects/:projectId/ai/outline-chat', (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    requireProject(ctx, projectId);
+    const messages = ctx.store.listOutlineChat(projectId);
+    const latestUndo = ctx.store.getLastUndoableOutlineChat(projectId);
+    res.json({
+      messages,
+      canUndo: Boolean(latestUndo),
+      latestUndoMessageId: latestUndo?.id ?? null,
+    });
+  });
+
+  router.post('/api/projects/:projectId/ai/outline-chat/seed', (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    requireProject(ctx, projectId);
+    const body = parseBody(seedOutlineChatSchema, req);
+    const result = ctx.store.seedOutlineChat(
+      projectId,
+      body.messages.map((message) => ({ role: message.role, content: message.content })),
+    );
+    res.json(result);
+  });
+
+  router.post('/api/projects/:projectId/ai/outline-chat', async (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    const project = requireProject(ctx, projectId);
+    const body = parseBody(outlineChatRequestSchema, req);
+    const actor = getActor(req);
+    const existingOutline = project.outline ?? null;
+
+    const priorMessages = ctx.store.listOutlineChat(projectId);
+    const userMessage = ctx.store.appendOutlineChat({
+      projectId,
+      role: 'user',
+      content: body.message,
+      phase: 'outline',
+    });
+
+    const settings = ctx.store.getSettings();
+    const result = await chatEditOutline(
+      {
+        project: {
+          id: project.id,
+          title: project.title,
+          logline: project.logline,
+          genre: project.genre,
+          visualStyle: project.visualStyle,
+          aspectRatio: project.aspectRatio,
+        },
+        outline: existingOutline,
+        history: priorMessages.map((message) => ({
+          role: message.role,
+          content: message.content,
+        })),
+        message: body.message,
+      },
+      settings,
+    );
+
+    const outlineUpdated = Boolean(result.outlineUpdated && result.outline);
+    let fresh = project;
+    let revision = project.revision;
+    if (outlineUpdated && result.outline) {
+      const updated = ctx.store.updateProject(projectId, { outline: result.outline });
+      if (!updated) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+      revision = ctx.store.bumpRevision(projectId) ?? revision;
+      const reloaded = ctx.store.getProject(projectId);
+      if (!reloaded) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+      fresh = reloaded;
+      publishProjectEvent(ctx, projectId, 'project:updated', { project: fresh }, actor, revision);
+    }
+
+    const assistantMessage = ctx.store.appendOutlineChat({
+      projectId,
+      role: 'assistant',
+      content: result.reply,
+      engine: result.engine,
+      phase: 'outline',
+      changesSummary: outlineUpdated ? result.changesSummary : null,
+      ...(outlineUpdated ? { previousOutline: existingOutline } : {}),
+      suggestedQuestions: result.suggestedQuestions,
+    });
+
+    const latestUndo = ctx.store.getLastUndoableOutlineChat(projectId);
+    res.json({
+      project: fresh,
+      outline: fresh.outline ?? null,
+      outlineUpdated,
+      engine: result.engine,
+      userMessage,
+      assistantMessage,
+      canUndo: Boolean(latestUndo),
+      latestUndoMessageId: latestUndo?.id ?? null,
+      revision,
+      ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+    });
+  });
+
+  router.post('/api/projects/:projectId/ai/outline-chat/undo', (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    requireProject(ctx, projectId);
+    const target = ctx.store.getLastUndoableOutlineChat(projectId);
+    if (!target) {
+      throw new HttpError(409, '没有可撤销的大纲修改', 'OUTLINE_CHAT_NOTHING_TO_UNDO');
+    }
+    const actor = getActor(req);
+    const updated = ctx.store.updateProject(projectId, { outline: target.previousOutline });
+    if (!updated) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    const revision = ctx.store.bumpRevision(projectId) ?? 0;
+    ctx.store.clearOutlineChatUndo(target.id);
+    const fresh = ctx.store.getProject(projectId);
+    if (!fresh) throw new HttpError(404, '项目不存在', 'PROJECT_NOT_FOUND');
+    publishProjectEvent(ctx, projectId, 'project:updated', { project: fresh }, actor, revision);
+    const nextUndo = ctx.store.getLastUndoableOutlineChat(projectId);
+    res.json({
+      project: fresh,
+      outline: fresh.outline ?? null,
+      canUndo: Boolean(nextUndo),
+      latestUndoMessageId: nextUndo?.id ?? null,
+      undoneMessageId: target.id,
       revision,
     });
   });

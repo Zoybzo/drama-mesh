@@ -9,6 +9,7 @@ import type {
   EntityType,
   Episode,
   FrameTarget,
+  OutlineChatMessage,
   PeerPresence,
   Project,
   ProjectBundle,
@@ -34,7 +35,7 @@ import type {
   StudioRole,
   WardrobeItem,
 } from '@drama-mesh/shared';
-import { buildStagingBlockingText } from '@drama-mesh/shared';
+import { buildStagingBlockingText, projectOutlineSchema } from '@drama-mesh/shared';
 import { newId, nowIso } from '../lib/common.js';
 import type { SqliteDatabase } from './sqlite.js';
 
@@ -380,6 +381,23 @@ function mapChat(row: Row): ChatMessage {
   const shotRefId = optStr(row, 'shot_ref_id');
   if (shotRefId) message.shotRefId = shotRefId;
   return message;
+}
+
+function mapOutlineChat(row: Row): OutlineChatMessage {
+  const rawEngine = optStr(row, 'engine');
+  const rawPhase = str(row, 'phase');
+  return {
+    id: str(row, 'id'),
+    role: str(row, 'role') === 'assistant' ? 'assistant' : 'user',
+    content: str(row, 'content'),
+    engine: rawEngine === 'llm' || rawEngine === 'local' ? rawEngine : null,
+    phase: rawPhase === 'brainstorm' ? 'brainstorm' : 'outline',
+    changesSummary: optStr(row, 'changes_summary') ?? null,
+    suggestedQuestions: jsonArray<unknown>(row.suggested_questions).filter(
+      (item): item is string => typeof item === 'string' && item.trim().length > 0,
+    ),
+    createdAt: str(row, 'created_at'),
+  };
 }
 
 function mapJob(row: Row): RenderJob {
@@ -1806,6 +1824,128 @@ export class StudioStore {
     );
     const row = this.db.get<Row>('SELECT * FROM chat_messages WHERE id = ?', id);
     return mapChat(row!);
+  }
+
+  /* --------------------------- Outline chat ----------------------------- */
+
+  listOutlineChat(projectId: string): OutlineChatMessage[] {
+    return this.db
+      .all<Row>(
+        `SELECT id, project_id, role, content, engine, phase, changes_summary, suggested_questions, created_at
+         FROM outline_chat_messages
+         WHERE project_id = ?
+         ORDER BY created_at ASC, rowid ASC`,
+        projectId,
+      )
+      .map(mapOutlineChat);
+  }
+
+  appendOutlineChat(input: {
+    projectId: string;
+    role: 'user' | 'assistant';
+    content: string;
+    engine?: 'llm' | 'local' | null;
+    phase?: 'brainstorm' | 'outline';
+    changesSummary?: string | null;
+    /**
+     * Present only on assistant messages that actually changed `project.outline`.
+     * `null` is meaningful: it snapshots "there was no outline before this edit"
+     * and serializes as JSON `null`, which is distinct from SQL NULL (no undo).
+     */
+    previousOutline?: ProjectOutline | null;
+    suggestedQuestions?: string[];
+  }): OutlineChatMessage {
+    const id = newId('ocm');
+    const ts = nowIso();
+    const previousOutlineJson =
+      input.previousOutline === undefined ? null : JSON.stringify(input.previousOutline);
+    const questions = (input.suggestedQuestions ?? [])
+      .map((question) => question.trim().slice(0, 200))
+      .filter((question) => question.length > 0)
+      .slice(0, 4);
+    this.db.run(
+      `INSERT INTO outline_chat_messages
+        (id, project_id, role, content, engine, phase, changes_summary, previous_outline, suggested_questions, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      id,
+      input.projectId,
+      input.role,
+      input.content,
+      input.engine ?? null,
+      input.phase ?? 'outline',
+      input.changesSummary ?? null,
+      previousOutlineJson,
+      questions.length > 0 ? JSON.stringify(questions) : null,
+      ts,
+    );
+    const row = this.db.get<Row>('SELECT * FROM outline_chat_messages WHERE id = ?', id);
+    return mapOutlineChat(row!);
+  }
+
+  private countOutlineChat(projectId: string): number {
+    const row = this.db.get<Row>(
+      'SELECT COUNT(*) AS count FROM outline_chat_messages WHERE project_id = ?',
+      projectId,
+    );
+    return row ? num(row, 'count', 0) : 0;
+  }
+
+  /**
+   * Idempotently copies pre-creation brainstorm messages into the DB. Only
+   * inserts when the project has no persisted outline chat rows yet.
+   */
+  seedOutlineChat(
+    projectId: string,
+    messages: Array<{ role: 'user' | 'assistant'; content: string }>,
+  ): { seeded: boolean; count: number } {
+    if (this.countOutlineChat(projectId) > 0) {
+      return { seeded: false, count: this.countOutlineChat(projectId) };
+    }
+    return this.db.transaction(() => {
+      const existing = this.countOutlineChat(projectId);
+      if (existing > 0) return { seeded: false, count: existing };
+      let inserted = 0;
+      for (const message of messages) {
+        const content = message.content.trim().slice(0, 4000);
+        if (!content) continue;
+        this.appendOutlineChat({
+          projectId,
+          role: message.role === 'assistant' ? 'assistant' : 'user',
+          content,
+          engine: null,
+          phase: 'brainstorm',
+        });
+        inserted += 1;
+      }
+      return { seeded: inserted > 0, count: inserted };
+    });
+  }
+
+  getLastUndoableOutlineChat(
+    projectId: string,
+  ): { id: string; previousOutline: ProjectOutline | null } | undefined {
+    const row = this.db.get<Row>(
+      `SELECT id, previous_outline FROM outline_chat_messages
+       WHERE project_id = ? AND previous_outline IS NOT NULL
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`,
+      projectId,
+    );
+    if (!row) return undefined;
+    const raw = row.previous_outline;
+    if (typeof raw !== 'string') return undefined;
+    try {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed === null) return { id: str(row, 'id'), previousOutline: null };
+      const outline = projectOutlineSchema.safeParse(parsed);
+      if (!outline.success) return undefined;
+      return { id: str(row, 'id'), previousOutline: outline.data };
+    } catch {
+      return undefined;
+    }
+  }
+
+  clearOutlineChatUndo(messageId: string): void {
+    this.db.run('UPDATE outline_chat_messages SET previous_outline = NULL WHERE id = ?', messageId);
   }
 
   /* ------------------------------ Jobs ---------------------------------- */

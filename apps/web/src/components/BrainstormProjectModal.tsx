@@ -27,7 +27,7 @@ import {
   DEFAULT_VISUAL_STYLE,
   VISUAL_STYLES,
 } from '@drama-mesh/shared';
-import { brainstormProject, generateOutline } from '../lib/api-preprod';
+import { brainstormProject, generateOutline, seedOutlineChat } from '../lib/api-preprod';
 import { cn, messageOf } from '../lib/ui';
 import { useStudioStore } from '../store/useStudioStore';
 
@@ -508,6 +508,25 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     if (!project) {
       setSubmitStage('idle');
       return;
+    }
+
+    // Best-effort hand-off: persist the brainstorm conversation to SQLite so
+    // 「1 故事大纲」 can keep chatting from it. Never blocks or rolls back creation.
+    try {
+      const messagesToSeed: BrainstormMessage[] = messages
+        .map((entry) => ({ role: entry.role, content: entry.content.trim().slice(0, 4000) }))
+        .filter((entry) => entry.content.length > 0)
+        .slice(-40);
+      if (messagesToSeed.length > 0) {
+        const seeded = await seedOutlineChat(project.id, { messages: messagesToSeed });
+        if (seeded.seeded && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('drama:outline-chat-updated', { detail: { projectId: project.id } }),
+          );
+        }
+      }
+    } catch {
+      /* ignore seed failure — project is already created */
     }
 
     skipPersistRef.current = true;

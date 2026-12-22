@@ -30,6 +30,7 @@ import {
   TRANSITION_VALUES,
   VIDEO_ASYNC_MODE_VALUES,
 } from './types.js';
+import type { Project } from './types.js';
 
 /* -------------------------------------------------------------------------- */
 /* Primitive enum schemas                                                      */
@@ -684,6 +685,70 @@ export const brainstormProjectResponseSchema = z.object({
 });
 
 /* -------------------------------------------------------------------------- */
+/* Persistent outline chat (brainstorm hand-off + incremental outline edits)   */
+/* -------------------------------------------------------------------------- */
+
+export const outlineChatRoleSchema = z.enum(['user', 'assistant']);
+export const outlineChatPhaseSchema = z.enum(['brainstorm', 'outline']);
+export const outlineChatEngineSchema = z.enum(['llm', 'local']);
+
+export const outlineChatMessageSchema = z.object({
+  id: z.string(),
+  role: outlineChatRoleSchema,
+  content: z.string(),
+  engine: outlineChatEngineSchema.nullable().default(null),
+  phase: outlineChatPhaseSchema.default('outline'),
+  changesSummary: z.string().nullable().default(null),
+  suggestedQuestions: z.array(z.string()).default([]),
+  createdAt: z.string(),
+});
+
+export const seedOutlineChatSchema = z.object({
+  messages: z.array(brainstormMessageSchema).min(1).max(40),
+});
+
+export const outlineChatRequestSchema = z.object({
+  message: z.string().trim().min(1).max(4000),
+});
+
+export const outlineChatSeedResponseSchema = z.object({
+  seeded: z.boolean(),
+  count: z.number().int().min(0),
+});
+
+export const outlineChatHistoryResponseSchema = z.object({
+  messages: z.array(outlineChatMessageSchema),
+  canUndo: z.boolean(),
+  latestUndoMessageId: z.string().nullable(),
+});
+
+const outlineChatProjectSchema = z.custom<Project>(
+  (value) => typeof value === 'object' && value !== null && !Array.isArray(value),
+);
+
+export const outlineChatSendResponseSchema = z.object({
+  project: outlineChatProjectSchema,
+  outline: projectOutlineSchema.nullable(),
+  outlineUpdated: z.boolean(),
+  engine: outlineChatEngineSchema,
+  userMessage: outlineChatMessageSchema,
+  assistantMessage: outlineChatMessageSchema,
+  canUndo: z.boolean(),
+  latestUndoMessageId: z.string().nullable(),
+  revision: z.number().int(),
+  fallbackReason: z.string().optional(),
+});
+
+export const outlineChatUndoResponseSchema = z.object({
+  project: outlineChatProjectSchema,
+  outline: projectOutlineSchema.nullable(),
+  canUndo: z.boolean(),
+  latestUndoMessageId: z.string().nullable(),
+  undoneMessageId: z.string(),
+  revision: z.number().int(),
+});
+
+/* -------------------------------------------------------------------------- */
 /* Inferred request DTO types                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -742,3 +807,13 @@ export type BrainstormMessage = z.infer<typeof brainstormMessageSchema>;
 export type BrainstormDraft = z.infer<typeof brainstormDraftSchema>;
 export type BrainstormProjectInput = z.infer<typeof brainstormProjectSchema>;
 export type BrainstormProjectResponse = z.infer<typeof brainstormProjectResponseSchema>;
+export type OutlineChatRole = z.infer<typeof outlineChatRoleSchema>;
+export type OutlineChatPhase = z.infer<typeof outlineChatPhaseSchema>;
+export type OutlineChatEngine = z.infer<typeof outlineChatEngineSchema>;
+export type OutlineChatMessage = z.infer<typeof outlineChatMessageSchema>;
+export type SeedOutlineChatInput = z.infer<typeof seedOutlineChatSchema>;
+export type OutlineChatRequestInput = z.infer<typeof outlineChatRequestSchema>;
+export type OutlineChatSeedResponse = z.infer<typeof outlineChatSeedResponseSchema>;
+export type OutlineChatHistoryResponse = z.infer<typeof outlineChatHistoryResponseSchema>;
+export type OutlineChatSendResponse = z.infer<typeof outlineChatSendResponseSchema>;
+export type OutlineChatUndoResponse = z.infer<typeof outlineChatUndoResponseSchema>;

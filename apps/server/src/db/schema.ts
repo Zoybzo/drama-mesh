@@ -164,6 +164,20 @@ CREATE TABLE IF NOT EXISTS chat_messages (
 );
 CREATE INDEX IF NOT EXISTS idx_chat_project ON chat_messages(project_id, created_at);
 
+CREATE TABLE IF NOT EXISTS outline_chat_messages (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  role TEXT NOT NULL,
+  content TEXT NOT NULL,
+  engine TEXT,
+  phase TEXT NOT NULL DEFAULT 'outline',
+  changes_summary TEXT,
+  previous_outline TEXT,
+  suggested_questions TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outline_chat_project ON outline_chat_messages(project_id, created_at);
+
 CREATE TABLE IF NOT EXISTS render_jobs (
   id TEXT PRIMARY KEY,
   project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,

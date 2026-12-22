@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -9,15 +9,24 @@ import {
   FileText,
   Flame,
   Loader2,
+  MessageSquareText,
   Package,
   RefreshCw,
+  Send,
   ShieldCheck,
   Sparkles,
+  Undo2,
   Users,
   Wand2,
 } from 'lucide-react';
-import type { AssetType, ProjectOutline } from '@drama-mesh/shared';
-import { generateEpisodeScript, generateOutline } from '../lib/api-preprod';
+import type { AssetType, OutlineChatMessage, ProjectOutline } from '@drama-mesh/shared';
+import {
+  generateEpisodeScript,
+  generateOutline,
+  getOutlineChat,
+  sendOutlineChatMessage,
+  undoOutlineChat,
+} from '../lib/api-preprod';
 import { assetTypeLabel, cn, formatRelativeTime, messageOf } from '../lib/ui';
 import { useStudioStore } from '../store/useStudioStore';
 import { StageHeader } from './StageHeader';
@@ -72,7 +81,34 @@ export default function OutlineStudio() {
     mode: 'script' | 'breakdown';
   } | null>(null);
 
+  // Persistent outline chat (brainstorm hand-off + incremental outline edits).
+  const [leftTab, setLeftTab] = useState<'chat' | 'generate'>(() =>
+    project?.outline ? 'chat' : 'generate',
+  );
+  const [chatMessages, setChatMessages] = useState<OutlineChatMessage[]>([]);
+  const [chatLoading, setChatLoading] = useState(false);
+  const [chatError, setChatError] = useState('');
+  const [chatInput, setChatInput] = useState('');
+  const [chatSending, setChatSending] = useState(false);
+  const [chatUndoBusy, setChatUndoBusy] = useState(false);
+  const [chatCanUndo, setChatCanUndo] = useState(false);
+  const [latestUndoMessageId, setLatestUndoMessageId] = useState<string | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const chatRequestSeqRef = useRef(0);
+  const tabTouchedRef = useRef(false);
+  const optimisticSeqRef = useRef(0);
+
   const projectId = project?.id ?? null;
+  const projectIdRef = useRef<string | null>(projectId);
+  projectIdRef.current = projectId;
+
+  const latestAssistantId = useMemo(() => {
+    for (let index = chatMessages.length - 1; index >= 0; index -= 1) {
+      if (chatMessages[index].role === 'assistant') return chatMessages[index].id;
+    }
+    return null;
+  }, [chatMessages]);
 
   // Keep the canvas in sync with the saved project outline (including collaborator updates).
   useEffect(() => {
@@ -84,8 +120,36 @@ export default function OutlineStudio() {
     setVisualStyle(project.visualStyle ?? '');
   }, [project]);
 
-  // Reset transient editing state when switching projects.
+  const loadOutlineChat = useCallback(async (targetProjectId: string) => {
+    const seq = ++chatRequestSeqRef.current;
+    setChatLoading(true);
+    setChatError('');
+    try {
+      const result = await getOutlineChat(targetProjectId);
+      if (chatRequestSeqRef.current !== seq) return;
+      setChatMessages(result.messages);
+      setChatCanUndo(result.canUndo);
+      setLatestUndoMessageId(result.latestUndoMessageId);
+      if (!tabTouchedRef.current) {
+        const hasOutline = Boolean(useStudioStore.getState().bundle?.project?.outline);
+        setLeftTab(hasOutline || result.messages.length > 0 ? 'chat' : 'generate');
+      }
+    } catch (err) {
+      if (chatRequestSeqRef.current !== seq) return;
+      setChatMessages([]);
+      setChatCanUndo(false);
+      setLatestUndoMessageId(null);
+      setChatError(messageOf(err, '加载对话记录失败，请稍后重试'));
+    } finally {
+      if (chatRequestSeqRef.current === seq) setChatLoading(false);
+    }
+  }, []);
+
+  // Reset transient editing + chat state when switching projects, then load that
+  // project's persisted chat (request sequence guards against fast switch races).
   useEffect(() => {
+    chatRequestSeqRef.current += 1;
+    tabTouchedRef.current = false;
     setSourceText('');
     setEngine('');
     setLeftOpen(!(useStudioStore.getState().bundle?.project.outline ?? null));
@@ -93,7 +157,38 @@ export default function OutlineStudio() {
     setActionError('');
     setEpisodeBusy(null);
     setGenerating(false);
-  }, [projectId]);
+    setChatMessages([]);
+    setChatError('');
+    setChatInput('');
+    setChatSending(false);
+    setChatUndoBusy(false);
+    setChatCanUndo(false);
+    setLatestUndoMessageId(null);
+    setLeftTab(project?.outline ? 'chat' : 'generate');
+    if (!projectId) {
+      setChatLoading(false);
+      return;
+    }
+    void loadOutlineChat(projectId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [projectId, loadOutlineChat]);
+
+  // Modal dispatches this after seeding brainstorm history into a fresh project.
+  useEffect(() => {
+    const handleChatUpdated = (event: Event) => {
+      if (!projectId) return;
+      const detail = (event as CustomEvent<{ projectId?: string }>).detail;
+      if (detail?.projectId && detail.projectId !== projectId) return;
+      void loadOutlineChat(projectId);
+    };
+    window.addEventListener('drama:outline-chat-updated', handleChatUpdated);
+    return () => window.removeEventListener('drama:outline-chat-updated', handleChatUpdated);
+  }, [projectId, loadOutlineChat]);
+
+  useEffect(() => {
+    if (leftTab !== 'chat' || !leftOpen) return;
+    chatEndRef.current?.scrollIntoView({ block: 'end' });
+  }, [chatMessages, chatLoading, chatSending, leftTab, leftOpen]);
 
   const busy = generating || episodeBusy !== null;
 
@@ -145,16 +240,113 @@ export default function OutlineStudio() {
       setEngine(result.engine || '');
       setTargetEpisodes(result.outline.targetEpisodeCount);
       await refreshBundle();
-      setLeftOpen(false);
+      tabTouchedRef.current = true;
+      setLeftTab('chat');
+      setLeftOpen(true);
       pushToast({
         tone: 'success',
         title: '大纲五件套已生成',
-        message: `《${result.project.title}》已生成 ${result.outline.episodes.length} 集分集梗概${result.engine ? ` · ${result.engine}` : ''}`,
+        message: `《${result.project.title}》已生成 ${result.outline.episodes.length} 集分集梗概${result.engine ? ` · ${result.engine}` : ''} · 可在左侧对话继续局部调整大纲`,
       });
     } catch (err) {
       setError(messageOf(err, '生成大纲失败，请稍后重试'));
     } finally {
       setGenerating(false);
+    }
+  };
+
+  const selectLeftTab = (tab: 'chat' | 'generate') => {
+    tabTouchedRef.current = true;
+    setLeftTab(tab);
+    if (tab === 'chat' && projectId && chatError && !chatLoading) {
+      void loadOutlineChat(projectId);
+    }
+  };
+
+  const openGenerateTab = () => {
+    selectLeftTab('generate');
+    setLeftOpen(true);
+  };
+
+  const handleSendChat = async (overrideText?: string) => {
+    if (!project || chatSending) return;
+    const trimmed = (overrideText ?? chatInput).trim();
+    if (!trimmed) return;
+    const targetProjectId = project.id;
+    const content = trimmed.slice(0, 4000);
+    const optimisticId = `local-${Date.now()}-${++optimisticSeqRef.current}`;
+    const optimisticMessage: OutlineChatMessage = {
+      id: optimisticId,
+      role: 'user',
+      content,
+      engine: null,
+      phase: 'outline',
+      changesSummary: null,
+      suggestedQuestions: [],
+      createdAt: new Date().toISOString(),
+    };
+
+    setChatError('');
+    setChatInput('');
+    setChatSending(true);
+    setChatMessages((prev) => [...prev, optimisticMessage]);
+
+    try {
+      const result = await sendOutlineChatMessage(targetProjectId, { message: content });
+      if (projectIdRef.current !== targetProjectId) return;
+      setChatMessages((prev) => [
+        ...prev.filter((message) => message.id !== optimisticId),
+        result.userMessage,
+        result.assistantMessage,
+      ]);
+      setChatCanUndo(result.canUndo);
+      setLatestUndoMessageId(result.latestUndoMessageId);
+      if (result.outlineUpdated && result.outline) {
+        setOutline(result.outline);
+        setTargetEpisodes(result.outline.targetEpisodeCount);
+        await refreshBundle();
+        pushToast({
+          tone: 'success',
+          title: '大纲已增量更新',
+          message:
+            result.assistantMessage.changesSummary || '已按你的要求更新大纲，未提及的内容保持不变。',
+        });
+      }
+    } catch (err) {
+      if (projectIdRef.current !== targetProjectId) return;
+      setChatMessages((prev) => prev.filter((message) => message.id !== optimisticId));
+      setChatInput((current) => (current.trim().length > 0 ? current : content));
+      setChatError(messageOf(err, '发送失败，请稍后重试'));
+    } finally {
+      if (projectIdRef.current === targetProjectId) setChatSending(false);
+    }
+  };
+
+  const handleUndoOutlineChat = async () => {
+    if (!project || chatUndoBusy || chatSending || !chatCanUndo) return;
+    const targetProjectId = project.id;
+    setChatError('');
+    setChatUndoBusy(true);
+    try {
+      const result = await undoOutlineChat(targetProjectId);
+      if (projectIdRef.current !== targetProjectId) return;
+      setOutline(result.outline ?? null);
+      if (result.outline) setTargetEpisodes(result.outline.targetEpisodeCount);
+      setChatCanUndo(result.canUndo);
+      setLatestUndoMessageId(result.latestUndoMessageId ?? null);
+      await refreshBundle();
+      pushToast({
+        tone: 'success',
+        title: '已撤销上一版大纲',
+        message: result.outline
+          ? '右侧画布已恢复到这次修改前的大纲快照。'
+          : '已恢复到尚未生成大纲的状态。',
+      });
+    } catch (err) {
+      if (projectIdRef.current !== targetProjectId) return;
+      setChatError(messageOf(err, '撤销失败，请稍后重试'));
+    } finally {
+      if (projectIdRef.current === targetProjectId) setChatUndoBusy(false);
     }
   };
 
@@ -195,7 +387,7 @@ export default function OutlineStudio() {
         title="故事大纲"
         subtitle={
           outline
-            ? `项目设定 · 全剧共用 · 已生成 ${outline.episodes.length} 集 · 左栏可随时展开重新生成`
+            ? `项目设定 · 全剧共用 · 已生成 ${outline.episodes.length} 集 · 左栏可对话改大纲 / 重新生成`
             : '项目设定 · 全剧共用 · 输入灵感 / 小说 / 题材风格 → 生成大纲五件套与分集梗概'
         }
         badge={
@@ -232,14 +424,14 @@ export default function OutlineStudio() {
                 ? 'border-white/[0.07] bg-[#1C1C1F] text-[#A1A1AA] hover:bg-[#242428] hover:text-[#EAEAE6]'
                 : 'border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38] hover:bg-[#D99B38]/15',
             )}
-            title={leftOpen ? '收起左侧输入栏' : outline ? '展开左侧原文 / 重生成面板' : '展开左侧输入栏'}
+            title={leftOpen ? '收起左侧面板' : outline ? '展开左侧对话 / 生成面板' : '展开左侧输入栏'}
           >
             {leftOpen ? (
               <ChevronsLeft className="h-3.5 w-3.5" />
             ) : (
               <ChevronsRight className="h-3.5 w-3.5" />
             )}
-            {leftOpen ? '收起输入栏' : outline ? '展开输入 / 重生成' : '展开输入栏'}
+            {leftOpen ? '收起左栏' : outline ? '展开对话 / 生成' : '展开输入栏'}
           </button>
         }
       />
@@ -247,8 +439,233 @@ export default function OutlineStudio() {
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* Left: input & regeneration panel */}
         {leftOpen ? (
-          <aside className="flex w-full shrink-0 flex-col border-r border-white/[0.07] bg-[#111113] md:w-[360px]">
-            <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
+          <aside className="flex w-full shrink-0 flex-col border-r border-white/[0.07] bg-[#111113] md:w-[380px]">
+            <div className="flex shrink-0 items-center gap-1.5 border-b border-white/[0.07] px-2.5 py-2">
+              <div className="flex min-w-0 flex-1 rounded-lg border border-white/[0.07] bg-[#161618] p-0.5">
+                <button
+                  type="button"
+                  onClick={() => selectLeftTab('chat')}
+                  disabled={busy}
+                  className={cn(
+                    'inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-[6px] px-2 text-[11px] font-medium transition disabled:opacity-40',
+                    leftTab === 'chat'
+                      ? 'bg-[#D99B38]/15 text-[#D99B38]'
+                      : 'text-[#A1A1AA] hover:text-[#EAEAE6]',
+                  )}
+                >
+                  <MessageSquareText className="h-3.5 w-3.5" />
+                  对话改大纲
+                </button>
+                <button
+                  type="button"
+                  onClick={() => selectLeftTab('generate')}
+                  disabled={busy}
+                  className={cn(
+                    'inline-flex h-7 flex-1 items-center justify-center gap-1 rounded-[6px] px-2 text-[11px] font-medium transition disabled:opacity-40',
+                    leftTab === 'generate'
+                      ? 'bg-[#D99B38]/15 text-[#D99B38]'
+                      : 'text-[#A1A1AA] hover:text-[#EAEAE6]',
+                  )}
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  生成初版
+                </button>
+              </div>
+              {leftTab === 'chat' ? (
+                <button
+                  type="button"
+                  onClick={() => void handleUndoOutlineChat()}
+                  disabled={!chatCanUndo || chatUndoBusy || chatSending || busy}
+                  title={
+                    chatCanUndo
+                      ? '撤销最近一次对话改大纲，恢复修改前的完整大纲'
+                      : '暂无可撤销的大纲修改'
+                  }
+                  className="inline-flex h-8 shrink-0 items-center gap-1 rounded-[7px] border border-white/[0.07] bg-[#1C1C1F] px-2 text-[11px] font-medium text-[#A1A1AA] transition hover:border-[#D99B38]/35 hover:text-[#D99B38] disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:border-white/[0.07] disabled:hover:text-[#A1A1AA]"
+                >
+                  {chatUndoBusy ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Undo2 className="h-3 w-3" />
+                  )}
+                  撤销上一版
+                </button>
+              ) : null}
+            </div>
+            {leftTab === 'chat' ? (
+              <div className="flex min-h-0 flex-1 flex-col">
+                <div
+                  ref={chatScrollRef}
+                  className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3.5"
+                >
+                  {chatLoading ? (
+                    <div className="flex items-center justify-center gap-2 py-8 text-[11px] text-[#6E6E76]">
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#D99B38]" />
+                      正在加载对话记录…
+                    </div>
+                  ) : chatError && chatMessages.length === 0 ? (
+                    <div className="flex flex-col items-center gap-2 rounded-lg border border-rose-400/25 bg-rose-500/[0.08] px-3 py-3 text-center text-[11px] leading-4 text-rose-200">
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      <span>{chatError}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (projectId) void loadOutlineChat(projectId);
+                        }}
+                        className="rounded-md border border-white/[0.1] bg-[#161618] px-2 py-1 text-[10px] text-[#EAEAE6] hover:bg-[#242428]"
+                      >
+                        重新加载
+                      </button>
+                    </div>
+                  ) : chatMessages.length === 0 ? (
+                    <div className="rounded-lg border border-white/[0.07] bg-[#161618] px-3 py-3 text-[11px] leading-5 text-[#A1A1AA]">
+                      {outline
+                        ? '还没有对话记录。直接说要改哪一集、哪个人物或哪个钩子，未提及的内容会自动保留。'
+                        : '项目还没有第一版大纲。可以先切到「生成初版」生成，或在这里直接聊你想怎么调整。'}
+                    </div>
+                  ) : (
+                    chatMessages.map((message, index) => {
+                      const previous = index > 0 ? chatMessages[index - 1] : null;
+                      const showBrainstormHeader =
+                        message.phase === 'brainstorm' && previous?.phase !== 'brainstorm';
+                      const showOutlineHeader =
+                        message.phase !== 'brainstorm' && previous?.phase === 'brainstorm';
+                      const isLatestAssistant =
+                        message.role === 'assistant' && message.id === latestAssistantId;
+                      const suggestions = message.suggestedQuestions ?? [];
+                      return (
+                        <div key={message.id} className="space-y-2">
+                          {showBrainstormHeader ? (
+                            <div className="flex items-center gap-2 pt-1 text-[10px] text-[#6E6E76]">
+                              <span className="h-px flex-1 bg-white/[0.06]" />
+                              <span className="rounded-full border border-white/[0.07] bg-[#161618] px-2 py-0.5">
+                                建项构思
+                              </span>
+                              <span className="h-px flex-1 bg-white/[0.06]" />
+                            </div>
+                          ) : null}
+                          {showOutlineHeader ? (
+                            <div className="flex items-center gap-2 pt-1 text-[10px] text-[#6E6E76]">
+                              <span className="h-px flex-1 bg-white/[0.06]" />
+                              <span>对话改大纲</span>
+                              <span className="h-px flex-1 bg-white/[0.06]" />
+                            </div>
+                          ) : null}
+                          {message.role === 'user' ? (
+                            <div className="flex justify-end">
+                              <div className="max-w-[88%] whitespace-pre-wrap break-words rounded-[10px] rounded-tr-[3px] border border-[#D99B38]/25 bg-[#D99B38]/[0.10] px-3 py-2 text-[12px] leading-5 text-[#EAEAE6]">
+                                {message.content}
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="flex items-start gap-2">
+                              <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-white/[0.07] bg-[#161618] text-[#D99B38]">
+                                <Sparkles className="h-3 w-3" />
+                              </div>
+                              <div className="min-w-0 flex-1 space-y-1.5">
+                                <div className="whitespace-pre-wrap break-words rounded-[10px] rounded-tl-[3px] border border-white/[0.07] bg-[#161618] px-3 py-2 text-[12px] leading-5 text-[#D4D4D8]">
+                                  {message.content}
+                                </div>
+                                {message.changesSummary ? (
+                                  <span className="inline-flex max-w-full items-center gap-1 rounded-full border border-[#D99B38]/25 bg-[#D99B38]/10 px-2 py-0.5 text-[10px] font-medium text-[#D99B38]">
+                                    <Sparkles className="h-3 w-3 shrink-0" />
+                                    <span className="truncate">
+                                      已更新大纲 · {message.changesSummary}
+                                    </span>
+                                  </span>
+                                ) : null}
+                                {message.engine === 'local' ? (
+                                  <span className="inline-flex items-center rounded-full border border-white/[0.07] bg-[#1C1C1F] px-2 py-0.5 text-[10px] text-[#6E6E76]">
+                                    本地引导 · 未配置或未连上模型
+                                  </span>
+                                ) : null}
+                                {isLatestAssistant && suggestions.length > 0 ? (
+                                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                    {suggestions.map((question, questionIndex) => (
+                                      <button
+                                        key={`${message.id}-suggestion-${questionIndex}`}
+                                        type="button"
+                                        disabled={chatSending}
+                                        onClick={() => void handleSendChat(question)}
+                                        className="inline-flex items-center gap-1 rounded-full border border-white/[0.07] bg-[#111113] px-2.5 py-1 text-left text-[11px] leading-4 text-[#A1A1AA] transition hover:border-[#D99B38]/40 hover:text-[#D99B38] disabled:cursor-not-allowed disabled:opacity-40"
+                                      >
+                                        <ArrowRight className="h-3 w-3 shrink-0 text-[#D99B38]" />
+                                        {question}
+                                      </button>
+                                    ))}
+                                  </div>
+                                ) : null}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                  {chatSending ? (
+                    <div className="flex items-center gap-2 text-[11px] text-[#6E6E76]">
+                      <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-white/[0.07] bg-[#161618] text-[#D99B38]">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      </div>
+                      <span>AI 正在按你的要求增量改大纲…</span>
+                    </div>
+                  ) : null}
+                  <div ref={chatEndRef} />
+                </div>
+
+                <div className="shrink-0 border-t border-white/[0.07] bg-[#111113] p-3">
+                  {chatError && chatMessages.length > 0 ? (
+                    <div className="mb-2 flex items-start gap-2 rounded-lg border border-rose-400/25 bg-rose-500/[0.08] px-3 py-2 text-[11px] leading-4 text-rose-200">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                      {chatError}
+                    </div>
+                  ) : null}
+                  <textarea
+                    value={chatInput}
+                    onChange={(event) => {
+                      setChatInput(event.target.value);
+                      if (chatError) setChatError('');
+                    }}
+                    onKeyDown={(event) => {
+                      if (
+                        event.key === 'Enter' &&
+                        !event.shiftKey &&
+                        !event.nativeEvent.isComposing
+                      ) {
+                        event.preventDefault();
+                        void handleSendChat();
+                      }
+                    }}
+                    rows={2}
+                    maxLength={4000}
+                    disabled={chatSending || busy}
+                    placeholder="说说想改哪一集、哪个角色或钩子… 例如「把第 3 集结尾改狠一点」"
+                    aria-label="对话改大纲输入框"
+                    className={cn(inputClass, 'min-h-[58px] resize-none text-[12px] leading-5')}
+                  />
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <span className="text-[10px] leading-4 text-[#6E6E76]">
+                      Enter 发送 · Shift+Enter 换行 · 只改提到的部分
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void handleSendChat()}
+                      disabled={chatSending || busy || !chatInput.trim()}
+                      className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-[7px] bg-[#D99B38] px-3 text-[11px] font-medium text-[#111113] transition hover:bg-[#E5AA4A] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      {chatSending ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Send className="h-3.5 w-3.5" />
+                      )}
+                      {chatSending ? '修改中' : '发送'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
               <div>
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium text-[#A1A1AA]">快速试写</span>
@@ -382,6 +799,8 @@ export default function OutlineStudio() {
                     : '生成大纲五件套'}
               </button>
             </div>
+              </>
+            )}
           </aside>
         ) : null}
 
@@ -403,7 +822,7 @@ export default function OutlineStudio() {
               </p>
               <button
                 type="button"
-                onClick={() => setLeftOpen(true)}
+                onClick={openGenerateTab}
                 className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[#D99B38]/30 bg-[#D99B38]/10 px-3 text-[11px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15"
               >
                 <Sparkles className="h-3.5 w-3.5" />
