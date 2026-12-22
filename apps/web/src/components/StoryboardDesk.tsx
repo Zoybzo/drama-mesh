@@ -40,18 +40,21 @@ import {
   type AssetType,
   type BatchDryRunPreview,
   type BatchShotTarget,
+  type BreakdownPacing,
   type CameraMove,
   type CreateShotInput,
   type EntityLock,
   type Episode,
   type PeerPresence,
   type ProjectBundle,
+  type ScriptScene,
   type Shot,
   type ShotSize,
   type ShotStatus,
   type StudioRole,
 } from '@drama-mesh/shared';
-import { mediaUrl } from '../lib/api';
+import { api, mediaUrl } from '../lib/api';
+import { preprodApi } from '../lib/api-preprod';
 import { previewBatchShots } from '../lib/api-director';
 import { listEpisodeRenderJobs, useStudioStore } from '../store/useStudioStore';
 import {
@@ -142,6 +145,33 @@ function assigneeKey(shot: Shot): string {
     : 'unassigned';
 }
 
+const BREAKDOWN_PACING_OPTIONS: Array<{
+  value: BreakdownPacing;
+  label: string;
+  hint: string;
+  defaultDurationSec: number;
+}> = [
+  { value: 'fast', label: '紧凑 2–4s', hint: '爽点密集 · 近景特写快切', defaultDurationSec: 3 },
+  { value: 'standard', label: '标准 4–6s', hint: '叙事均衡 · 动作台词推进', defaultDurationSec: 5 },
+  { value: 'slow', label: '舒缓 6–10s', hint: '情绪铺陈 · 电影感呼吸', defaultDurationSec: 7.5 },
+];
+
+function buildSceneScriptText(scenes: ScriptScene[]): string {
+  return scenes
+    .map((scene) => {
+      const lines: string[] = [scene.heading?.trim() || `第 ${scene.orderIndex + 1} 场`];
+      if (scene.action?.trim()) lines.push(scene.action.trim());
+      for (const line of scene.dialogueLines ?? []) {
+        const speaker = line.speaker?.trim() || '旁白';
+        const emotion = line.emotion?.trim();
+        lines.push(`${speaker}${emotion ? `（${emotion}）` : ''}：${line.text}`);
+      }
+      return lines.join('\n');
+    })
+    .join('\n\n')
+    .trim();
+}
+
 export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskProps) {
   const bundle = useStudioStore((state) => state.bundle);
   const activeEpisodeId = useStudioStore((state) => state.activeEpisodeId);
@@ -166,6 +196,7 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
   const loadEpisodeJobs = useStudioStore((state) => state.loadEpisodeJobs);
   const renderJobs = useStudioStore((state) => state.renderJobs);
   const pushToast = useStudioStore((state) => state.pushToast);
+  const refreshBundle = useStudioStore((state) => state.refreshBundle);
   const [batchBusy, setBatchBusy] = useState<BatchShotTarget | null>(null);
   const [dryRun, setDryRun] = useState<{
     target: BatchShotTarget;
@@ -180,6 +211,12 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
   const [assigneeFilter, setAssigneeFilter] = useState<string>('all');
   const [createOpen, setCreateOpen] = useState(false);
   const [claimingId, setClaimingId] = useState<string | null>(null);
+  const [pacing, setPacing] = useState<BreakdownPacing>('standard');
+  const [targetDurationSec, setTargetDurationSec] = useState<number>(5);
+  const [scriptDraft, setScriptDraft] = useState<string | null>(null);
+  const [scriptEditorOpen, setScriptEditorOpen] = useState(false);
+  const [breakdownBusy, setBreakdownBusy] = useState(false);
+  const [outlineEpisodeBusy, setOutlineEpisodeBusy] = useState<number | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dragOverShotId, setDragOverShotId] = useState<string | null>(null);
   const [dragOverColumn, setDragOverColumn] = useState<ShotStatus | null>(null);
@@ -224,6 +261,33 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
       .filter((scene) => scene.episodeId === episode.id)
       .sort((a, b) => a.orderIndex - b.orderIndex || a.id.localeCompare(b.id));
   }, [bundle, episode]);
+
+  const outlineEpisodes = useMemo(
+    () =>
+      [...(bundle?.project.outline?.episodes ?? [])].sort(
+        (a, b) => a.episodeNumber - b.episodeNumber,
+      ),
+    [bundle?.project.outline?.episodes],
+  );
+
+  const currentOutlineEpisode = useMemo(
+    () =>
+      episode
+        ? (outlineEpisodes.find((item) => item.episodeNumber === episode.episodeNumber) ?? null)
+        : null,
+    [outlineEpisodes, episode],
+  );
+
+  const sceneScriptText = useMemo(
+    () => buildSceneScriptText(episodeScenes),
+    [episodeScenes],
+  );
+  const effectiveScriptText = scriptDraft ?? sceneScriptText;
+
+  useEffect(() => {
+    setScriptDraft(null);
+    setScriptEditorOpen(false);
+  }, [episode?.id]);
 
   const assetMap = useMemo(() => {
     const map = new Map<string, Asset>();
@@ -384,6 +448,86 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
   const openShot = (shot: Shot) => {
     if (Date.now() - dragEndAtRef.current < 140) return;
     selectShot(shot.id);
+  };
+
+  const handleGenerateOutlineEpisode = async (episodeNumber: number) => {
+    if (!bundle || outlineEpisodeBusy !== null) return;
+    setOutlineEpisodeBusy(episodeNumber);
+    try {
+      const result = await preprodApi.generateEpisodeScript(bundle.project.id, {
+        episodeNumber,
+        autoBreakdown: true,
+      });
+      await refreshBundle();
+      const refreshed = useStudioStore.getState().bundle;
+      const targetNumber = result.episodeNumber ?? episodeNumber;
+      const matchedEpisode =
+        refreshed?.episodes.find((item) => item.episodeNumber === targetNumber) ??
+        refreshed?.episodes.find((item) => item.episodeNumber === episodeNumber);
+      if (matchedEpisode) setActiveEpisodeId(matchedEpisode.id);
+      const fallbackReason = result.fallbackReason?.trim();
+      if (fallbackReason) {
+        pushToast({
+          tone: 'warning',
+          title: `第 ${targetNumber} 集剧本与分镜已生成（降级输出）`,
+          message: fallbackReason,
+        });
+      } else {
+        pushToast({
+          tone: 'success',
+          title: `第 ${targetNumber} 集剧本与分镜已生成`,
+          message: `${result.title || '未命名分集'} · ${result.scriptText?.length ?? 0} 字${result.engine ? ` · ${result.engine}` : ''} · 已自动拆解分镜`,
+        });
+      }
+    } catch (error) {
+      pushToast({
+        tone: 'error',
+        title: '生成分集剧本并拆解失败',
+        message: messageOf(error, '请稍后重试'),
+      });
+    } finally {
+      setOutlineEpisodeBusy(null);
+    }
+  };
+
+  const handleInlineBreakdown = async () => {
+    if (!bundle || !episode || breakdownBusy) return;
+    const scriptText = effectiveScriptText.trim();
+    if (!scriptText) {
+      pushToast({ tone: 'warning', message: '请先粘贴或编辑待拆解的剧本文本' });
+      return;
+    }
+    setBreakdownBusy(true);
+    try {
+      const result = await api.aiBreakdown(
+        bundle.project.id,
+        {
+          scriptText,
+          episodeTitle: episode.title,
+          episodeNumber: episode.episodeNumber,
+          autoCreateAssets: true,
+          autoCreateShots: true,
+          pacing,
+          targetDurationSec,
+        },
+        episode.id,
+      );
+      await refreshBundle();
+      setScriptDraft(null);
+      pushToast({
+        tone: 'success',
+        title: '分镜拆解完成',
+        message: `已生成 ${result.createdShots.length} 个镜头与 ${result.createdAssets.length} 个资产${result.engine === 'llm' ? ' · LLM 引擎' : ' · 本地引擎'}`,
+      });
+    } catch (error) {
+      pushToast({
+        tone: 'error',
+        title: '拆解分镜失败',
+        message: messageOf(error, '请稍后重试'),
+      });
+    } finally {
+      setBreakdownBusy(false);
+    }
   };
 
   const handleBatchGenerate = async (target: BatchShotTarget) => {
@@ -1747,41 +1891,329 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
         )}
       >
         {!episode ? (
-          <div className="flex h-full min-h-[360px] items-center justify-center">
-            <div className="panel max-w-md p-8 text-center">
-              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
-                <Clapperboard className="h-6 w-6" />
+          outlineEpisodes.length > 0 ? (
+            <div className="flex h-full min-h-[360px] items-center justify-center py-4">
+              <div className="panel w-full max-w-2xl p-6 sm:p-8">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-3">
+                    <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
+                      <Clapperboard className="h-6 w-6" />
+                    </div>
+                    <div>
+                      <div className="eyebrow text-[#D99B38]">Outline · 大纲分集待拆解</div>
+                      <h2 className="mt-1 text-base font-bold text-[#EAEAE6]">
+                        大纲已规划 {outlineEpisodes.length} 集，选一集一键生成剧本并拆解分镜
+                      </h2>
+                      <p className="mt-1 text-xs leading-5 text-[#A1A1AA]">
+                        无需先跳转剧本工坊，直接按大纲分集生成结构化剧本、角色资产与分镜表。
+                      </p>
+                    </div>
+                  </div>
+                </div>
+                <div className="mt-5 space-y-2.5">
+                  {outlineEpisodes.map((outlineEpisode) => {
+                    const busy = outlineEpisodeBusy === outlineEpisode.episodeNumber;
+                    return (
+                      <div
+                        key={outlineEpisode.episodeNumber}
+                        className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-[#D99B38]/20 bg-black/20 p-4"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="rounded bg-[#D99B38]/10 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[#D99B38]">
+                              EP {String(outlineEpisode.episodeNumber).padStart(2, '0')}
+                            </span>
+                            <h3 className="truncate text-[13px] font-semibold text-[#EAEAE6]">
+                              {outlineEpisode.title || `第 ${outlineEpisode.episodeNumber} 集`}
+                            </h3>
+                          </div>
+                          {outlineEpisode.summary ? (
+                            <p className="line-clamp-2 text-xs leading-5 text-[#A1A1AA]">
+                              {outlineEpisode.summary}
+                            </p>
+                          ) : null}
+                          {outlineEpisode.cliffhanger ? (
+                            <p className="text-[11px] leading-5 text-[#6E6E76]">
+                              <span className="mr-1.5 inline-flex items-center rounded bg-[#D99B38]/10 px-1 py-0.5 text-[10px] font-medium text-[#D99B38]">
+                                结尾卡点
+                              </span>
+                              {outlineEpisode.cliffhanger}
+                            </p>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleGenerateOutlineEpisode(outlineEpisode.episodeNumber)
+                          }
+                          disabled={outlineEpisodeBusy !== null}
+                          className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md bg-[#D99B38] px-2.5 text-[11px] font-medium text-[#141416] transition hover:bg-[#E3AA4B] disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {busy ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" />
+                          )}
+                          {busy ? '生成拆解中…' : '生成剧本并拆解分镜'}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="mt-5 flex flex-wrap items-center justify-between gap-2 border-t border-[#2A2A2F] pt-4">
+                  <span className="text-[11px] text-[#6E6E76]">
+                    生成后将自动定位到对应剧集的分镜台。
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('script')}
+                    className="btn btn-secondary btn-sm"
+                  >
+                    前往剧本工坊
+                    <ArrowRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
               </div>
-              <h2 className="text-base font-bold text-[#EAEAE6]">当前项目还没有剧集</h2>
-              <p className="mt-1.5 text-xs leading-5 text-[#A1A1AA]">
-                先到「剧本工坊」创建剧集或使用 AI 一键拆解剧本，即可开始分镜制作。
-              </p>
-              <button
-                type="button"
-                onClick={() => setActiveTab('script')}
-                className="btn btn-primary btn-sm mt-4"
-              >
-                前往剧本工坊
-              </button>
             </div>
-          </div>
-        ) : episodeShots.length === 0 ? (
-          <div className="flex h-full min-h-[360px] items-center justify-center">
-            <div className="panel max-w-lg p-8 text-center">
-              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
-                <Sparkles className="h-6 w-6" />
+          ) : (
+            <div className="flex h-full min-h-[360px] items-center justify-center">
+              <div className="panel max-w-md p-8 text-center">
+                <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-2xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
+                  <Clapperboard className="h-6 w-6" />
+                </div>
+                <h2 className="text-base font-bold text-[#EAEAE6]">当前项目还没有剧集</h2>
+                <p className="mt-1.5 text-xs leading-5 text-[#A1A1AA]">
+                  先到「剧本工坊」创建剧集或使用 AI 一键拆解剧本，即可开始分镜制作。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab('script')}
+                  className="btn btn-primary btn-sm mt-4"
+                >
+                  前往剧本工坊
+                </button>
               </div>
-              <h2 className="text-base font-bold text-[#EAEAE6]">
-                《{episode.title}》还没有分镜镜头
-              </h2>
-              <p className="mt-1.5 text-xs leading-5 text-[#A1A1AA]">
-                手动新增第一个镜头，或前往剧本工坊用 AI 一键拆解剧本，自动生成角色资产与分镜表。
-              </p>
-              <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            </div>
+          )
+        ) : episodeShots.length === 0 ? (
+          <div className="flex h-full min-h-[360px] items-center justify-center py-4">
+            <div className="panel w-full max-w-2xl border border-[#D99B38]/25 bg-[#141416] p-6 text-left sm:p-8">
+              <div className="flex items-start gap-3">
+                <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-[#D99B38]/30 bg-[#D99B38]/10 text-[#D99B38]">
+                  <Sparkles className="h-6 w-6" />
+                </div>
+                <div className="min-w-0">
+                  <div className="eyebrow text-[#D99B38]">Breakdown · 原地拆解</div>
+                  <h2 className="mt-1 text-base font-bold text-[#EAEAE6]">
+                    《{episode.title}》还没有分镜镜头
+                  </h2>
+                  <p className="mt-1 text-xs leading-5 text-[#A1A1AA]">
+                    选定节奏密度后直接拆解本集剧本，原地生成角色/场景资产与分镜表，无需先跳转剧本工坊。
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold text-[#EAEAE6]">
+                    <span className="mr-1.5 font-mono text-[#D99B38]">01</span>
+                    节奏密度
+                  </div>
+                  <span className="text-[10px] text-[#6E6E76]">决定每镜默认时长与剪辑快慢</span>
+                </div>
+                <div role="group" aria-label="节奏密度" className="mt-2 grid gap-2 sm:grid-cols-3">
+                  {BREAKDOWN_PACING_OPTIONS.map((option) => {
+                    const active = pacing === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => {
+                          setPacing(option.value);
+                          setTargetDurationSec(option.defaultDurationSec);
+                        }}
+                        className={cn(
+                          'rounded-xl border px-3 py-2.5 text-left transition',
+                          active
+                            ? 'border-[#D99B38]/70 bg-[#D99B38]/[0.12] text-[#EAEAE6] shadow-[0_0_0_1px_rgba(217,155,56,0.25)]'
+                            : 'border-[#2A2A2F] bg-black/20 text-[#A1A1AA] hover:border-[#D99B38]/35 hover:bg-[#D99B38]/[0.04]',
+                        )}
+                      >
+                        <span className="flex items-center justify-between gap-2 text-xs font-semibold">
+                          {option.label}
+                          {active ? <CheckCircle2 className="h-3.5 w-3.5 text-[#D99B38]" /> : null}
+                        </span>
+                        <span className="mt-0.5 block text-[10px] leading-4 text-[#6E6E76]">
+                          {option.hint}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-3 flex flex-wrap items-center gap-3 rounded-xl border border-[#2A2A2F] bg-black/20 px-3 py-2.5">
+                  <label
+                    htmlFor="breakdown-target-duration"
+                    className="text-[11px] font-medium text-[#A1A1AA]"
+                  >
+                    平均单镜时长
+                  </label>
+                  <input
+                    id="breakdown-target-duration"
+                    type="range"
+                    min={2}
+                    max={12}
+                    step={0.5}
+                    value={targetDurationSec}
+                    onChange={(event) => setTargetDurationSec(Number(event.target.value))}
+                    className="min-w-[140px] flex-1 accent-[#D99B38]"
+                  />
+                  <span className="w-12 text-right font-mono text-xs font-semibold tabular-nums text-[#D99B38]">
+                    {targetDurationSec.toFixed(1).replace(/\.0$/, '')}s
+                  </span>
+                </div>
+              </div>
+
+              <div className="mt-5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-[11px] font-semibold text-[#EAEAE6]">
+                    <span className="mr-1.5 font-mono text-[#D99B38]">02</span>
+                    剧本来源
+                  </div>
+                  {episodeScenes.length > 0 ? (
+                    <span className="rounded bg-[#4EA87E]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#4EA87E]">
+                      已自动读取本集场次
+                    </span>
+                  ) : currentOutlineEpisode ? (
+                    <span className="rounded bg-[#D99B38]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#D99B38]">
+                      匹配到本集大纲
+                    </span>
+                  ) : null}
+                </div>
+
+                {episodeScenes.length > 0 ? (
+                  <div className="mt-2 rounded-xl border border-[#4EA87E]/25 bg-[#4EA87E]/[0.05] px-3 py-2.5 text-xs leading-5 text-[#A1A1AA]">
+                    <span className="font-semibold text-[#EAEAE6]">
+                      已读取本集 {episodeScenes.length} 场剧本，可直接拆解
+                    </span>
+                    <span className="ml-1 text-[#6E6E76]">
+                      （{sceneScriptText.length} 字 · 场次标题 / 动作 / 台词已自动拼装）
+                    </span>
+                  </div>
+                ) : currentOutlineEpisode ? (
+                  <div className="mt-2 rounded-xl border border-[#D99B38]/25 bg-[#D99B38]/[0.05] px-3 py-2.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="rounded bg-[#D99B38]/10 px-1.5 py-0.5 font-mono text-[10px] font-medium tabular-nums text-[#D99B38]">
+                        EP {String(currentOutlineEpisode.episodeNumber).padStart(2, '0')}
+                      </span>
+                      <span className="text-xs font-semibold text-[#EAEAE6]">
+                        {currentOutlineEpisode.title ||
+                          `第 ${currentOutlineEpisode.episodeNumber} 集`}
+                      </span>
+                    </div>
+                    {currentOutlineEpisode.summary ? (
+                      <p className="mt-1.5 text-xs leading-5 text-[#A1A1AA]">
+                        {currentOutlineEpisode.summary}
+                      </p>
+                    ) : null}
+                    {currentOutlineEpisode.cliffhanger ? (
+                      <p className="mt-1 text-[11px] leading-5 text-[#6E6E76]">
+                        结尾卡点：{currentOutlineEpisode.cliffhanger}
+                      </p>
+                    ) : null}
+                  </div>
+                ) : (
+                  <div className="mt-2 rounded-xl border border-[#2A2A2F] bg-black/20 px-3 py-2.5 text-xs leading-5 text-[#6E6E76]">
+                    本集暂无场次与大纲梗概，可直接粘贴下方剧本文本进行拆解，或前往剧本工坊补全剧本。
+                  </div>
+                )}
+
+                <div className="mt-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setScriptEditorOpen((open) => !open)}
+                      className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[#D99B38] transition hover:text-[#E3AA4B]"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      {scriptEditorOpen ? '收起待拆解剧本文本' : '粘贴或编辑待拆解剧本文本'}
+                      <span className="font-normal text-[#6E6E76]">
+                        {effectiveScriptText.trim().length > 0
+                          ? `· ${effectiveScriptText.trim().length} 字`
+                          : '· 可选'}
+                      </span>
+                    </button>
+                    {scriptDraft !== null && sceneScriptText ? (
+                      <button
+                        type="button"
+                        onClick={() => setScriptDraft(null)}
+                        className="text-[10px] text-[#A1A1AA] underline underline-offset-2 hover:text-[#D99B38]"
+                      >
+                        恢复自动读取本集剧本
+                      </button>
+                    ) : null}
+                  </div>
+                  {scriptEditorOpen ? (
+                    <textarea
+                      value={effectiveScriptText}
+                      onChange={(event) => setScriptDraft(event.target.value)}
+                      rows={9}
+                      placeholder={
+                        '在此粘贴或编辑待拆解剧本…\n\n例如：\n第1场 内景 客厅 夜\n林夏站在窗边等待。\n林夏（冷静）：你终于来了。'
+                      }
+                      className="studio-input mt-2 min-h-[170px] w-full resize-y font-serif text-[13px] leading-7"
+                    />
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="mt-5 flex flex-wrap items-center gap-2 border-t border-[#2A2A2F] pt-4">
+                {currentOutlineEpisode && episodeScenes.length === 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateOutlineEpisode(episode.episodeNumber)}
+                    disabled={outlineEpisodeBusy !== null || breakdownBusy}
+                    className="btn btn-primary btn-sm"
+                  >
+                    {outlineEpisodeBusy === episode.episodeNumber ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {outlineEpisodeBusy === episode.episodeNumber
+                      ? '生成剧本并拆解中…'
+                      : '按本集大纲生成剧本并拆解分镜'}
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => void handleInlineBreakdown()}
+                  disabled={
+                    breakdownBusy || outlineEpisodeBusy !== null || !effectiveScriptText.trim()
+                  }
+                  className={cn(
+                    'btn btn-sm',
+                    currentOutlineEpisode && episodeScenes.length === 0
+                      ? 'btn-secondary'
+                      : 'btn-primary',
+                  )}
+                  title={
+                    effectiveScriptText.trim()
+                      ? `使用 ${pacing} 节奏，目标单镜 ${targetDurationSec}s 原地拆解`
+                      : '请先展开并粘贴或编辑待拆解剧本文本'
+                  }
+                >
+                  {breakdownBusy ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Clapperboard className="h-3.5 w-3.5" />
+                  )}
+                  {breakdownBusy ? '拆解生成中…' : '立即拆解生成分镜'}
+                </button>
                 <button
                   type="button"
                   onClick={() => setCreateOpen(true)}
-                  className="btn btn-primary btn-sm"
+                  className="btn btn-secondary btn-sm"
                 >
                   <Plus className="h-3.5 w-3.5" />
                   新增第一个镜头
@@ -1789,10 +2221,9 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
                 <button
                   type="button"
                   onClick={() => setActiveTab('script')}
-                  className="btn btn-secondary btn-sm"
+                  className="ml-auto text-[11px] text-[#A1A1AA] underline underline-offset-2 transition hover:text-[#D99B38]"
                 >
-                  <Sparkles className="h-3.5 w-3.5 text-[#D99B38]" />
-                  去剧本工坊 AI 拆解
+                  去剧本工坊
                 </button>
               </div>
             </div>

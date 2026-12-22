@@ -5,6 +5,7 @@ import {
   TRANSITION_VALUES,
   type Asset,
   type AssetType,
+  type BreakdownPacing,
   type CameraMove,
   type ProviderSettings,
   type ShotSize,
@@ -73,6 +74,13 @@ export interface BreakdownPlan {
 export interface PlanBreakdownOptions {
   settings: ProviderSettings;
   existingAssets: Asset[];
+  pacing?: BreakdownPacing;
+  targetDurationSec?: number;
+}
+
+export interface PlanLocalShotsOptions {
+  pacing?: BreakdownPacing;
+  targetDurationSec?: number;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -782,12 +790,14 @@ function makeDialogueShot(
   indexInScene: number,
   isFirstShotOfEpisode: boolean,
   isLastShotOfEpisode: boolean,
+  pacingOptions: PlanLocalShotsOptions = {},
 ): PlannedShot {
   const speaker = line.speaker.trim() || '旁白';
   const emotion = line.emotion.trim() || inferEmotion(line.text);
   const shotSize = SHOT_SIZE_CYCLE[(sceneIndex + indexInScene) % SHOT_SIZE_CYCLE.length]!;
   const cameraMove = CAMERA_CYCLE[(sceneIndex * 2 + indexInScene) % CAMERA_CYCLE.length]!;
-  const durationSec = round1(Math.min(5.6, Math.max(2.4, 2.3 + line.text.length * 0.06)));
+  const baseDurationSec = round1(Math.min(5.6, Math.max(2.4, 2.3 + line.text.length * 0.06)));
+  const durationSec = applyBreakdownPacing(baseDurationSec, pacingOptions);
   const actionSnippet = truncate(oneLine(scene.action ?? ''), 70);
   const sizeLabel =
     SHOT_SIZE_VALUES.includes(shotSize) && shotSize
@@ -820,7 +830,38 @@ function makeDialogueShot(
   };
 }
 
-function planLocalShots(scenes: PlannedScene[]): PlannedShot[] {
+const PACING_DURATION_RANGE: Record<BreakdownPacing, { min: number; max: number }> = {
+  fast: { min: 2, max: 3.5 },
+  standard: { min: 2.4, max: 5.6 },
+  slow: { min: 6, max: 9 },
+};
+
+function clampTargetDurationSec(value: number): number {
+  return Math.min(15, Math.max(1.5, value));
+}
+
+function applyBreakdownPacing(
+  baseDurationSec: number,
+  options: PlanLocalShotsOptions = {},
+): number {
+  const target = options.targetDurationSec;
+  if (typeof target === 'number' && Number.isFinite(target)) {
+    const baseline = clampTargetDurationSec(target);
+    // Keep a small per-shot variation around the requested average.
+    const offset = Math.min(0.8, Math.max(-0.8, (baseDurationSec - 4) * 0.2));
+    return round1(clampTargetDurationSec(baseline + offset));
+  }
+  const pacing = options.pacing;
+  if (!pacing || pacing === 'standard') return round1(baseDurationSec);
+  const range = PACING_DURATION_RANGE[pacing];
+  const ratio = Math.min(1, Math.max(0, (baseDurationSec - 2.4) / (5.6 - 2.4)));
+  return round1(range.min + ratio * (range.max - range.min));
+}
+
+function planLocalShots(
+  scenes: PlannedScene[],
+  options: PlanLocalShotsOptions = {},
+): PlannedShot[] {
   const shots: PlannedShot[] = [];
   scenes.forEach((scene, sceneIndex) => {
     const action = oneLine(scene.action ?? '');
@@ -834,7 +875,8 @@ function planLocalShots(scenes: PlannedScene[]): PlannedShot[] {
       const outdoor = /外景|EXT/i.test(scene.heading);
       const shotSize: ShotSize = isFirstScene ? 'EWS' : outdoor ? 'WS' : 'MS';
       const cameraMove: CameraMove = isFirstScene ? 'push_in' : sceneIndex % 2 === 0 ? 'pan_left' : 'track';
-      const durationSec = round1(Math.min(4.5, 3.0 + action.length / 150));
+      const baseDurationSec = round1(Math.min(4.5, 3.0 + action.length / 150));
+      const durationSec = applyBreakdownPacing(baseDurationSec, options);
       const boundAssetNames: string[] = [];
       if (scene.location) boundAssetNames.push(scene.location);
       sceneShots.push({
@@ -874,6 +916,7 @@ function planLocalShots(scenes: PlannedScene[]): PlannedShot[] {
           i,
           isFirstScene && sceneShots.length === 0 && i === 0,
           isLastScene && i === visibleCount - 1 && dialogueCount <= maxShots,
+          options,
         );
         // Attach scene location asset name to establishing shot / first dialogue shot.
         if (scene.location && !shot.boundAssetNames.includes(scene.location)) {
@@ -1001,6 +1044,7 @@ function normalizeTransitionValue(value: unknown): string {
 function normalizeLlmPlan(
   raw: unknown,
   existingAssets: Asset[],
+  pacingOptions: PlanLocalShotsOptions = {},
 ): { scenes: PlannedScene[]; assets: PlannedAsset[]; shots: PlannedShot[] } | null {
   if (!raw || typeof raw !== 'object') return null;
   const root = raw as { scenes?: unknown; assets?: unknown; shots?: unknown };
@@ -1155,7 +1199,7 @@ function normalizeLlmPlan(
   }
 
   // Shots: prefer LLM shots when present per scene, otherwise local planner for that scene.
-  const localShots = planLocalShots(scenes);
+  const localShots = planLocalShots(scenes, pacingOptions);
   const shots: PlannedShot[] = [];
   scenes.forEach((scene, sceneIndex) => {
     const rawShots = [...(rawShotsPerScene[sceneIndex] ?? []), ...(topShotsPerScene[sceneIndex] ?? [])];
@@ -1231,11 +1275,39 @@ function extractLlmEpisodeTitle(raw: unknown): string | undefined {
   return undefined;
 }
 
+function buildPacingPromptGuide(
+  pacing?: BreakdownPacing,
+  targetDurationSec?: number,
+): string {
+  const hasTarget =
+    typeof targetDurationSec === 'number' && Number.isFinite(targetDurationSec);
+  if (!pacing && !hasTarget) return '';
+  const lines: string[] = ['【分镜节奏要求（仅用于本次拆解，不要写入剧本正文或台词）】'];
+  if (pacing === 'fast') {
+    lines.push('- 节奏档位 fast：短剧紧凑爽点，单镜约 2–4 秒，多用近景/特写快切，减少空镜与铺垫。');
+  } else if (pacing === 'standard') {
+    lines.push('- 节奏档位 standard：标准叙事节奏，单镜约 4–6 秒，动作与台词均衡推进。');
+  } else if (pacing === 'slow') {
+    lines.push('- 节奏档位 slow：情绪铺陈、电影感舒缓节奏，单镜约 6–10 秒，保留呼吸感与空镜。');
+  }
+  if (hasTarget) {
+    const target = round1(clampTargetDurationSec(targetDurationSec));
+    lines.push(`- 目标平均单镜时长约 ${target} 秒，请让各分镜 durationSec 围绕该值浮动（1.5–15 秒）。`);
+  }
+  return `\n\n${lines.join('\n')}`;
+}
+
 export async function planBreakdown(
   scriptText: string,
   options: PlanBreakdownOptions,
 ): Promise<BreakdownPlan> {
-  const { settings, existingAssets } = options;
+  const { settings, existingAssets, pacing, targetDurationSec } = options;
+  const pacingOptions: PlanLocalShotsOptions = {
+    ...(pacing ? { pacing } : {}),
+    ...(typeof targetDurationSec === 'number' && Number.isFinite(targetDurationSec)
+      ? { targetDurationSec }
+      : {}),
+  };
 
   if (settings.mode === 'hybrid' && llmReady(settings)) {
     try {
@@ -1243,14 +1315,14 @@ export async function planBreakdown(
         settings.agentPrompts?.storyboard_director?.trim() || BREAKDOWN_SYSTEM_PROMPT;
       const reply = await tryLlmChat(settings, {
         system: systemPrompt,
-        user: `请拆解以下剧本：\n\n${scriptText.slice(0, 14000)}`,
+        user: `请拆解以下剧本：\n\n${scriptText.slice(0, 14000)}${buildPacingPromptGuide(pacing, targetDurationSec)}`,
         temperature: 0.4,
         maxTokens: 6000,
         timeoutMs: 60000,
       });
       if (reply) {
         const raw = extractJsonFromText(reply);
-        const normalized = normalizeLlmPlan(raw, existingAssets);
+        const normalized = normalizeLlmPlan(raw, existingAssets, pacingOptions);
         if (normalized) {
           finalizeAssetBindings(normalized.scenes, normalized.shots, normalized.assets, existingAssets);
           return {
@@ -1278,7 +1350,7 @@ export async function planBreakdown(
     hookTag: scene.hookTag,
     notes: scene.notes ?? '',
   }));
-  const shots = planLocalShots(scenes);
+  const shots = planLocalShots(scenes, pacingOptions);
 
   // Enrich planned assets with character mention snippets across all scenes.
   for (const asset of assets) {
