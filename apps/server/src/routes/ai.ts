@@ -12,6 +12,9 @@ import {
   qualityAutoFixSchema,
   REFERENCE_VIEW_KINDS,
   seedOutlineChatSchema,
+  stageChatRequestSchema,
+  stageChatStageSchema,
+  stageChatUndoRequestSchema,
 } from '@drama-mesh/shared';
 import type {
   Asset,
@@ -22,7 +25,14 @@ import type {
   RenderJob,
   ScriptScene,
   Shot,
+  StageChatStage,
 } from '@drama-mesh/shared';
+import type {
+  StageChatPreviousSnapshot,
+  UpdateAssetData,
+  UpdateSceneData,
+  UpdateShotData,
+} from '../db/store.js';
 import { HttpError, getActor, parseBody, queryString, requireProject, type RouteContext } from './context.js';
 import { publishProjectEvent } from './events.js';
 import {
@@ -43,6 +53,7 @@ import {
 import { detectImageFormat, generateImageWithProvider } from '../engines/ai-provider.js';
 import { brainstormProjectDraft } from '../engines/brainstorm-engine.js';
 import { chatEditOutline } from '../engines/outline-chat-engine.js';
+import { chatEditStage } from '../engines/stage-chat-engine.js';
 import { renderAssetCard } from '../engines/visual-renderer.js';
 import { newId, type Actor } from '../lib/common.js';
 import { produceShotFrame } from '../services/frame-service.js';
@@ -821,6 +832,516 @@ export function createAiRouter(ctx: RouteContext): Router {
       canUndo: Boolean(nextUndo),
       latestUndoMessageId: nextUndo?.id ?? null,
       undoneMessageId: target.id,
+      revision,
+    });
+  });
+
+  /* ------------------ Persistent stage chat (assets/script/storyboard) ---- */
+
+  type StageChatEvent = {
+    type: 'asset:updated' | 'asset:created' | 'asset:deleted' | 'scene:updated' | 'shot:updated';
+    payload: Record<string, unknown>;
+  };
+
+  const resolveStageChatScope = (
+    projectId: string,
+    stage: StageChatStage,
+    rawEpisodeId: string | null | undefined,
+  ): string | null => {
+    if (stage === 'assets') return null;
+    if (!rawEpisodeId) return null;
+    const context = ctx.store.getEpisodeContext(rawEpisodeId);
+    if (!context || context.projectId !== projectId) {
+      throw new HttpError(400, '分集不存在或不属于当前项目', 'EPISODE_NOT_FOUND');
+    }
+    return context.episode.id;
+  };
+
+  const parseStageQuery = (value: unknown): StageChatStage => {
+    const result = stageChatStageSchema.safeParse(queryString(value));
+    if (!result.success) {
+      throw new HttpError(400, 'stage 必须是 assets、script 或 storyboard', 'VALIDATION_ERROR');
+    }
+    return result.data;
+  };
+
+  const restoreAssetSnapshot = (asset: Asset, actorName: string): Asset | undefined => {
+    const update: UpdateAssetData = {
+      type: asset.type,
+      name: asset.name,
+      summary: asset.summary,
+      appearancePrompt: asset.appearancePrompt,
+      consistencySeed: asset.consistencySeed,
+      voiceProfile: asset.voiceProfile,
+      referenceImageUrl: asset.referenceImageUrl,
+      lockPhrase: asset.lockPhrase ?? '',
+      referenceViews: (asset.referenceViews ?? []).map((view) => ({ ...view })),
+      lightingVariants: [...(asset.lightingVariants ?? [])],
+      wardrobes: asset.wardrobes.map((wardrobe) => ({
+        id: wardrobe.id,
+        name: wardrobe.name,
+        description: wardrobe.description,
+        ...(wardrobe.imageUrl ? { imageUrl: wardrobe.imageUrl } : {}),
+      })),
+      tags: [...asset.tags],
+    };
+    return ctx.store.updateAsset(asset.id, update, actorName);
+  };
+
+  const restoreSceneSnapshot = (scene: ScriptScene, actorName: string): ScriptScene | undefined => {
+    const update: UpdateSceneData = {
+      heading: scene.heading,
+      location: scene.location,
+      timeOfDay: scene.timeOfDay,
+      action: scene.action,
+      dialogueLines: scene.dialogueLines.map((line) => ({
+        id: line.id,
+        speaker: line.speaker,
+        emotion: line.emotion,
+        text: line.text,
+      })),
+      hookTag: scene.hookTag ?? null,
+      notes: scene.notes,
+    };
+    return ctx.store.updateScene(scene.id, update, actorName);
+  };
+
+  const restoreShotSnapshot = (shot: Shot, actorName: string): Shot | undefined => {
+    const update: UpdateShotData = {
+      sceneId: shot.sceneId ?? null,
+      title: shot.title,
+      shotSize: shot.shotSize,
+      cameraMove: shot.cameraMove,
+      durationSec: shot.durationSec,
+      transition: shot.transition,
+      visualPrompt: shot.visualPrompt,
+      negativePrompt: shot.negativePrompt,
+      motionPrompt: shot.motionPrompt ?? '',
+      dialogue: shot.dialogue,
+      speakerAssetId: shot.speakerAssetId ?? null,
+      emotion: shot.emotion,
+      boundAssetIds: [...shot.boundAssetIds],
+      wardrobeId: shot.wardrobeId ?? null,
+      orderIndex: shot.orderIndex,
+      status: shot.status,
+      assigneeName: shot.assigneeName ?? null,
+      assigneeRole: shot.assigneeRole ?? null,
+      startFrameUrl: shot.startFrameUrl ?? null,
+      endFrameUrl: shot.endFrameUrl ?? null,
+      videoUrl: shot.videoUrl ?? null,
+      audioUrl: shot.audioUrl ?? null,
+      groupId: shot.groupId ?? null,
+      trimStartSec: shot.trimStartSec ?? null,
+      trimEndSec: shot.trimEndSec ?? null,
+      canvasX: shot.canvasX ?? null,
+      canvasY: shot.canvasY ?? null,
+    };
+    return ctx.store.updateShot(shot.id, update, actorName);
+  };
+
+  router.get('/api/projects/:projectId/ai/stage-chat', (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    requireProject(ctx, projectId);
+    const stage = parseStageQuery(req.query.stage);
+    const episodeId = resolveStageChatScope(projectId, stage, queryString(req.query.episodeId));
+    const messages = ctx.store.listStageChat(projectId, stage, episodeId);
+    const latestUndo = ctx.store.getLastUndoableStageChat(projectId, stage, episodeId);
+    res.json({
+      stage,
+      episodeId,
+      messages,
+      canUndo: Boolean(latestUndo),
+      latestUndoMessageId: latestUndo?.id ?? null,
+    });
+  });
+
+  router.post('/api/projects/:projectId/ai/stage-chat', async (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    const project = requireProject(ctx, projectId);
+    const body = parseBody(stageChatRequestSchema, req);
+    const actor = getActor(req);
+    const stage = body.stage;
+    const episodeId = resolveStageChatScope(projectId, stage, body.episodeId ?? null);
+    const episodeContext = episodeId ? ctx.store.getEpisodeContext(episodeId) : undefined;
+    const episode = episodeContext?.episode ?? null;
+
+    const priorMessages = ctx.store.listStageChat(projectId, stage, episodeId);
+    if (body.submittedCardMessageId && body.actionCardSubmission) {
+      ctx.store.markStageChatCardSubmitted(
+        projectId,
+        body.submittedCardMessageId,
+        body.actionCardSubmission,
+      );
+    }
+    const userMessage = ctx.store.appendStageChat({
+      projectId,
+      stage,
+      episodeId,
+      role: 'user',
+      content: body.message,
+    });
+
+    const assets = stage === 'assets' ? ctx.store.listAssets(projectId) : [];
+    const shotsForCounts = stage === 'assets' ? ctx.store.listShotsByProject(projectId) : [];
+    const assetReferenceCounts: Record<string, number> = {};
+    if (stage === 'assets') {
+      for (const shot of shotsForCounts) {
+        const ids = new Set<string>(shot.boundAssetIds);
+        if (shot.speakerAssetId) ids.add(shot.speakerAssetId);
+        for (const id of ids) {
+          assetReferenceCounts[id] = (assetReferenceCounts[id] ?? 0) + 1;
+        }
+      }
+    }
+    const scenes = stage === 'script' && episodeId ? ctx.store.listScenesByEpisode(episodeId) : [];
+    const shotsByEpisode =
+      stage === 'storyboard' && episodeId ? ctx.store.listShotsByEpisode(episodeId) : [];
+    const settings = ctx.store.getSettings();
+    const result = await chatEditStage(
+      {
+        stage,
+        project: {
+          id: project.id,
+          title: project.title,
+          logline: project.logline,
+          genre: project.genre,
+          visualStyle: project.visualStyle,
+          aspectRatio: project.aspectRatio,
+        },
+        outline: project.outline ?? null,
+        episodeId,
+        episode: episode
+          ? {
+              id: episode.id,
+              episodeNumber: episode.episodeNumber,
+              title: episode.title,
+              synopsis: episode.synopsis,
+            }
+          : null,
+        assets,
+        assetReferenceCounts,
+        scenes,
+        shots: shotsByEpisode,
+        history: priorMessages.map((message) => ({
+          role: message.role,
+          content: message.content,
+        })),
+        message: body.message,
+      },
+      settings,
+    );
+
+    const snapshot: StageChatPreviousSnapshot = {};
+    const events: StageChatEvent[] = [];
+    let updatedCount = 0;
+
+    if (stage === 'assets' && result.assetPatches.length > 0) {
+      const liveAssets = ctx.store.listAssets(projectId);
+      const createdIds = new Set<string>();
+      for (const patch of result.assetPatches) {
+        let target = patch.id ? liveAssets.find((asset) => asset.id === patch.id) : undefined;
+        if (!target && patch.name) {
+          const nameLower = patch.name.trim().toLowerCase();
+          if (patch.type) {
+            target = liveAssets.find(
+              (asset) =>
+                asset.type === patch.type && asset.name.trim().toLowerCase() === nameLower,
+            );
+          }
+          if (!target) {
+            target = liveAssets.find((asset) => asset.name.trim().toLowerCase() === nameLower);
+          }
+        }
+
+        if (target) {
+          const update: UpdateAssetData = {};
+          if (patch.type !== undefined && patch.type !== target.type) update.type = patch.type;
+          if (patch.name !== undefined && patch.name !== target.name) update.name = patch.name;
+          if (patch.summary !== undefined && patch.summary !== target.summary) {
+            update.summary = patch.summary;
+          }
+          if (
+            patch.appearancePrompt !== undefined &&
+            patch.appearancePrompt !== target.appearancePrompt
+          ) {
+            update.appearancePrompt = patch.appearancePrompt;
+          }
+          if (patch.lockPhrase !== undefined && patch.lockPhrase !== (target.lockPhrase ?? '')) {
+            update.lockPhrase = patch.lockPhrase;
+          }
+          if (
+            patch.voiceProfile !== undefined &&
+            patch.voiceProfile !== target.voiceProfile
+          ) {
+            update.voiceProfile = patch.voiceProfile;
+          }
+          if (patch.tags !== undefined && JSON.stringify(patch.tags) !== JSON.stringify(target.tags)) {
+            update.tags = patch.tags;
+          }
+          if (Object.keys(update).length === 0) continue;
+          if (!snapshot.assets) snapshot.assets = { updated: [], createdIds: [] };
+          const before = target;
+          const updated = ctx.store.updateAsset(target.id, update, actor.name);
+          if (!updated) continue;
+          if (
+            !createdIds.has(before.id) &&
+            !snapshot.assets.updated.some((asset) => asset.id === before.id)
+          ) {
+            snapshot.assets.updated.push(before);
+          }
+          const index = liveAssets.findIndex((asset) => asset.id === updated.id);
+          if (index >= 0) liveAssets[index] = updated;
+          events.push({ type: 'asset:updated', payload: { asset: updated } });
+          updatedCount += 1;
+        } else if (patch.action === 'create' && patch.name) {
+          const created = ctx.store.createAsset(
+            projectId,
+            {
+              type: patch.type ?? 'character',
+              name: patch.name,
+              summary: patch.summary ?? '',
+              appearancePrompt: patch.appearancePrompt ?? '',
+              consistencySeed: '',
+              voiceProfile: patch.voiceProfile ?? '',
+              referenceImageUrl: '',
+              wardrobes: [],
+              tags: patch.tags ?? [],
+              ...(patch.lockPhrase !== undefined ? { lockPhrase: patch.lockPhrase } : {}),
+            },
+            actor.name,
+          );
+          liveAssets.push(created);
+          createdIds.add(created.id);
+          if (!snapshot.assets) snapshot.assets = { updated: [], createdIds: [] };
+          snapshot.assets.createdIds.push(created.id);
+          events.push({ type: 'asset:created', payload: { asset: created } });
+          updatedCount += 1;
+        }
+      }
+    }
+
+    if (stage === 'script' && episodeId && result.scenePatches.length > 0) {
+      const liveScenes = ctx.store.listScenesByEpisode(episodeId);
+      for (const patch of result.scenePatches) {
+        if (patch.operation === 'create') continue;
+        let target = patch.id ? liveScenes.find((scene) => scene.id === patch.id) : undefined;
+        if (!target && patch.orderIndex !== undefined) {
+          target = liveScenes.find((scene) => scene.orderIndex === patch.orderIndex);
+        }
+        if (!target && patch.heading) {
+          target = liveScenes.find(
+            (scene) => scene.heading.trim() === patch.heading!.trim(),
+          );
+        }
+        if (!target) continue;
+
+        const update: UpdateSceneData = {};
+        if (patch.heading !== undefined && patch.heading !== target.heading) {
+          update.heading = patch.heading;
+        }
+        if (patch.location !== undefined && patch.location !== target.location) {
+          update.location = patch.location;
+        }
+        if (patch.timeOfDay !== undefined && patch.timeOfDay !== target.timeOfDay) {
+          update.timeOfDay = patch.timeOfDay;
+        }
+        if (patch.actionText !== undefined && patch.actionText !== target.action) {
+          update.action = patch.actionText;
+        }
+        if (patch.dialogueLines !== undefined) {
+          const nextLines = patch.dialogueLines.map((line, index) => ({
+            ...(line.id
+              ? { id: line.id }
+              : target.dialogueLines[index]?.id
+                ? { id: target.dialogueLines[index]!.id }
+                : {}),
+            speaker: line.speaker,
+            emotion: line.emotion || '平静',
+            text: line.text,
+          }));
+          const previousComparable = target.dialogueLines.map((line) => ({
+            speaker: line.speaker,
+            emotion: line.emotion,
+            text: line.text,
+          }));
+          const nextComparable = nextLines.map((line) => ({
+            speaker: line.speaker,
+            emotion: line.emotion,
+            text: line.text,
+          }));
+          if (JSON.stringify(previousComparable) !== JSON.stringify(nextComparable)) {
+            update.dialogueLines = nextLines;
+          }
+        }
+        if (patch.hookTag !== undefined && patch.hookTag !== (target.hookTag ?? '')) {
+          update.hookTag = patch.hookTag;
+        }
+        if (Object.keys(update).length === 0) continue;
+        if (!snapshot.scenes) snapshot.scenes = { updated: [] };
+        const before = target;
+        const updated = ctx.store.updateScene(target.id, update, actor.name);
+        if (!updated) continue;
+        if (!snapshot.scenes.updated.some((scene) => scene.id === before.id)) {
+          snapshot.scenes.updated.push(before);
+        }
+        const index = liveScenes.findIndex((scene) => scene.id === updated.id);
+        if (index >= 0) liveScenes[index] = updated;
+        events.push({ type: 'scene:updated', payload: { scene: updated } });
+        updatedCount += 1;
+      }
+    }
+
+    if (stage === 'storyboard' && episodeId && result.shotPatches.length > 0) {
+      const liveShots = ctx.store.listShotsByEpisode(episodeId);
+      for (const patch of result.shotPatches) {
+        let target = patch.id ? liveShots.find((shot) => shot.id === patch.id) : undefined;
+        if (!target && patch.orderIndex !== undefined) {
+          target = liveShots.find((shot) => shot.orderIndex === patch.orderIndex);
+        }
+        if (!target && patch.title) {
+          target = liveShots.find((shot) => shot.title.trim() === patch.title!.trim());
+        }
+        if (!target) continue;
+
+        const update: UpdateShotData = {};
+        if (patch.title !== undefined && patch.title !== target.title) update.title = patch.title;
+        if (patch.shotSize !== undefined && patch.shotSize !== target.shotSize) {
+          update.shotSize = patch.shotSize;
+        }
+        if (patch.cameraMove !== undefined && patch.cameraMove !== target.cameraMove) {
+          update.cameraMove = patch.cameraMove;
+        }
+        if (
+          patch.durationSec !== undefined &&
+          Math.abs(patch.durationSec - target.durationSec) > 1e-9
+        ) {
+          update.durationSec = patch.durationSec;
+        }
+        if (patch.visualPrompt !== undefined && patch.visualPrompt !== target.visualPrompt) {
+          update.visualPrompt = patch.visualPrompt;
+        }
+        if (patch.motionPrompt !== undefined && patch.motionPrompt !== (target.motionPrompt ?? '')) {
+          update.motionPrompt = patch.motionPrompt;
+        }
+        if (
+          patch.negativePrompt !== undefined &&
+          patch.negativePrompt !== target.negativePrompt
+        ) {
+          update.negativePrompt = patch.negativePrompt;
+        }
+        if (patch.dialogue !== undefined && patch.dialogue !== target.dialogue) {
+          update.dialogue = patch.dialogue;
+        }
+        if (Object.keys(update).length === 0) continue;
+        if (!snapshot.shots) snapshot.shots = { updated: [] };
+        const before = target;
+        const updated = ctx.store.updateShot(target.id, update, actor.name);
+        if (!updated) continue;
+        if (!snapshot.shots.updated.some((shot) => shot.id === before.id)) {
+          snapshot.shots.updated.push(before);
+        }
+        const index = liveShots.findIndex((shot) => shot.id === updated.id);
+        if (index >= 0) liveShots[index] = updated;
+        events.push({ type: 'shot:updated', payload: { shot: updated } });
+        updatedCount += 1;
+      }
+    }
+
+    const updated = updatedCount > 0;
+    let revision = project.revision;
+    if (updated) {
+      revision = ctx.store.bumpRevision(projectId) ?? revision;
+      for (const event of events) {
+        publishProjectEvent(ctx, projectId, event.type, event.payload, actor, revision);
+      }
+    }
+
+    const assistantMessage = ctx.store.appendStageChat({
+      projectId,
+      stage,
+      episodeId,
+      role: 'assistant',
+      content: result.reply,
+      engine: result.engine,
+      changesSummary: updated ? result.changesSummary : null,
+      ...(updated ? { previousSnapshot: snapshot } : {}),
+      suggestedQuestions: result.suggestedQuestions,
+      ...(result.actionCard ? { actionCard: result.actionCard } : {}),
+    });
+
+    const latestUndo = ctx.store.getLastUndoableStageChat(projectId, stage, episodeId);
+    res.json({
+      stage,
+      episodeId,
+      updated,
+      updatedCount,
+      engine: result.engine,
+      userMessage,
+      assistantMessage,
+      canUndo: Boolean(latestUndo),
+      latestUndoMessageId: latestUndo?.id ?? null,
+      revision,
+      ...(result.fallbackReason ? { fallbackReason: result.fallbackReason } : {}),
+    });
+  });
+
+  router.post('/api/projects/:projectId/ai/stage-chat/undo', (req, res) => {
+    const projectId = req.params.projectId ?? '';
+    const project = requireProject(ctx, projectId);
+    const body = parseBody(stageChatUndoRequestSchema, req);
+    const stage = body.stage;
+    const episodeId = resolveStageChatScope(projectId, stage, body.episodeId ?? null);
+    const target = ctx.store.getLastUndoableStageChat(projectId, stage, episodeId);
+    if (!target) {
+      throw new HttpError(409, '没有可撤销的修改', 'STAGE_CHAT_NOTHING_TO_UNDO');
+    }
+    const snapshot = target.previousSnapshot;
+    const actor = getActor(req);
+    const events: StageChatEvent[] = [];
+    let restoredCount = 0;
+
+    for (const asset of snapshot.assets?.updated ?? []) {
+      if (!ctx.store.getAsset(asset.id)) continue;
+      const restored = restoreAssetSnapshot(asset, actor.name);
+      if (!restored) continue;
+      events.push({ type: 'asset:updated', payload: { asset: restored } });
+      restoredCount += 1;
+    }
+    for (const createdId of snapshot.assets?.createdIds ?? []) {
+      if (!ctx.store.getAsset(createdId)) continue;
+      if (!ctx.store.deleteAsset(createdId)) continue;
+      ctx.hub.evictEntityLock('asset', createdId);
+      events.push({ type: 'asset:deleted', payload: { assetId: createdId } });
+      restoredCount += 1;
+    }
+    for (const scene of snapshot.scenes?.updated ?? []) {
+      if (!ctx.store.getScene(scene.id)) continue;
+      const restored = restoreSceneSnapshot(scene, actor.name);
+      if (!restored) continue;
+      events.push({ type: 'scene:updated', payload: { scene: restored } });
+      restoredCount += 1;
+    }
+    for (const shot of snapshot.shots?.updated ?? []) {
+      if (!ctx.store.getShot(shot.id)) continue;
+      const restored = restoreShotSnapshot(shot, actor.name);
+      if (!restored) continue;
+      events.push({ type: 'shot:updated', payload: { shot: restored } });
+      restoredCount += 1;
+    }
+
+    ctx.store.clearStageChatUndo(target.id);
+    const revision = ctx.store.bumpRevision(projectId) ?? project.revision;
+    for (const event of events) {
+      publishProjectEvent(ctx, projectId, event.type, event.payload, actor, revision);
+    }
+    const nextUndo = ctx.store.getLastUndoableStageChat(projectId, stage, episodeId);
+    res.json({
+      stage,
+      episodeId,
+      canUndo: Boolean(nextUndo),
+      latestUndoMessageId: nextUndo?.id ?? null,
+      undoneMessageId: target.id,
+      restoredCount,
       revision,
     });
   });

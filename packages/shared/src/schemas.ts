@@ -803,6 +803,71 @@ export const outlineChatUndoResponseSchema = z.object({
 });
 
 /* -------------------------------------------------------------------------- */
+/* Persistent stage chat (assets / script / storyboard)                        */
+/* -------------------------------------------------------------------------- */
+
+export const stageChatStageSchema = z.enum(['assets', 'script', 'storyboard']);
+
+export const stageChatMessageSchema = z.object({
+  id: z.string(),
+  stage: stageChatStageSchema,
+  episodeId: z.string().nullable().default(null),
+  role: outlineChatRoleSchema,
+  content: z.string(),
+  engine: outlineChatEngineSchema.nullable().default(null),
+  changesSummary: z.string().nullable().default(null),
+  suggestedQuestions: z.array(z.string()).default([]),
+  actionCard: actionCardSchema.nullable().optional(),
+  actionCardSubmission: actionCardSubmissionSchema.nullable().optional(),
+  createdAt: z.string(),
+});
+
+export const stageChatRequestSchema = z.object({
+  stage: stageChatStageSchema,
+  episodeId: z.string().trim().min(1).nullable().optional(),
+  message: z.string().trim().min(1).max(4000),
+  submittedCardMessageId: z.string().trim().min(1).max(120).optional(),
+  actionCardSubmission: actionCardSubmissionSchema.optional(),
+});
+
+export const stageChatUndoRequestSchema = z.object({
+  stage: stageChatStageSchema,
+  episodeId: z.string().trim().min(1).nullable().optional(),
+});
+
+export const stageChatHistoryResponseSchema = z.object({
+  stage: stageChatStageSchema,
+  episodeId: z.string().nullable(),
+  messages: z.array(stageChatMessageSchema),
+  canUndo: z.boolean(),
+  latestUndoMessageId: z.string().nullable(),
+});
+
+export const stageChatSendResponseSchema = z.object({
+  stage: stageChatStageSchema,
+  episodeId: z.string().nullable(),
+  updated: z.boolean(),
+  updatedCount: z.number().int().min(0),
+  engine: outlineChatEngineSchema,
+  userMessage: stageChatMessageSchema,
+  assistantMessage: stageChatMessageSchema,
+  canUndo: z.boolean(),
+  latestUndoMessageId: z.string().nullable(),
+  revision: z.number().int(),
+  fallbackReason: z.string().optional(),
+});
+
+export const stageChatUndoResponseSchema = z.object({
+  stage: stageChatStageSchema,
+  episodeId: z.string().nullable(),
+  canUndo: z.boolean(),
+  latestUndoMessageId: z.string().nullable(),
+  undoneMessageId: z.string(),
+  restoredCount: z.number().int().min(0),
+  revision: z.number().int(),
+});
+
+/* -------------------------------------------------------------------------- */
 /* Inferred request DTO types                                                  */
 /* -------------------------------------------------------------------------- */
 
@@ -879,3 +944,10 @@ export type OutlineChatSeedResponse = z.infer<typeof outlineChatSeedResponseSche
 export type OutlineChatHistoryResponse = z.infer<typeof outlineChatHistoryResponseSchema>;
 export type OutlineChatSendResponse = z.infer<typeof outlineChatSendResponseSchema>;
 export type OutlineChatUndoResponse = z.infer<typeof outlineChatUndoResponseSchema>;
+export type StageChatStage = z.infer<typeof stageChatStageSchema>;
+export type StageChatMessage = z.infer<typeof stageChatMessageSchema>;
+export type StageChatRequestInput = z.infer<typeof stageChatRequestSchema>;
+export type StageChatUndoRequestInput = z.infer<typeof stageChatUndoRequestSchema>;
+export type StageChatHistoryResponse = z.infer<typeof stageChatHistoryResponseSchema>;
+export type StageChatSendResponse = z.infer<typeof stageChatSendResponseSchema>;
+export type StageChatUndoResponse = z.infer<typeof stageChatUndoResponseSchema>;
