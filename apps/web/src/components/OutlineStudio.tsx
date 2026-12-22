@@ -301,6 +301,9 @@ export default function OutlineStudio() {
       ]);
       setChatCanUndo(result.canUndo);
       setLatestUndoMessageId(result.latestUndoMessageId);
+      if (result.fallbackReason) {
+        setChatError(`已回退本地引导：${result.fallbackReason}`);
+      }
       if (result.outlineUpdated && result.outline) {
         setOutline(result.outline);
         setTargetEpisodes(result.outline.targetEpisodeCount);

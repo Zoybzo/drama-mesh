@@ -539,8 +539,8 @@ export async function chatEditOutline(
       system: buildOutlineChatSystemPrompt(input.project, current, settings),
       messages: [...history, { role: 'user', content: message }],
       temperature: 0.55,
-      maxTokens: current ? 4000 : 6000,
-      timeoutMs: 60000,
+      maxTokens: current ? 8192 : 10000,
+      timeoutMs: 90000,
       sessionId: `dramamesh-outline-chat-${input.project.id}`,
     });
 

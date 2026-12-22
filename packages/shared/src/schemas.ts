@@ -682,6 +682,7 @@ export const brainstormProjectResponseSchema = z.object({
   readyToCreate: z.boolean(),
   engine: z.enum(['llm', 'local']),
   suggestedQuestions: z.array(z.string()).max(4).default([]),
+  fallbackReason: z.string().optional(),
 });
 
 /* -------------------------------------------------------------------------- */

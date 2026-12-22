@@ -256,7 +256,7 @@ describe('brainstormProjectDraft', () => {
     expect(onMissingDraft.draft.visualStyle).toBe('chinese-ink-wuxia');
   });
 
-  it('sends max_tokens 3000 / temperature 0.65 and merges structured outlineSourceText', async () => {
+  it('sends max_tokens 8192 / temperature 0.65 and merges structured outlineSourceText', async () => {
     const structuredOutline = [
       '【核心概念】失忆女侦探在雨夜追查连环失踪案，每找到一名失踪者就会忘掉一段记忆。',
       '【主角与反差】失忆女侦探外表冷静，内里靠恐惧驱动；外部欲望是找回妹妹。',
@@ -307,12 +307,39 @@ describe('brainstormProjectDraft', () => {
 
     const body = captured[0];
     expect(body?.temperature).toBe(0.65);
-    expect(body?.max_tokens).toBe(3000);
+    expect(body?.max_tokens).toBe(8192);
     const sent = body?.messages as Array<{ role: string; content: string }>;
     expect(sent[0]?.role).toBe('system');
     expect(sent[0]?.content).toContain('【核心概念】');
     expect(sent[0]?.content).toContain('【关键视觉符号/道具】');
     expect(sent[0]?.content).toContain('"outlineSourceText":"用户原有素材"');
+  });
+
+  it('surfaces fallbackReason when a reasoning model exhausts max_tokens without content', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  finish_reason: 'length',
+                  message: { content: '', reasoning_content: '一直在思考……' },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      ),
+    );
+    const result = await brainstormProjectDraft(
+      { messages: [{ role: 'user', content: '我想做一部悬疑短剧' }] },
+      makeSettings(),
+    );
+    expect(result.engine).toBe('local');
+    expect(result.fallbackReason).toContain('max_tokens');
+    expect(result.fallbackReason).toContain('8192');
   });
 });
 

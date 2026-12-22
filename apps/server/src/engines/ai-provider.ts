@@ -732,7 +732,33 @@ export async function tryLlmChat(
     throw new Error(`LLM 请求失败（HTTP ${response.status}）${snippet ? `：${snippet}` : ''}`);
   }
   const payload = (await response.json()) as unknown;
-  return extractMessageContent(payload).trim() || null;
+  const content = extractMessageContent(payload).trim();
+  if (content) return content;
+  if (payload && typeof payload === 'object') {
+    const first = (
+      payload as {
+        choices?: Array<{
+          finish_reason?: unknown;
+          message?: { reasoning_content?: unknown };
+        }>;
+      }
+    ).choices?.[0];
+    const finishReason = typeof first?.finish_reason === 'string' ? first.finish_reason : '';
+    const hasReasoning =
+      typeof first?.message?.reasoning_content === 'string' &&
+      first.message.reasoning_content.trim().length > 0;
+    if (finishReason === 'length') {
+      throw new Error(
+        hasReasoning
+          ? `LLM 思考过程耗尽 max_tokens（${maxTokens ?? '默认'}），未生成正式回复`
+          : `LLM 输出达到 max_tokens（${maxTokens ?? '默认'}）上限被截断，返回内容为空`,
+      );
+    }
+    if (hasReasoning) {
+      throw new Error('LLM 仅返回思考过程（reasoning_content），正式回复为空');
+    }
+  }
+  return null;
 }
 
 /* -------------------------------------------------------------------------- */

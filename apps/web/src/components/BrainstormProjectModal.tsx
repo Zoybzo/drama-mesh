@@ -302,6 +302,7 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [inputError, setInputError] = useState('');
+  const [fallbackWarning, setFallbackWarning] = useState('');
   const [engine, setEngine] = useState<'llm' | 'local' | null>(
     () => initialPersisted?.engine ?? null,
   );
@@ -390,6 +391,7 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     setInput('');
     setInputError('');
     setEngine(null);
+    setFallbackWarning('');
     inputRef.current?.focus();
   };
 
@@ -404,6 +406,7 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
     setAutoOutline(false);
     setAutoOutlineTouched(false);
     setCreateError('');
+    setFallbackWarning('');
     setRestored(false);
     try {
       window.localStorage.removeItem(DRAFT_STORAGE_KEY);
@@ -458,6 +461,7 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
         },
       ]);
       setEngine(response.engine);
+      setFallbackWarning(response.fallbackReason?.trim() ?? '');
       setDraft((prev) => mergeServerDraft(prev, snapshot, response.draft));
     } catch (error) {
       setMessages((prev) => prev.filter((message) => message.id !== userMessage.id));
@@ -672,6 +676,26 @@ function BrainstormDialog({ onClose }: { onClose: () => void }) {
                 <RotateCcw className="h-3 w-3 shrink-0 text-studio-accent" />
                 <span>已恢复上次构思</span>
                 <span className="text-studio-text-muted">· 对话与右侧提案已自动保存</span>
+              </div>
+            )}
+
+            {fallbackWarning && (
+              <div
+                role="alert"
+                className="flex shrink-0 items-start gap-2 border-b border-[#D99B38]/35 bg-[rgba(217,155,56,0.1)] px-4 py-2 text-[11px] leading-5 text-amber-100"
+              >
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-studio-accent" />
+                <div className="min-w-0 flex-1 whitespace-pre-wrap break-all select-text">
+                  {fallbackWarning}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFallbackWarning('')}
+                  className="shrink-0 rounded p-0.5 text-amber-200/70 transition hover:text-amber-100"
+                  aria-label="关闭降级提示"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
             )}
 

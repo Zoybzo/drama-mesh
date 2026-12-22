@@ -738,25 +738,27 @@ export async function brainstormProjectDraft(
       user: latestUser,
       messages: history,
       temperature: 0.65,
-      maxTokens: 3000,
-      timeoutMs: 45000,
+      maxTokens: 8192,
+      timeoutMs: 90000,
       ...(sessionId ? { sessionId } : {}),
     });
     if (!rawReply) {
-      console.warn('[brainstorm] LLM 返回空内容，降级为本地引导');
-      return local;
+      const reason = 'LLM 未返回内容，已回退本地引导';
+      console.warn(`[brainstorm] ${reason}`);
+      return { ...local, fallbackReason: reason };
     }
     const parsed = parseLlmBrainstormReply(rawReply, base, local);
     if (!parsed) {
-      console.warn('[brainstorm] LLM 返回内容无法解析为有效提案 JSON，降级为本地引导');
-      return local;
+      const preview = rawReply.replace(/\s+/g, ' ').trim().slice(0, 240);
+      const reason = `LLM 返回内容无法解析为有效提案 JSON，已回退本地引导（开头：${preview}）`;
+      console.warn(`[brainstorm] ${reason}`);
+      return { ...local, fallbackReason: reason };
     }
     return parsed;
   } catch (error) {
-    console.warn(
-      '[brainstorm] LLM 调用失败，降级为本地引导:',
-      error instanceof Error ? error.message : String(error),
-    );
-    return local;
+    const detail = error instanceof Error ? error.message : String(error);
+    const reason = `LLM 调用失败，已回退本地引导：${detail}`;
+    console.warn(`[brainstorm] ${reason}`);
+    return { ...local, fallbackReason: reason };
   }
 }
