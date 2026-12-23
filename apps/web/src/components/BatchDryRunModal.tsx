@@ -1,6 +1,7 @@
-import { useEffect } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   CheckCircle2,
   Clapperboard,
   Image as ImageIcon,
@@ -19,7 +20,8 @@ interface BatchDryRunModalProps {
   preview: BatchDryRunPreview;
   busy?: boolean;
   onCancel: () => void;
-  onConfirm: () => void;
+  /** Receives the user-selected shotIds/assetIds when selectable IDs exist. */
+  onConfirm: (selectedIds?: string[]) => void;
 }
 
 function targetLabel(target: string): string {
@@ -54,6 +56,13 @@ function engineLabel(mode: BatchDryRunPreview['engineMode']): string {
   return mode === 'hybrid' ? '混合模式（外部模型）' : '本地离线引擎';
 }
 
+function itemIdentity(
+  item: BatchDryRunPreview['items'][number],
+  index: number,
+): string {
+  return item.shotId ?? item.assetId ?? `${item.title}-${index}`;
+}
+
 export default function BatchDryRunModal({
   preview,
   busy = false,
@@ -62,6 +71,55 @@ export default function BatchDryRunModal({
 }: BatchDryRunModalProps) {
   const itemCount = preview.items.length;
   const totalCount = preview.totalCount || itemCount;
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
+    () => new Set(preview.items.map((item, index) => itemIdentity(item, index))),
+  );
+
+  useEffect(() => {
+    setSelectedKeys(new Set(preview.items.map((item, index) => itemIdentity(item, index))));
+  }, [preview]);
+
+  const selectedItems = useMemo(
+    () =>
+      preview.items.filter((item, index) => selectedKeys.has(itemIdentity(item, index))),
+    [preview.items, selectedKeys],
+  );
+  const selectedCount = selectedItems.length;
+  const selectedIds = useMemo(
+    () =>
+      selectedItems
+        .map((item) => (preview.kind === 'assets' ? item.assetId : item.shotId))
+        .filter((id): id is string => Boolean(id)),
+    [preview.kind, selectedItems],
+  );
+  const hasSelectableIds =
+    selectedIds.length === selectedCount &&
+    preview.items.every((item) => Boolean(preview.kind === 'assets' ? item.assetId : item.shotId));
+  const selectedUnits = useMemo(() => {
+    if (selectedCount === itemCount) return preview.estimatedUnits;
+    const sum = selectedItems.reduce((acc, item) => acc + (item.estimatedUnits || 0), 0);
+    return Math.round(sum * 100) / 100;
+  }, [itemCount, preview.estimatedUnits, selectedCount, selectedItems]);
+
+  const toggleItem = (key: string) => {
+    if (busy) return;
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const selectAll = () => {
+    if (busy) return;
+    setSelectedKeys(new Set(preview.items.map((item, index) => itemIdentity(item, index))));
+  };
+
+  const selectNone = () => {
+    if (busy) return;
+    setSelectedKeys(new Set());
+  };
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -142,9 +200,8 @@ export default function BatchDryRunModal({
             </div>
             <div className="panel-inset px-3 py-2.5">
               <div className="text-[10px] text-slate-500">将执行数量</div>
-              <div className="mt-1 text-xs font-semibold text-amber-200">
-                共 {totalCount} 项
-                {totalCount !== itemCount ? `（列表展示 ${itemCount} 项）` : ''}
+              <div className="mt-1 text-xs font-semibold tabular-nums text-amber-200">
+                已选 {selectedCount} / {totalCount} 项
               </div>
             </div>
             <div className="panel-inset px-3 py-2.5">
@@ -160,8 +217,8 @@ export default function BatchDryRunModal({
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
               {preview.estimatedNote || '预估消耗仅供参考，实际以模型平台计费为准。'}
             </span>
-            <span className="timecode shrink-0 rounded-full border border-amber-400/30 bg-black/25 px-2 py-0.5 text-[10px] text-amber-200">
-              预估消耗 {preview.estimatedUnits} 单位
+            <span className="timecode shrink-0 rounded-full border border-amber-400/30 bg-black/25 px-2 py-0.5 text-[10px] tabular-nums text-amber-200">
+              预估消耗 {selectedUnits} 单位
             </span>
           </div>
 
@@ -176,18 +233,70 @@ export default function BatchDryRunModal({
             </div>
           ) : (
             <div className="space-y-2">
-              <div className="flex items-center justify-between text-[10px] font-semibold tracking-wider text-slate-500 uppercase">
-                <span>待执行清单</span>
-                <span>参考图 / 提示词摘要 / 预估</span>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-400">
+                <div className="flex items-center gap-2">
+                  <span className="font-semibold tracking-wider text-slate-500 uppercase">
+                    待执行清单（点选可剔除不需要的条目）
+                  </span>
+                  <span className="rounded-full border border-white/[0.08] bg-black/30 px-2 py-0.5 font-mono tabular-nums text-amber-200">
+                    {selectedCount}/{itemCount}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={busy || selectedCount === itemCount}
+                    onClick={selectAll}
+                    className="rounded-md border border-white/[0.08] bg-[#1C1C1F] px-2 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-[#D99B38]/40 hover:text-[#D99B38] disabled:opacity-40"
+                  >
+                    全选
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy || selectedCount === 0}
+                    onClick={selectNone}
+                    className="rounded-md border border-white/[0.08] bg-[#1C1C1F] px-2 py-0.5 text-[10px] font-medium text-slate-300 transition hover:border-white/[0.2] hover:text-white disabled:opacity-40"
+                  >
+                    全不选
+                  </button>
+                </div>
               </div>
               <div className="max-h-[46vh] space-y-2 overflow-y-auto pr-1">
-                {preview.items.map((item, index) => (
+                {preview.items.map((item, index) => {
+                  const key = itemIdentity(item, index);
+                  const checked = selectedKeys.has(key);
+                  return (
                   <div
-                    key={`${item.shotId ?? item.assetId ?? item.title}-${index}`}
-                    className="rounded-xl border border-studio-border-soft bg-black/25 px-3 py-2.5"
+                    key={key}
+                    onClick={() => toggleItem(key)}
+                    role="checkbox"
+                    aria-checked={checked}
+                    tabIndex={0}
+                    onKeyDown={(event) => {
+                      if (event.key === ' ' || event.key === 'Enter') {
+                        event.preventDefault();
+                        toggleItem(key);
+                      }
+                    }}
+                    className={cn(
+                      'cursor-pointer rounded-xl border px-3 py-2.5 transition',
+                      checked
+                        ? 'border-[#D99B38]/45 bg-[#D99B38]/[0.05]'
+                        : 'border-studio-border-soft bg-black/20 opacity-60 hover:opacity-85',
+                    )}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
+                        <span
+                          className={cn(
+                            'flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition',
+                            checked
+                              ? 'border-[#D99B38] bg-[#D99B38] text-[#141416]'
+                              : 'border-white/[0.16] bg-black/30 text-transparent',
+                          )}
+                        >
+                          <Check className="h-3.5 w-3.5" strokeWidth={2.75} />
+                        </span>
                         <span className="timecode flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-studio-border bg-studio-panel/70 text-[10px] text-slate-400">
                           {index + 1}
                         </span>
@@ -246,6 +355,7 @@ export default function BatchDryRunModal({
                                 href={mediaUrl(url)}
                                 target="_blank"
                                 rel="noreferrer"
+                                onClick={(event) => event.stopPropagation()}
                                 className="h-12 w-12 overflow-hidden rounded-lg border border-studio-border bg-black/40 transition hover:border-amber-400/60"
                                 title={url}
                               >
@@ -282,7 +392,8 @@ export default function BatchDryRunModal({
                       </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             </div>
           )}
@@ -303,8 +414,15 @@ export default function BatchDryRunModal({
             </button>
             <button
               type="button"
-              onClick={onConfirm}
-              disabled={busy || itemCount === 0}
+              onClick={() => {
+                if (selectedCount === 0) return;
+                if (hasSelectableIds && selectedCount < itemCount) {
+                  onConfirm(selectedIds);
+                } else {
+                  onConfirm();
+                }
+              }}
+              disabled={busy || itemCount === 0 || selectedCount === 0}
               className="btn btn-primary btn-sm"
             >
               {busy ? (
@@ -312,7 +430,7 @@ export default function BatchDryRunModal({
               ) : (
                 <Sparkles className="h-3.5 w-3.5" />
               )}
-              {busy ? '投产中…' : `确认投产（共 ${totalCount} 项）`}
+              {busy ? '投产中…' : `确认投产（已选 ${selectedCount} 项）`}
             </button>
           </div>
         </footer>
