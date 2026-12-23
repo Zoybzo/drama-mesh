@@ -1079,6 +1079,63 @@ export function createAiRouter(ctx: RouteContext): Router {
           if (patch.tags !== undefined && JSON.stringify(patch.tags) !== JSON.stringify(target.tags)) {
             update.tags = patch.tags;
           }
+          const effectiveType = patch.type ?? target.type;
+          if (
+            effectiveType === 'character' &&
+            patch.addWardrobes !== undefined &&
+            patch.addWardrobes.length > 0
+          ) {
+            const nextWardrobes = target.wardrobes.map((wardrobe) => ({
+              id: wardrobe.id,
+              name: wardrobe.name,
+              description: wardrobe.description,
+              ...(wardrobe.imageUrl ? { imageUrl: wardrobe.imageUrl } : {}),
+            }));
+            let wardrobesChanged = false;
+            for (const incoming of patch.addWardrobes) {
+              const incomingName = incoming.name.trim();
+              if (!incomingName) continue;
+              const incomingKey = incomingName.toLowerCase();
+              const existing = nextWardrobes.find(
+                (wardrobe) => wardrobe.name.trim().toLowerCase() === incomingKey,
+              );
+              if (existing) {
+                if (incoming.description !== existing.description) {
+                  existing.description = incoming.description;
+                  wardrobesChanged = true;
+                }
+              } else {
+                nextWardrobes.push({
+                  id: newId('wardrobe'),
+                  name: incomingName,
+                  description: incoming.description,
+                });
+                wardrobesChanged = true;
+              }
+            }
+            if (wardrobesChanged) update.wardrobes = nextWardrobes;
+          }
+          if (
+            effectiveType === 'scene' &&
+            patch.addLightingVariants !== undefined &&
+            patch.addLightingVariants.length > 0
+          ) {
+            const nextVariants = [...(target.lightingVariants ?? [])];
+            const seenVariants = new Set(
+              nextVariants.map((variant) => variant.trim().toLowerCase()),
+            );
+            let variantsChanged = false;
+            for (const incoming of patch.addLightingVariants) {
+              const variant = incoming.trim();
+              if (!variant) continue;
+              const key = variant.toLowerCase();
+              if (seenVariants.has(key)) continue;
+              seenVariants.add(key);
+              nextVariants.push(variant);
+              variantsChanged = true;
+            }
+            if (variantsChanged) update.lightingVariants = nextVariants;
+          }
           if (Object.keys(update).length === 0) continue;
           if (!snapshot.assets) snapshot.assets = { updated: [], createdIds: [] };
           const before = target;
@@ -1095,19 +1152,31 @@ export function createAiRouter(ctx: RouteContext): Router {
           events.push({ type: 'asset:updated', payload: { asset: updated } });
           updatedCount += 1;
         } else if (patch.action === 'create' && patch.name) {
+          const createdType = patch.type ?? 'character';
+          const createdWardrobes =
+            createdType === 'character' && patch.addWardrobes
+              ? patch.addWardrobes.map((item) => ({
+                  id: newId('wardrobe'),
+                  name: item.name,
+                  description: item.description,
+                }))
+              : [];
           const created = ctx.store.createAsset(
             projectId,
             {
-              type: patch.type ?? 'character',
+              type: createdType,
               name: patch.name,
               summary: patch.summary ?? '',
               appearancePrompt: patch.appearancePrompt ?? '',
               consistencySeed: '',
               voiceProfile: patch.voiceProfile ?? '',
               referenceImageUrl: '',
-              wardrobes: [],
+              wardrobes: createdWardrobes,
               tags: patch.tags ?? [],
               ...(patch.lockPhrase !== undefined ? { lockPhrase: patch.lockPhrase } : {}),
+              ...(createdType === 'scene' && patch.addLightingVariants
+                ? { lightingVariants: patch.addLightingVariants }
+                : {}),
             },
             actor.name,
           );

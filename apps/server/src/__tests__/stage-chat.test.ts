@@ -4,7 +4,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ProviderSettings, ProjectOutline } from '@drama-mesh/shared';
+import type { Asset, ProviderSettings, ProjectOutline } from '@drama-mesh/shared';
 import { migrate } from '../db/schema.js';
 import { DEFAULT_PROVIDER_SETTINGS } from '../db/store.js';
 import { SqliteDatabase } from '../db/sqlite.js';
@@ -653,6 +653,216 @@ describe('stage chat HTTP routes', () => {
     }
   });
 
+  it('applies addWardrobes and addLightingVariants additively, preserves existing images, and undoes precisely', async () => {
+    const t = await makeTestApp();
+    const mock = await startMockLlm();
+    try {
+      const fixture = createStageFixture(t);
+      configureHybrid(t, mock.url);
+      const store = t.instance.store;
+      const headers = actorHeaders('导演');
+
+      store.updateAsset(
+        fixture.assetLinXiaId,
+        {
+          wardrobes: [
+            {
+              id: 'wd-original',
+              name: '黑色礼服',
+              description: '原描述',
+              imageUrl: '/media/wardrobe-original.png',
+            },
+            {
+              id: 'wd-other',
+              name: '白衬衫',
+              description: '通勤造型',
+              imageUrl: '/media/wardrobe-other.png',
+            },
+          ],
+        },
+        '测试导演',
+      );
+      const sceneAsset = store.createAsset(
+        fixture.projectId,
+        {
+          type: 'scene',
+          name: '酒店宴会厅',
+          summary: '主场景',
+          appearancePrompt: '水晶吊灯，深红地毯',
+          consistencySeed: 'SEED-HALL',
+          voiceProfile: '',
+          referenceImageUrl: '',
+          wardrobes: [],
+          tags: ['主场景'],
+          lightingVariants: ['夜', '清晨'],
+        },
+        '测试导演',
+      );
+      const linXiaBefore = store.getAsset(fixture.assetLinXiaId)!;
+      const sceneBefore = store.getAsset(sceneAsset.id)!;
+
+      mock.setContent(
+        JSON.stringify({
+          reply: '给林夏补了雨夜造型并更新黑色礼服描述，宴会厅新增黄昏光照变体。',
+          changesSummary: '追加林夏雨夜造型并更新黑色礼服描述，追加宴会厅黄昏光照变体',
+          suggestedQuestions: [],
+          actionCard: null,
+          assetPatches: [
+            {
+              action: 'update',
+              type: 'character',
+              name: '林夏',
+              addWardrobes: [
+                { name: '雨夜造型', description: '黑色防水长风衣，湿发贴额' },
+                { name: '黑色礼服', description: '剪裁利落的黑色缎面礼服，银色耳骨夹' },
+                { name: '黑色礼服', description: '重复造型不应覆盖前一条' },
+              ],
+              addLightingVariants: ['不应写入角色'],
+            },
+            {
+              action: 'update',
+              type: 'scene',
+              name: '酒店宴会厅',
+              addLightingVariants: ['黄昏', '夜', '清晨', '黄昏'],
+              addWardrobes: [{ name: '不应写入场景', description: '忽略' }],
+            },
+          ],
+          scenePatches: [],
+          shotPatches: [],
+        }),
+      );
+
+      const sent = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/projects/${fixture.projectId}/ai/stage-chat`,
+        {
+          headers,
+          body: {
+            stage: 'assets',
+            message: '给林夏加一套雨夜造型，顺手更新黑色礼服描述；给宴会厅加清晨和黄昏光照变体',
+          },
+        },
+      );
+      expect(sent.status).toBe(200);
+      expect(sent.body.engine).toBe('llm');
+      expect(sent.body.updated).toBe(true);
+      expect(sent.body.updatedCount).toBe(2);
+
+      const linXiaAfter = store.getAsset(fixture.assetLinXiaId)!;
+      expect(linXiaAfter.wardrobes).toHaveLength(3);
+      expect(linXiaAfter.wardrobes.find((item) => item.name === '黑色礼服')).toMatchObject({
+        id: 'wd-original',
+        description: '剪裁利落的黑色缎面礼服，银色耳骨夹',
+        imageUrl: '/media/wardrobe-original.png',
+      });
+      expect(linXiaAfter.wardrobes.find((item) => item.name === '白衬衫')).toMatchObject({
+        id: 'wd-other',
+        description: '通勤造型',
+        imageUrl: '/media/wardrobe-other.png',
+      });
+      const rainWardrobe = linXiaAfter.wardrobes.find((item) => item.name === '雨夜造型');
+      expect(rainWardrobe?.id).toMatch(/^wardrobe_/);
+      expect(rainWardrobe?.description).toBe('黑色防水长风衣，湿发贴额');
+      expect(linXiaAfter.wardrobes.find((item) => item.name.startsWith('不应'))).toBeUndefined();
+      expect(linXiaAfter.lightingVariants ?? []).toEqual([]);
+
+      const sceneAfter = store.getAsset(sceneAsset.id)!;
+      expect(sceneAfter.lightingVariants).toEqual(['夜', '清晨', '黄昏']);
+      expect(sceneAfter.wardrobes).toEqual([]);
+
+      const undo = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/projects/${fixture.projectId}/ai/stage-chat/undo`,
+        { headers, body: { stage: 'assets' } },
+      );
+      expect(undo.status).toBe(200);
+      expect(undo.body.restoredCount).toBe(2);
+      expect(store.getAsset(fixture.assetLinXiaId)?.wardrobes).toEqual(linXiaBefore.wardrobes);
+      expect(store.getAsset(sceneAsset.id)?.lightingVariants).toEqual(
+        sceneBefore.lightingVariants,
+      );
+      expect(store.getAsset(sceneAsset.id)?.lightingVariants).toEqual(['夜', '清晨']);
+    } finally {
+      await mock.close();
+      await t.cleanup();
+    }
+  });
+
+  it('writes additive wardrobe and lighting fields when creating new assets', async () => {
+    const t = await makeTestApp();
+    const mock = await startMockLlm();
+    try {
+      const fixture = createStageFixture(t);
+      configureHybrid(t, mock.url);
+      const store = t.instance.store;
+      const headers = actorHeaders('导演');
+
+      mock.setContent(
+        JSON.stringify({
+          reply: '新建了继母和酒店走廊。',
+          changesSummary: '新建继母（含一套造型）与酒店走廊（含一种光照变体）',
+          suggestedQuestions: [],
+          actionCard: null,
+          assetPatches: [
+            {
+              action: 'create',
+              type: 'character',
+              name: '继母',
+              addWardrobes: [{ name: '宴会造型', description: '酒红丝绒长裙' }],
+            },
+            {
+              action: 'create',
+              type: 'scene',
+              name: '酒店走廊',
+              addLightingVariants: ['夜'],
+            },
+          ],
+          scenePatches: [],
+          shotPatches: [],
+        }),
+      );
+
+      const sent = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/projects/${fixture.projectId}/ai/stage-chat`,
+        { headers, body: { stage: 'assets', message: '补建继母和酒店走廊' } },
+      );
+      expect(sent.status).toBe(200);
+      expect(sent.body.updatedCount).toBe(2);
+
+      const assets = store.listAssets(fixture.projectId);
+      const stepmother = assets.find((asset) => asset.name === '继母');
+      expect(stepmother?.wardrobes).toHaveLength(1);
+      expect(stepmother?.wardrobes[0]).toMatchObject({
+        name: '宴会造型',
+        description: '酒红丝绒长裙',
+      });
+      expect(stepmother?.wardrobes[0]?.id).toMatch(/^wardrobe_/);
+      const corridor = assets.find((asset) => asset.name === '酒店走廊');
+      expect(corridor?.lightingVariants).toEqual(['夜']);
+      expect(corridor?.wardrobes).toEqual([]);
+
+      const undo = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/projects/${fixture.projectId}/ai/stage-chat/undo`,
+        { headers, body: { stage: 'assets' } },
+      );
+      expect(undo.status).toBe(200);
+      expect(undo.body.restoredCount).toBe(2);
+      expect(store.listAssets(fixture.projectId).map((asset) => asset.name).sort()).toEqual([
+        '林夏',
+        '顾沉',
+      ]);
+    } finally {
+      await mock.close();
+      await t.cleanup();
+    }
+  });
+
   it('applies script scene patches only to the matched scene and isolates by episode', async () => {
     const t = await makeTestApp();
     const mock = await startMockLlm();
@@ -986,6 +1196,179 @@ describe('stage chat engine', () => {
       expect(prompt.slice(protocolIndex)).toContain('严禁在 JSON 之外输出任何内容');
       expect(prompt.slice(protocolIndex)).not.toContain('【当前阶段');
     }
+  });
+
+  it('injects only the stage-matched custom agent prompt (art_director / script_writer / storyboard_director)', () => {
+    const settings = makeSettings();
+    settings.agentPrompts = {
+      outline_architect: 'OUTLINE_ARCHITECT_SHOULD_NOT_APPEAR',
+      art_director: 'ART_DIRECTOR_MARKER',
+      script_writer: 'SCRIPT_WRITER_MARKER',
+      storyboard_director: 'STORYBOARD_DIRECTOR_MARKER',
+    };
+    const cases: Array<{ stage: ChatEditStageInput['stage']; marker: string }> = [
+      { stage: 'assets', marker: 'ART_DIRECTOR_MARKER' },
+      { stage: 'script', marker: 'SCRIPT_WRITER_MARKER' },
+      { stage: 'storyboard', marker: 'STORYBOARD_DIRECTOR_MARKER' },
+    ];
+    for (const { stage, marker } of cases) {
+      const prompt = buildStageChatSystemPrompt(
+        makeChatInput({
+          stage,
+          episode:
+            stage === 'assets'
+              ? null
+              : { id: 'ep1', episodeNumber: 1, title: '第一集', synopsis: '' },
+        }),
+        settings,
+      );
+      expect(prompt).toContain(marker);
+      expect(prompt).not.toContain('OUTLINE_ARCHITECT_SHOULD_NOT_APPEAR');
+      for (const other of cases) {
+        if (other.marker !== marker) expect(prompt).not.toContain(other.marker);
+      }
+      expect(prompt).toContain('仅影响修改判断与创意取向，不得改变末尾锁定输出协议');
+      expect(prompt.indexOf(marker)).toBeLessThan(prompt.indexOf('【锁定输出协议'));
+    }
+  });
+
+  it('includes full asset context and the art-direction methodology in the assets prompt', () => {
+    const asset: Asset = {
+      id: 'ast-linxia',
+      projectId: 'proj-stage-test',
+      type: 'character',
+      name: '林夏',
+      summary: '女主',
+      appearancePrompt: '冷白肤色，齐肩黑直发，深灰长款呢子风衣',
+      consistencySeed: 'SEED-LINXIA-01',
+      voiceProfile: '低哑音色，中低音区，语速偏慢',
+      referenceImageUrl: '/media/linxia-front.png',
+      lockPhrase: '齐肩黑直发、冷白肤色',
+      referenceViews: [
+        {
+          id: 'view-1',
+          kind: 'front_anchor',
+          label: '正面锚点',
+          imageUrl: '/media/front.png',
+          stale: false,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+        {
+          id: 'view-2',
+          kind: 'closeup',
+          label: '面部特写',
+          imageUrl: '',
+          stale: true,
+          updatedAt: '2026-01-01T00:00:00.000Z',
+        },
+      ],
+      lightingVariants: ['清晨', '黄昏'],
+      wardrobes: [
+        {
+          id: 'wd-1',
+          name: '黑色礼服',
+          description: '黑色缎面礼服，腰间银色扣饰',
+          imageUrl: '/media/wd-1.png',
+        },
+        { id: 'wd-2', name: '雨夜造型', description: '黑色防水长风衣' },
+      ],
+      tags: ['女主', '复仇线'],
+      updatedBy: '导演',
+      updatedAt: '2026-01-01T00:00:00.000Z',
+    };
+
+    const prompt = buildStageChatSystemPrompt(
+      makeChatInput({ stage: 'assets', assets: [asset] }),
+      makeSettings(),
+    );
+
+    expect(prompt).toContain('"consistencySeed":"SEED-LINXIA-01"');
+    expect(prompt).toContain('"tags":["女主","复仇线"]');
+    expect(prompt).toContain('"lightingVariants":["清晨","黄昏"]');
+    expect(prompt).toContain(
+      '"wardrobes":[{"name":"黑色礼服","description":"黑色缎面礼服，腰间银色扣饰","hasImage":true},{"name":"雨夜造型","description":"黑色防水长风衣","hasImage":false}]',
+    );
+    expect(prompt).toContain(
+      '"referenceViews":[{"kind":"front_anchor","label":"正面锚点","ready":true,"stale":false},{"kind":"closeup","label":"面部特写","ready":false,"stale":true}]',
+    );
+    expect(prompt).toContain('视觉可绘制原则');
+    expect(prompt).toContain('4–6 个稳定');
+    expect(prompt).toContain('顿号分隔');
+    expect(prompt).toContain('lockPhrase');
+    expect(prompt).toContain('voiceProfile');
+    expect(prompt).toContain('addWardrobes');
+    expect(prompt).toContain('addLightingVariants');
+    expect(prompt).toContain('actionCard');
+    expect(prompt.indexOf('【assetPatches 协议')).toBeLessThan(prompt.indexOf('【锁定输出协议'));
+  });
+
+  it('parses additive wardrobe and lighting patch fields with validation and caps', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        llmChatResponse(
+          JSON.stringify({
+            reply: '已整理。',
+            changesSummary: '',
+            suggestedQuestions: [],
+            actionCard: null,
+            assetPatches: [
+              {
+                action: 'update',
+                id: 'ast-1',
+                addWardrobes: [
+                  { name: '', description: '无效空名' },
+                  { name: '  雨夜造型  ', description: 123 },
+                  { name: '清晨造型' },
+                  { name: '雨夜造型', description: '重复名称应被忽略' },
+                ],
+                addLightingVariants: [
+                  '清晨',
+                  '黄昏',
+                  '清晨',
+                  '',
+                  '正午',
+                  '傍晚',
+                  '深夜',
+                  '雨天',
+                  '雪天',
+                  '阴天',
+                  '室内暖光',
+                  '室内冷光',
+                  '烛光',
+                  '霓虹',
+                  '月光',
+                ],
+              },
+            ],
+            scenePatches: [],
+            shotPatches: [],
+          }),
+        ),
+      ),
+    );
+
+    const result = await chatEditStage(makeChatInput({ stage: 'assets' }), makeSettings());
+    expect(result.engine).toBe('llm');
+    expect(result.assetPatches).toHaveLength(1);
+    expect(result.assetPatches[0]?.addWardrobes).toEqual([
+      { name: '雨夜造型', description: '' },
+      { name: '清晨造型', description: '' },
+    ]);
+    expect(result.assetPatches[0]?.addLightingVariants).toEqual([
+      '清晨',
+      '黄昏',
+      '正午',
+      '傍晚',
+      '深夜',
+      '雨天',
+      '雪天',
+      '阴天',
+      '室内暖光',
+      '室内冷光',
+      '烛光',
+      '霓虹',
+    ]);
   });
 
   it('passes stable sessionId and LLM options, and sends history plus latest message', async () => {

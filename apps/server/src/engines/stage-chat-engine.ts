@@ -3,6 +3,7 @@ import {
   CAMERA_MOVE_VALUES,
   SHOT_SIZE_VALUES,
   type ActionCard,
+  type AgentPromptOverrides,
   type Asset,
   type AssetType,
   type CameraMove,
@@ -69,6 +70,8 @@ export interface StageChatAssetPatch {
   lockPhrase?: string;
   voiceProfile?: string;
   tags?: string[];
+  addWardrobes?: Array<{ name: string; description: string }>;
+  addLightingVariants?: string[];
 }
 
 export interface StageChatSceneDialogueLine {
@@ -144,9 +147,15 @@ const STAGE_CHAT_CORE = [
 const STAGE_CHAT_MODULES: Record<StageChatStage, string> = {
   assets: [
     '【当前阶段：assets｜资产定妆】',
-    '- 你面对的是角色、场景、道具资产。重点检查连戏词（lockPhrase）、外观描述（appearancePrompt）、声音设定（voiceProfile）、参考图缺失以及资产是否被分镜引用。',
-    '- 用户要求补充或修正资产时，只返回对应资产的最小补丁；未提及字段保持原样，不要清空已有内容。',
-    '- 大纲里已有叙事资产清单（assetHints）但项目里尚未建立时，可以建议或按用户要求用 create 建资产。',
+    '- 你面对的是角色、场景、道具三类资产，负责定妆、连戏描述、声音设定、参考图与分镜引用检查；只改用户点名的资产与字段，未提及的资产、已有造型图片和光照变体一律保持原样。',
+    '- 视觉可绘制原则：appearancePrompt 只写生图模型能稳定画出的具体视觉特征（年龄段、脸型骨相/眉眼、发型发色、肤色、服装廓形/材质/主辅配色、辨识标志、环境材质/做旧/冷暖光影）；不写「气质出尘、心机深沉、仿佛藏着秘密」这类画不出来的抽象文学词，把它们翻译成具体表情、穿搭、材质或光线。',
+    '- character（角色）：写清轮廓与记忆点（发型、五官、服装剪裁面料与配色比例、体态标志），并补 voiceProfile（音色质地 + 音区 + 语速咬字 + 情绪底色）。',
+    '- scene（场景）：写清空间结构与景深层次、建筑/道具材质与磨损、主光源方向与冷暖色温对比、时间天气氛围，以及可跨镜复现的视觉锚点。',
+    '- prop（道具）：写清尺寸比例、材质与纹理、色彩与磨损痕迹、机关/发光等细节，以及一眼可辨的叙事特征。',
+    '- 连戏锁定词 lockPhrase：提炼 4–6 个稳定、硬核、可跨所有镜头原样复现的视觉锚点词，用顿号分隔（如「齐肩黑直发、左耳银色耳骨夹、深灰长款呢子风衣、冷白肤色」）；绝不混入临时表情、动作、景别或天气。',
+    '- 衣橱与光照变体：给角色新增造型用 addWardrobes（只补增量，不覆盖已有造型的图片）；给场景新增时间/光线变体用 addLightingVariants（只做去重追加，不删已有变体）。',
+    '- 方向拍板 actionCard：当用户还在犹豫气质、服装配色、材质质感或场景氛围时，优先给 1 张包含 2–3 个具体视觉方向的 actionCard（每个选项写清材质/配色/氛围差异），点选后直接落库。',
+    '- 大纲里已有叙事资产清单（assetHints）但项目里尚未建立时，可以建议或按用户要求用 create 建资产；信息不足时先问清再改。',
   ].join('\n'),
   script: [
     '【当前阶段：script｜剧本场次】',
@@ -162,12 +171,20 @@ const STAGE_CHAT_MODULES: Record<StageChatStage, string> = {
   ].join('\n'),
 };
 
+const STAGE_AGENT_ROLE: Record<StageChatStage, keyof AgentPromptOverrides> = {
+  assets: 'art_director',
+  script: 'script_writer',
+  storyboard: 'storyboard_director',
+};
+
 const STAGE_CHAT_PATCH_RULES: Record<StageChatStage, string> = {
   assets: [
     '【assetPatches 协议（assets 阶段唯一允许的改动）】',
-    '每条：{"id?":"已有资产 id","action":"update"|"create","type?":"character"|"scene"|"prop","name?":"...","summary?":"...","appearancePrompt?":"...","lockPhrase?":"...","voiceProfile?":"...","tags?":["..."]}',
+    '每条：{"id?":"已有资产 id","action":"update"|"create","type?":"character"|"scene"|"prop","name?":"...","summary?":"...","appearancePrompt?":"...","lockPhrase?":"...","voiceProfile?":"...","tags?":["..."],"addWardrobes?":[{"name":"雨夜造型","description":"暗色防水风衣与湿发"}],"addLightingVariants?":["清晨","黄昏"]}',
     '- update：优先按 id 匹配，也可按 (type, name) 或 name 匹配已有资产；只写明确要改的非空字段，未提及字段不要出现在补丁里。',
     '- create：至少提供 type 与 name；如果同名资产已存在，系统会改为更新，避免重复创建。',
+    '- addWardrobes 仅用于 character：只追加或补充增量造型（同名按 name 更新 description，保留原造型的 id 与图片），最多 10 条；绝不覆盖已有造型图片。',
+    '- addLightingVariants 仅用于 scene：只做去重追加，最多 12 条；绝不删除已有变体。',
     '- 不删除资产；没有改动时 assetPatches 为 []，scenePatches / shotPatches 也必须为 []。',
   ].join('\n'),
   script: [
@@ -206,8 +223,22 @@ function buildStageContext(input: ChatEditStageInput): unknown {
         name: asset.name,
         summary: asset.summary,
         appearancePrompt: asset.appearancePrompt,
+        consistencySeed: asset.consistencySeed,
         lockPhrase: asset.lockPhrase ?? '',
         voiceProfile: asset.voiceProfile,
+        tags: asset.tags,
+        lightingVariants: asset.lightingVariants ?? [],
+        wardrobes: (asset.wardrobes ?? []).map((wardrobe) => ({
+          name: wardrobe.name,
+          description: wardrobe.description,
+          hasImage: Boolean(wardrobe.imageUrl),
+        })),
+        referenceViews: (asset.referenceViews ?? []).map((view) => ({
+          kind: view.kind,
+          label: view.label,
+          ready: Boolean(view.imageUrl?.trim()),
+          stale: Boolean(view.stale),
+        })),
         locked: Boolean((asset.lockPhrase ?? '').trim()),
         hasReferenceImage: Boolean(
           asset.referenceImageUrl || (asset.referenceViews ?? []).some((view) => view.imageUrl),
@@ -287,7 +318,7 @@ export function buildStageChatSystemPrompt(
   sections.push(STAGE_CHAT_CORE);
   sections.push(STAGE_CHAT_MODULES[input.stage]);
 
-  const customAgentPrompt = settings?.agentPrompts?.outline_architect?.trim();
+  const customAgentPrompt = settings?.agentPrompts?.[STAGE_AGENT_ROLE[input.stage]]?.trim();
   if (customAgentPrompt) {
     sections.push(
       [
@@ -418,6 +449,43 @@ function clampShotDuration(value: number): number {
   return Math.round(clamped * 100) / 100;
 }
 
+function parseAddWardrobes(
+  raw: unknown,
+): Array<{ name: string; description: string }> | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const result: Array<{ name: string; description: string }> = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const name = nonEmptyText(item.name, 80);
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const description =
+      typeof item.description === 'string' ? item.description.trim().slice(0, 1000) : '';
+    result.push({ name, description });
+    if (result.length >= 10) break;
+  }
+  return result.length > 0 ? result : undefined;
+}
+
+function parseAddLightingVariants(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    const text = nonEmptyText(item, 100);
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(text);
+    if (result.length >= 12) break;
+  }
+  return result;
+}
+
 function parseAssetPatches(raw: unknown): StageChatAssetPatch[] {
   if (!Array.isArray(raw)) return [];
   const patches: StageChatAssetPatch[] = [];
@@ -435,6 +503,8 @@ function parseAssetPatches(raw: unknown): StageChatAssetPatch[] {
     const lockPhrase = nonEmptyText(item.lockPhrase, 500);
     const voiceProfile = nonEmptyText(item.voiceProfile, 1000);
     const tags = nonEmptyStringList(item.tags, 60, 20);
+    const addWardrobes = parseAddWardrobes(item.addWardrobes);
+    const addLightingVariants = parseAddLightingVariants(item.addLightingVariants);
 
     if (action === 'create') {
       if (!name) continue;
@@ -448,6 +518,8 @@ function parseAssetPatches(raw: unknown): StageChatAssetPatch[] {
         ...(lockPhrase ? { lockPhrase } : {}),
         ...(voiceProfile ? { voiceProfile } : {}),
         ...(tags.length > 0 ? { tags } : {}),
+        ...(addWardrobes ? { addWardrobes } : {}),
+        ...(addLightingVariants.length > 0 ? { addLightingVariants } : {}),
       });
       continue;
     }
@@ -459,7 +531,9 @@ function parseAssetPatches(raw: unknown): StageChatAssetPatch[] {
       Boolean(appearancePrompt) ||
       Boolean(lockPhrase) ||
       Boolean(voiceProfile) ||
-      tags.length > 0;
+      tags.length > 0 ||
+      Boolean(addWardrobes) ||
+      addLightingVariants.length > 0;
     // A name alone is a valid update selector, but only keep it when paired
     // with an id or an actual payload field to avoid noisy no-op patches.
     if (!id && !hasField) continue;
@@ -475,6 +549,8 @@ function parseAssetPatches(raw: unknown): StageChatAssetPatch[] {
       ...(lockPhrase ? { lockPhrase } : {}),
       ...(voiceProfile ? { voiceProfile } : {}),
       ...(tags.length > 0 ? { tags } : {}),
+      ...(addWardrobes ? { addWardrobes } : {}),
+      ...(addLightingVariants.length > 0 ? { addLightingVariants } : {}),
     });
   }
   return patches;
