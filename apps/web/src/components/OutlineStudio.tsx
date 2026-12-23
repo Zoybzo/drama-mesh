@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -46,6 +53,7 @@ import {
 import { assetTypeLabel, cn, formatRelativeTime, messageOf } from '../lib/ui';
 import { useStudioStore } from '../store/useStudioStore';
 import { ActionCardView } from './ActionCard';
+import { PanelResizeHandle, useResizableRightPaneWidth } from './PanelResizeHandle';
 import { StageHeader } from './StageHeader';
 
 const INSPIRATION_PRESETS: Array<{ label: string; text: string }> = [
@@ -201,6 +209,17 @@ export default function OutlineStudio() {
   const chatRequestSeqRef = useRef(0);
   const tabTouchedRef = useRef(false);
   const optimisticSeqRef = useRef(0);
+
+  const {
+    width: copilotWidth,
+    isDragging: copilotDragging,
+    startResize: startCopilotResize,
+    resetWidth: resetCopilotWidth,
+    stepWidth: stepCopilotWidth,
+  } = useResizableRightPaneWidth({
+    storageKey: 'dramamesh.copilot_width.outline',
+    defaultWidth: 396,
+  });
 
   const projectId = project?.id ?? null;
   const projectIdRef = useRef<string | null>(projectId);
@@ -2184,7 +2203,18 @@ export default function OutlineStudio() {
 
         {/* Right: persistent AI copilot */}
         {copilotOpen ? (
-          <aside className="flex min-h-0 w-full shrink-0 flex-col border-l border-white/[0.07] bg-[#111113] md:w-[396px]">
+          <aside
+            style={{ '--copilot-width': `${copilotWidth}px` } as CSSProperties}
+            className="relative flex min-h-0 w-full shrink-0 flex-col border-l border-white/[0.07] bg-[#111113] md:w-[var(--copilot-width)]"
+          >
+            <PanelResizeHandle
+              width={copilotWidth}
+              isDragging={copilotDragging}
+              onResizeStart={startCopilotResize}
+              onReset={resetCopilotWidth}
+              onStep={stepCopilotWidth}
+              className="hidden md:flex"
+            />
             <div className="flex shrink-0 items-center gap-1.5 border-b border-white/[0.07] px-2.5 py-2">
               <div className="flex min-w-0 flex-1 rounded-lg border border-white/[0.07] bg-[#161618] p-0.5">
                 <button

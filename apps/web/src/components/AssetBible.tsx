@@ -3575,8 +3575,11 @@ function AssetEditorDrawer({
             placeholder="例如「把气质改得更冷峻，补一段适合生图的外观提示词」"
             quickStarters={ASSET_MODAL_QUICK_STARTERS[draft.type]}
             onClose={() => setModalCopilotOpen(false)}
+            resizeStorageKey="dramamesh.copilot_width.asset_modal"
+            defaultWidth={364}
+            desktopBreakpoint="lg"
             className={cn(
-              'w-full border-t border-white/[0.07] md:!w-full lg:border-t-0 lg:border-l lg:!w-[348px] xl:!w-[376px]',
+              'w-full border-t border-white/[0.07] lg:border-t-0 lg:border-l',
               modalCopilotOpen
                 ? showMobileCopilot
                   ? 'flex min-h-0 flex-1'

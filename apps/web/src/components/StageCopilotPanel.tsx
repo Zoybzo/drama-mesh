@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -23,6 +30,7 @@ import {
 import { cn, messageOf } from '../lib/ui';
 import { useStudioStore } from '../store/useStudioStore';
 import { ActionCardView } from './ActionCard';
+import { PanelResizeHandle, useResizableRightPaneWidth } from './PanelResizeHandle';
 
 export interface StageCopilotPanelProps {
   projectId: string;
@@ -37,6 +45,9 @@ export interface StageCopilotPanelProps {
   quickStarters?: string[];
   onClose?: () => void;
   className?: string;
+  resizeStorageKey?: string;
+  defaultWidth?: number;
+  desktopBreakpoint?: 'md' | 'lg';
 }
 
 const STAGE_UPDATE_LABEL: Record<StageChatStage, string> = {
@@ -63,9 +74,22 @@ export function StageCopilotPanel({
   quickStarters = [],
   onClose,
   className,
+  resizeStorageKey,
+  defaultWidth = 372,
+  desktopBreakpoint = 'md',
 }: StageCopilotPanelProps) {
   const refreshBundle = useStudioStore((state) => state.refreshBundle);
   const pushToast = useStudioStore((state) => state.pushToast);
+  const {
+    width: copilotWidth,
+    isDragging,
+    startResize,
+    resetWidth,
+    stepWidth,
+  } = useResizableRightPaneWidth({
+    storageKey: resizeStorageKey ?? `dramamesh.copilot_width.${stage}`,
+    defaultWidth,
+  });
 
   const normalizedEpisodeId = stage === 'assets' ? null : (episodeId ?? null);
   const scopeKey = `${projectId}:${stage}:${normalizedEpisodeId ?? 'project'}`;
@@ -256,11 +280,23 @@ export function StageCopilotPanel({
   return (
     <aside
       aria-label={title}
+      style={{ '--copilot-width': `${copilotWidth}px` } as CSSProperties}
       className={cn(
-        'flex h-full min-h-0 w-full shrink-0 flex-col border-l border-white/[0.07] bg-[#141416] md:w-[372px]',
+        'relative flex h-full min-h-0 w-full shrink-0 flex-col border-l border-white/[0.07] bg-[#141416]',
+        desktopBreakpoint === 'lg'
+          ? 'lg:w-[var(--copilot-width)]'
+          : 'md:w-[var(--copilot-width)]',
         className,
       )}
     >
+      <PanelResizeHandle
+        width={copilotWidth}
+        isDragging={isDragging}
+        onResizeStart={startResize}
+        onReset={resetWidth}
+        onStep={stepWidth}
+        className={desktopBreakpoint === 'lg' ? 'hidden lg:flex' : 'hidden md:flex'}
+      />
       {/* Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/[0.07] px-3.5 py-2.5">
         <div className="min-w-0">
