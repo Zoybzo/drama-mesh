@@ -573,13 +573,14 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
     }
   };
 
-  const handleConfirmBatch = async () => {
+  const handleConfirmBatch = async (selectedIds?: string[]) => {
     if (!episode || !dryRun || batchBusy) return;
     setBatchBusy(dryRun.target);
     try {
       const job = await startBatchGenerateShots(episode.id, {
         target: dryRun.target,
         onlyMissing: true,
+        ...(selectedIds && selectedIds.length > 0 ? { shotIds: selectedIds } : {}),
       });
       if (job) setDryRun(null);
     } finally {
@@ -2369,7 +2370,7 @@ export default function StoryboardDesk({ stageMode = 'video' }: StoryboardDeskPr
           onCancel={() => {
             if (batchBusy === null) setDryRun(null);
           }}
-          onConfirm={() => void handleConfirmBatch()}
+          onConfirm={(ids) => void handleConfirmBatch(ids)}
         />
       ) : null}
 
