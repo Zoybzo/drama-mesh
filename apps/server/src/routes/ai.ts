@@ -1027,6 +1027,7 @@ export function createAiRouter(ctx: RouteContext): Router {
           content: message.content,
         })),
         message: body.message,
+        focusAssetId: stage === 'assets' ? (body.focusAssetId ?? null) : null,
       },
       settings,
     );

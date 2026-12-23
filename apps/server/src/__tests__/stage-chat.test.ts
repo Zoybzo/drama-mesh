@@ -1084,6 +1084,114 @@ describe('stage chat engine', () => {
     expect(result.suggestedQuestions.length).toBeGreaterThan(0);
   });
 
+  it('injects focused asset guidance into the assets system prompt only when matched', async () => {
+    const bodies: any[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        bodies.push(JSON.parse(String(init?.body)));
+        return llmChatResponse(
+          JSON.stringify({
+            reply: '好的。',
+            changesSummary: '',
+            suggestedQuestions: [],
+            actionCard: null,
+            assetPatches: [],
+            scenePatches: [],
+            shotPatches: [],
+          }),
+        );
+      }),
+    );
+    const assets = [
+      {
+        id: 'ast-focus',
+        projectId: 'proj-stage-test',
+        type: 'character' as const,
+        name: '林夏',
+        summary: '女主',
+        appearancePrompt: '黑色礼服',
+        consistencySeed: 'SEED',
+        voiceProfile: '',
+        referenceImageUrl: '',
+        lockPhrase: '',
+        referenceViews: [],
+        lightingVariants: [],
+        wardrobes: [],
+        tags: [],
+        updatedBy: '导演',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+      },
+    ];
+
+    await chatEditStage(
+      makeChatInput({
+        stage: 'assets',
+        assets,
+        assetReferenceCounts: { 'ast-focus': 0 },
+        focusAssetId: 'ast-focus',
+        message: '把气质改得更冷峻',
+      }),
+      makeSettings(),
+    );
+    const focusedPrompt = String(bodies[0]?.messages[0]?.content ?? '');
+    expect(focusedPrompt).toContain(
+      '当前用户正在定妆工作台查看并编辑资产「林夏」（id: ast-focus，类型: character）。除非用户明确点名其他资产，否则请优先围绕这一项讨论定妆细节，并只修改该资产。',
+    );
+    expect(focusedPrompt.indexOf('【当前聚焦资产')).toBeLessThan(
+      focusedPrompt.indexOf('【锁定输出协议'),
+    );
+
+    await chatEditStage(
+      makeChatInput({ stage: 'assets', assets, focusAssetId: 'missing-asset' }),
+      makeSettings(),
+    );
+    expect(String(bodies[1]?.messages[0]?.content ?? '')).not.toContain(
+      '当前用户正在定妆工作台查看并编辑资产',
+    );
+
+    await chatEditStage(
+      makeChatInput({ stage: 'script', assets, focusAssetId: 'ast-focus' }),
+      makeSettings(),
+    );
+    expect(String(bodies[2]?.messages[0]?.content ?? '')).not.toContain(
+      '当前用户正在定妆工作台查看并编辑资产',
+    );
+  });
+
+  it('forwards focusAssetId from stage-chat POST and focuses local fallback guidance on that asset', async () => {
+    const t = await makeTestApp();
+    try {
+      const fixture = createStageFixture(t);
+      const response = await api<any>(
+        t.baseUrl,
+        'POST',
+        `/api/projects/${fixture.projectId}/ai/stage-chat`,
+        {
+          headers: actorHeaders('导演'),
+          body: {
+            stage: 'assets',
+            message: '检查一下这个资产',
+            focusAssetId: fixture.assetLinXiaId,
+          },
+        },
+      );
+      expect(response.status).toBe(200);
+      expect(response.body.engine).toBe('local');
+      expect(response.body.assistantMessage.content).toContain('当前资产「林夏」');
+      expect(response.body.assistantMessage.content).toContain('还缺连戏词 lockPhrase');
+      expect(response.body.assistantMessage.content).toContain('还没有参考图');
+      expect(response.body.assistantMessage.actionCard?.title).toBe('「林夏」定妆下一步');
+      expect(
+        response.body.assistantMessage.suggestedQuestions.some((question: string) =>
+          question.includes('林夏'),
+        ),
+      ).toBe(true);
+    } finally {
+      await t.cleanup();
+    }
+  });
+
   it('falls back to local diagnostics on HTTP 500 and unparseable JSON with fallbackReason', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.stubGlobal(

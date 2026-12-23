@@ -28,6 +28,8 @@ export interface StageCopilotPanelProps {
   projectId: string;
   stage: StageChatStage;
   episodeId?: string | null;
+  focusAssetId?: string | null;
+  focusBadge?: string | null;
   title: string;
   subtitle?: string;
   emptyHint: string;
@@ -52,6 +54,8 @@ export function StageCopilotPanel({
   projectId,
   stage,
   episodeId = null,
+  focusAssetId = null,
+  focusBadge,
   title,
   subtitle,
   emptyHint,
@@ -170,6 +174,7 @@ export function StageCopilotPanel({
       const res = await sendStageChatMessage(projectId, {
         stage,
         ...(normalizedEpisodeId ? { episodeId: normalizedEpisodeId } : {}),
+        ...(stage === 'assets' && focusAssetId ? { focusAssetId } : {}),
         message: text,
         ...(cardAction
           ? {
@@ -297,6 +302,14 @@ export function StageCopilotPanel({
           ) : null}
         </div>
       </div>
+
+      {/* Focus badge */}
+      {focusBadge ? (
+        <div className="flex shrink-0 items-center gap-1.5 border-b border-[#D99B38]/25 bg-[rgba(217,155,56,0.08)] px-3.5 py-1.5 text-[11px] font-medium text-[#E8B45E]">
+          <Sparkles className="h-3 w-3 shrink-0" />
+          <span className="min-w-0 truncate">{focusBadge}</span>
+        </div>
+      ) : null}
 
       {/* Fallback warning */}
       {fallbackWarning ? (
