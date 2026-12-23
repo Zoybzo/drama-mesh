@@ -81,12 +81,15 @@ function createProject(t: TestApp, outline?: ProjectOutline): string {
   return project.id;
 }
 
-function postImport(t: TestApp, projectId: string) {
+function postImport(t: TestApp, projectId: string, body?: unknown) {
   return api<ImportOutlineAssetsResponse>(
     t.baseUrl,
     'POST',
     `/api/projects/${projectId}/assets/import-from-outline`,
-    { headers: actorHeaders('测试导演') },
+    {
+      headers: actorHeaders('测试导演'),
+      ...(body !== undefined ? { body } : {}),
+    },
   );
 }
 
@@ -198,6 +201,75 @@ describe('POST /api/projects/:projectId/assets/import-from-outline', () => {
     expect(second.body.revision).toBe(revisionAfterFirst);
     expect(t.instance.store.listAssets(projectId)).toEqual(assetsAfterFirst);
     expect(t.instance.store.getProject(projectId)!.revision).toBe(revisionAfterFirst);
+  });
+
+  it('imports only selected keys with trimmed/lowercased matching and fills the rest later', async () => {
+    const t = await setupApp();
+    const projectId = createProject(t, makeOutline());
+
+    const partial = await postImport(t, projectId, {
+      keys: [' Character:林夏 ', 'SCENE:酒店宴会厅'],
+    });
+
+    expect(partial.status).toBe(200);
+    expect(partial.body.totalHints).toBe(4);
+    expect(partial.body.skippedCount).toBe(0);
+    expect(partial.body.created).toHaveLength(2);
+    expect(
+      partial.body.created.map((asset) => `${asset.type}:${asset.name}`).sort(),
+    ).toEqual(['character:林夏', 'scene:酒店宴会厅']);
+    expect(
+      t.instance.store
+        .listAssets(projectId)
+        .map((asset) => `${asset.type}:${asset.name}`)
+        .sort(),
+    ).toEqual(['character:林夏', 'scene:酒店宴会厅']);
+
+    const rest = await postImport(t, projectId);
+
+    expect(rest.status).toBe(200);
+    expect(rest.body.totalHints).toBe(4);
+    expect(rest.body.skippedCount).toBe(2);
+    expect(rest.body.created).toHaveLength(2);
+    expect(
+      rest.body.created.map((asset) => `${asset.type}:${asset.name}`).sort(),
+    ).toEqual(['character:顾沉', 'prop:翡翠耳坠']);
+    expect(t.instance.store.listAssets(projectId)).toHaveLength(4);
+
+    const repeat = await postImport(t, projectId);
+    expect(repeat.status).toBe(200);
+    expect(repeat.body.created).toEqual([]);
+    expect(repeat.body.skippedCount).toBe(4);
+    expect(t.instance.store.listAssets(projectId)).toHaveLength(4);
+  });
+
+  it('creates nothing and reports no skips when keys is an empty array', async () => {
+    const t = await setupApp();
+    const projectId = createProject(t, makeOutline());
+    const before = t.instance.store.getProject(projectId)!;
+
+    const res = await postImport(t, projectId, { keys: [] });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      created: [],
+      skippedCount: 0,
+      totalHints: 4,
+      revision: before.revision,
+    });
+    expect(t.instance.store.listAssets(projectId)).toEqual([]);
+    expect(t.instance.store.getProject(projectId)!.revision).toBe(before.revision);
+  });
+
+  it('rejects invalid keys payloads with 400 VALIDATION_ERROR', async () => {
+    const t = await setupApp();
+    const projectId = createProject(t, makeOutline());
+
+    const res = await postImport(t, projectId, { keys: 'bad' });
+
+    expect(res.status).toBe(400);
+    expect((res.body as { code?: string }).code).toBe('VALIDATION_ERROR');
+    expect(t.instance.store.listAssets(projectId)).toEqual([]);
   });
 
   it('skips existing assets with the same type and normalized name without overwriting them', async () => {

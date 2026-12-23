@@ -2,6 +2,7 @@ import { Router } from 'express';
 import {
   createAssetSchema,
   generateAssetImageSchema,
+  importOutlineAssetsSchema,
   updateAssetSchema,
   type Asset,
   type AssetType,
@@ -98,6 +99,16 @@ export function createAssetsRouter(ctx: RouteContext): Router {
     const projectId = req.params.projectId ?? '';
     const project = requireProject(ctx, projectId);
     const actor = getActor(req);
+    const parsed = importOutlineAssetsSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      const issue = parsed.error.issues[0];
+      const detail = issue
+        ? issue.path.length > 0
+          ? `${issue.path.join('.')}: ${issue.message}`
+          : issue.message
+        : 'Invalid input';
+      throw new HttpError(400, detail, 'VALIDATION_ERROR');
+    }
     const outline = project.outline;
     if (!outline) {
       res.json({
@@ -110,6 +121,10 @@ export function createAssetsRouter(ctx: RouteContext): Router {
     }
 
     const candidates = collectOutlineAssetCandidates(outline);
+    const selectedKeys =
+      parsed.data.keys !== undefined
+        ? new Set(parsed.data.keys.map((key) => key.trim().toLowerCase()))
+        : null;
     const existingKeys = new Set(
       ctx.store.listAssets(projectId).map((asset) => assetIdentityKey(asset.type, asset.name)),
     );
@@ -118,6 +133,7 @@ export function createAssetsRouter(ctx: RouteContext): Router {
     let revision = project.revision;
     for (const candidate of candidates) {
       const key = assetIdentityKey(candidate.type, candidate.name);
+      if (selectedKeys && !selectedKeys.has(key)) continue;
       if (existingKeys.has(key)) {
         skippedCount += 1;
         continue;

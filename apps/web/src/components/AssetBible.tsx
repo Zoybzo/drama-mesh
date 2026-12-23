@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Camera,
+  Check,
   CheckCircle2,
   Clapperboard,
   Hash,
@@ -198,8 +199,8 @@ export interface PendingOutlineAsset {
   tags: string[];
 }
 
-function outlineAssetKey(type: AssetType, name: string): string {
-  return `${type}:${name.trim().toLowerCase()}`;
+function outlineAssetKey(item: Pick<PendingOutlineAsset, 'type' | 'name'>): string {
+  return `${item.type}:${item.name.trim().toLowerCase()}`;
 }
 
 /**
@@ -230,7 +231,7 @@ export function derivePendingOutlineAssets(
   ): void => {
     const name = rawName.trim();
     if (!name) return;
-    const key = outlineAssetKey(type, name);
+    const key = outlineAssetKey({ type, name });
     if (seen.has(key)) return;
     seen.add(key);
 
@@ -282,10 +283,8 @@ export function derivePendingOutlineAssets(
     addDraft('character', character.name, '', undefined);
   }
 
-  const existingKeys = new Set(
-    existingAssets.map((asset) => outlineAssetKey(asset.type, asset.name)),
-  );
-  return drafts.filter((draft) => !existingKeys.has(outlineAssetKey(draft.type, draft.name)));
+  const existingKeys = new Set(existingAssets.map((asset) => outlineAssetKey(asset)));
+  return drafts.filter((draft) => !existingKeys.has(outlineAssetKey(draft)));
 }
 
 interface WardrobeDraft {
@@ -376,6 +375,7 @@ export default function AssetBible() {
   const [dryRunLoading, setDryRunLoading] = useState(false);
   const [batchDryRun, setBatchDryRun] = useState<BatchDryRunPreview | null>(null);
   const [importingOutline, setImportingOutline] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
   const [copilotOpen, setCopilotOpen] = useState(false);
 
   useEffect(() => {
@@ -414,6 +414,10 @@ export default function AssetBible() {
     () => derivePendingOutlineAssets(bundle?.project.outline, assets),
     [bundle?.project.outline, assets],
   );
+
+  useEffect(() => {
+    if (importModalOpen && pendingOutlineAssets.length === 0) setImportModalOpen(false);
+  }, [importModalOpen, pendingOutlineAssets.length]);
   const shots = bundle?.shots ?? [];
   const assetsWithImage = assets.filter((asset) => Boolean(asset.referenceImageUrl)).length;
   const missingImageCount = assets.length - assetsWithImage;
@@ -507,12 +511,24 @@ export default function AssetBible() {
     }
   };
 
-  const handleImportOutlineAssets = async () => {
+  const handleImportOutlineAssets = async (keys?: string[]) => {
     if (!bundle || importingOutline) return;
+    if (keys !== undefined && keys.length === 0) {
+      pushToast({
+        tone: 'warning',
+        title: '未选择任何资产',
+        message: '请至少勾选一个叙事资产后再导入。',
+      });
+      return;
+    }
     setImportingOutline(true);
     try {
-      const result = await importAssetsFromOutline(bundle.project.id);
+      const result =
+        keys !== undefined
+          ? await importAssetsFromOutline(bundle.project.id, { keys })
+          : await importAssetsFromOutline(bundle.project.id);
       await refreshBundle();
+      if (keys !== undefined) setImportModalOpen(false);
       const skippedNote =
         result.skippedCount > 0 ? `，跳过 ${result.skippedCount} 个已存在资产` : '';
       pushToast({
@@ -757,10 +773,10 @@ export default function AssetBible() {
                 {pendingOutlineAssets.length > 0 ? (
                   <button
                     type="button"
-                    onClick={() => void handleImportOutlineAssets()}
+                    onClick={() => setImportModalOpen(true)}
                     disabled={importingOutline}
                     className="btn btn-outline btn-xs"
-                    title="从故事大纲的叙事资产清单一键导入尚未创建的资产，已存在的资产不会被覆盖"
+                    title="打开选择导入弹窗，从故事大纲的叙事资产清单中勾选要建卡的资产"
                   >
                     {importingOutline ? (
                       <Loader2 className="h-3 w-3 animate-spin" />
@@ -903,7 +919,7 @@ export default function AssetBible() {
             <OutlineImportPreview
               items={pendingOutlineAssets}
               busy={importingOutline}
-              onImport={() => void handleImportOutlineAssets()}
+              onImport={(keys) => void handleImportOutlineAssets(keys)}
               onCreate={() => setCreateOpen(true)}
             />
           ) : (
@@ -918,20 +934,32 @@ export default function AssetBible() {
                     </span>{' '}
                     个叙事资产未建卡
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => void handleImportOutlineAssets()}
-                    disabled={importingOutline}
-                    className="btn btn-outline btn-xs ml-auto"
-                    title="一键补齐大纲中尚未建卡的叙事资产，已存在资产不会被覆盖"
-                  >
-                    {importingOutline ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Upload className="h-3 w-3" />
-                    )}
-                    {importingOutline ? '导入中…' : '一键补齐'}
-                  </button>
+                  <div className="ml-auto flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setImportModalOpen(true)}
+                      disabled={importingOutline}
+                      className="btn btn-secondary btn-xs"
+                      title="打开选择导入弹窗，勾选要建卡的叙事资产"
+                    >
+                      <Sparkles className="h-3 w-3" />
+                      选择导入
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleImportOutlineAssets()}
+                      disabled={importingOutline}
+                      className="btn btn-outline btn-xs"
+                      title="一键补齐大纲中尚未建卡的叙事资产，已存在资产不会被覆盖"
+                    >
+                      {importingOutline ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Upload className="h-3 w-3" />
+                      )}
+                      {importingOutline ? '导入中…' : '一键补齐'}
+                    </button>
+                  </div>
                 </div>
               ) : null}
               {filtered.length === 0 ? (
@@ -1203,6 +1231,17 @@ export default function AssetBible() {
         ) : null}
       </div>
 
+      {importModalOpen && pendingOutlineAssets.length > 0 ? (
+        <OutlineImportModal
+          items={pendingOutlineAssets}
+          busy={importingOutline}
+          onImport={(keys) => void handleImportOutlineAssets(keys)}
+          onClose={() => {
+            if (!importingOutline) setImportModalOpen(false);
+          }}
+        />
+      ) : null}
+
       {createOpen ? (
         <CreateAssetModal
           onClose={() => setCreateOpen(false)}
@@ -1233,48 +1272,162 @@ export default function AssetBible() {
   );
 }
 
-function OutlineImportPreview({
+function SelectableOutlineGrid({
   items,
   busy,
   onImport,
   onCreate,
+  onCancel,
 }: {
   items: PendingOutlineAsset[];
   busy: boolean;
-  onImport: () => void;
-  onCreate: () => void;
+  onImport: (keys: string[]) => void;
+  onCreate?: () => void;
+  onCancel?: () => void;
 }) {
-  const characterCount = items.filter((item) => item.type === 'character').length;
-  const sceneCount = items.filter((item) => item.type === 'scene').length;
-  const propCount = items.filter((item) => item.type === 'prop').length;
+  const [selectedKeys, setSelectedKeys] = useState<Set<string>>(
+    () => new Set(items.map((item) => outlineAssetKey(item))),
+  );
+  const previousKeysRef = useRef<Set<string>>(
+    new Set(items.map((item) => outlineAssetKey(item))),
+  );
+
+  // Prune keys that no longer exist and select newly appeared pending items by
+  // default while preserving the user's explicit choices for existing items.
+  useEffect(() => {
+    const currentKeys = items.map((item) => outlineAssetKey(item));
+    const currentSet = new Set(currentKeys);
+    const previous = previousKeysRef.current;
+    setSelectedKeys((prev) => {
+      const next = new Set<string>();
+      for (const key of currentKeys) {
+        if (!previous.has(key) || prev.has(key)) next.add(key);
+      }
+      const unchanged =
+        next.size === prev.size && [...next].every((key) => prev.has(key));
+      return unchanged ? prev : next;
+    });
+    previousKeysRef.current = currentSet;
+  }, [items]);
+
+  const selectedKeyList = items
+    .filter((item) => selectedKeys.has(outlineAssetKey(item)))
+    .map((item) => outlineAssetKey(item));
+  const selectedCount = selectedKeyList.length;
+  const allSelected = items.length > 0 && selectedCount === items.length;
+
+  const keysOfType = (type: AssetType): string[] =>
+    items.filter((item) => item.type === type).map((item) => outlineAssetKey(item));
+  const isTypeFullySelected = (type: AssetType): boolean => {
+    const keys = keysOfType(type);
+    return keys.length > 0 && keys.every((key) => selectedKeys.has(key));
+  };
+  const toggleKey = (key: string): void => {
+    if (busy) return;
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+  const selectAll = (): void => {
+    if (busy) return;
+    setSelectedKeys(new Set(items.map((item) => outlineAssetKey(item))));
+  };
+  const clearAll = (): void => {
+    if (busy) return;
+    setSelectedKeys(new Set());
+  };
+  const toggleType = (type: AssetType): void => {
+    if (busy) return;
+    const keys = keysOfType(type);
+    if (keys.length === 0) return;
+    const fullySelected = keys.every((key) => selectedKeys.has(key));
+    setSelectedKeys((prev) => {
+      const next = new Set(prev);
+      for (const key of keys) {
+        if (fullySelected) next.delete(key);
+        else next.add(key);
+      }
+      return next;
+    });
+  };
+
   return (
-    <section className="panel overflow-hidden">
-      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.07] bg-gradient-to-r from-amber-400/[0.08] via-transparent to-transparent px-4 py-3.5 sm:px-5">
-        <div className="flex items-start gap-2.5">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/35 bg-amber-400/10 text-amber-300">
-            <Sparkles className="h-4.5 w-4.5" />
-          </div>
-          <div>
-            <h3 className="text-sm font-bold text-white">大纲已提取叙事资产，可直接一键建卡</h3>
-            <p className="mt-0.5 text-[11px] leading-4 text-slate-400">
-              共 {items.length} 项：角色 {characterCount} · 场景 {sceneCount} · 道具 {propCount}。导入后写入定妆库，可继续补充设定并生成视觉卡。
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="flex min-h-0 flex-col">
+      <div className="flex flex-wrap items-center gap-1.5 border-b border-white/[0.07] bg-black/20 px-4 py-2.5 sm:px-5">
+        <span className="text-[11px] font-medium text-zinc-400">
+          已选{' '}
+          <span className="font-semibold tabular-nums text-amber-200">{selectedCount}</span> /{' '}
+          <span className="tabular-nums text-zinc-300">{items.length}</span>
+        </span>
+        <button
+          type="button"
+          onClick={selectAll}
+          disabled={busy || allSelected}
+          className="rounded-md border border-white/[0.1] bg-[#161618] px-2 py-0.5 text-[11px] font-medium text-zinc-300 transition hover:border-white/[0.18] hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          全选
+        </button>
+        <button
+          type="button"
+          onClick={clearAll}
+          disabled={busy || selectedCount === 0}
+          className="rounded-md border border-white/[0.1] bg-[#161618] px-2 py-0.5 text-[11px] font-medium text-zinc-300 transition hover:border-white/[0.18] hover:text-white disabled:cursor-not-allowed disabled:opacity-40"
+        >
+          全不选
+        </button>
+        <span className="mx-1 hidden h-3.5 w-px bg-white/10 sm:inline-block" />
+        {ASSET_TYPES.map((meta) => {
+          const count = keysOfType(meta.value).length;
+          if (count === 0) return null;
+          const active = isTypeFullySelected(meta.value);
+          return (
+            <button
+              key={meta.value}
+              type="button"
+              aria-pressed={active}
+              onClick={() => toggleType(meta.value)}
+              disabled={busy}
+              title={active ? `取消选择全部${meta.label}` : `选择全部${meta.label}`}
+              className={cn(
+                'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold transition disabled:opacity-50',
+                active
+                  ? 'border-[#D99B38]/60 bg-[#D99B38]/15 text-[#E7B55A]'
+                  : 'border-white/[0.1] bg-[#161618] text-zinc-400 hover:border-white/[0.18] hover:text-zinc-200',
+              )}
+            >
+              {meta.label} ({count})
+            </button>
+          );
+        })}
+        <div className="ml-auto flex flex-wrap items-center gap-1.5">
+          {onCreate ? (
+            <button
+              type="button"
+              onClick={onCreate}
+              disabled={busy}
+              className="btn btn-secondary btn-sm"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              手动新建资产
+            </button>
+          ) : null}
+          {onCancel ? (
+            <button
+              type="button"
+              onClick={onCancel}
+              disabled={busy}
+              className="btn btn-secondary btn-sm"
+            >
+              取消
+            </button>
+          ) : null}
           <button
             type="button"
-            onClick={onCreate}
-            disabled={busy}
-            className="btn btn-secondary btn-sm"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            手动新建资产
-          </button>
-          <button
-            type="button"
-            onClick={onImport}
-            disabled={busy}
+            onClick={() => onImport(selectedKeyList)}
+            disabled={busy || selectedCount === 0}
             className="btn btn-primary btn-sm"
           >
             {busy ? (
@@ -1282,22 +1435,44 @@ function OutlineImportPreview({
             ) : (
               <Upload className="h-3.5 w-3.5" />
             )}
-            {busy ? '正在导入…' : `一键导入全部 (${items.length})`}
+            {`导入所选 (${selectedCount})`}
           </button>
         </div>
       </div>
       <div className="grid grid-cols-2 gap-3 p-4 sm:grid-cols-3 lg:grid-cols-4">
         {items.map((item) => {
+          const key = outlineAssetKey(item);
+          const selected = selectedKeys.has(key);
           const style = TYPE_STYLE[item.type];
           const Icon = style.icon;
           const isKeyProp = item.tags.includes('叙事关键道具');
           const detail = [item.role, item.note].filter(Boolean).join(' · ') || item.summary;
           return (
-            <div
-              key={`${item.type}:${item.name.toLowerCase()}`}
-              className="rounded-xl border border-white/[0.07] bg-[#161618] p-3 transition hover:border-amber-400/35"
+            <button
+              key={key}
+              type="button"
+              aria-pressed={selected}
+              disabled={busy}
+              onClick={() => toggleKey(key)}
+              className={cn(
+                'group relative rounded-xl border p-3 text-left transition disabled:cursor-default',
+                selected
+                  ? 'border-[#D99B38]/60 bg-[#D99B38]/[0.07] hover:border-[#D99B38]/80'
+                  : 'border-white/[0.07] bg-[#161618] opacity-65 hover:border-white/[0.16] hover:opacity-85',
+              )}
             >
-              <div className="flex items-center justify-between gap-2">
+              <span
+                aria-hidden="true"
+                className={cn(
+                  'absolute right-2 top-2 flex h-4 w-4 items-center justify-center rounded-[5px] border transition',
+                  selected
+                    ? 'border-[#D99B38]/60 bg-[#D99B38] text-[#1B1204]'
+                    : 'border-white/25 bg-black/30 text-transparent',
+                )}
+              >
+                <Check className="h-3 w-3" strokeWidth={3} />
+              </span>
+              <div className="flex items-center justify-between gap-2 pr-6">
                 <span
                   className={cn(
                     'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold',
@@ -1317,11 +1492,128 @@ function OutlineImportPreview({
               <p className="mt-1 line-clamp-2 min-h-[32px] text-[11px] leading-4 text-slate-400">
                 {detail || '大纲已列出，等待补充设定…'}
               </p>
-            </div>
+            </button>
           );
         })}
       </div>
+    </div>
+  );
+}
+
+function OutlineImportPreview({
+  items,
+  busy,
+  onImport,
+  onCreate,
+}: {
+  items: PendingOutlineAsset[];
+  busy: boolean;
+  onImport: (keys: string[]) => void;
+  onCreate: () => void;
+}) {
+  const characterCount = items.filter((item) => item.type === 'character').length;
+  const sceneCount = items.filter((item) => item.type === 'scene').length;
+  const propCount = items.filter((item) => item.type === 'prop').length;
+  return (
+    <section className="panel overflow-hidden">
+      <div className="flex flex-wrap items-start justify-between gap-3 border-b border-white/[0.07] bg-gradient-to-r from-amber-400/[0.08] via-transparent to-transparent px-4 py-3.5 sm:px-5">
+        <div className="flex items-start gap-2.5">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-amber-400/35 bg-amber-400/10 text-amber-300">
+            <Sparkles className="h-4.5 w-4.5" />
+          </div>
+          <div>
+            <h3 className="text-sm font-bold text-white">大纲已提取叙事资产，可勾选后建卡</h3>
+            <p className="mt-0.5 text-[11px] leading-4 text-slate-400">
+              共 {items.length} 项：角色 {characterCount} · 场景 {sceneCount} · 道具 {propCount}。默认全选，可逐项或按类型勾选；导入后写入定妆库，可继续补充设定并生成视觉卡。
+            </p>
+          </div>
+        </div>
+      </div>
+      <SelectableOutlineGrid
+        items={items}
+        busy={busy}
+        onImport={onImport}
+        onCreate={onCreate}
+      />
     </section>
+  );
+}
+
+function OutlineImportModal({
+  items,
+  busy,
+  onImport,
+  onClose,
+}: {
+  items: PendingOutlineAsset[];
+  busy: boolean;
+  onImport: (keys: string[]) => void;
+  onClose: () => void;
+}) {
+  const characterCount = items.filter((item) => item.type === 'character').length;
+  const sceneCount = items.filter((item) => item.type === 'scene').length;
+  const propCount = items.filter((item) => item.type === 'prop').length;
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !busy) onClose();
+    };
+    document.addEventListener('keydown', onKey);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.removeEventListener('keydown', onKey);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [busy, onClose]);
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget && !busy) onClose();
+      }}
+    >
+      <div
+        className="modal-card max-w-5xl"
+        role="dialog"
+        aria-modal="true"
+        aria-label="选择导入大纲资产"
+      >
+        <header className="flex shrink-0 items-start justify-between gap-3 border-b border-studio-border/80 px-5 py-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-400/40 bg-amber-400/10 text-amber-300">
+              <Sparkles className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <div className="eyebrow">Outline Assets · 选择性导入</div>
+              <h2 className="truncate text-base font-bold text-white">选择导入大纲资产</h2>
+              <p className="mt-0.5 text-[11px] text-slate-400">
+                共 {items.length} 项：角色 {characterCount} · 场景 {sceneCount} · 道具{' '}
+                {propCount}。只导入勾选的资产，已存在资产不会被覆盖。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={onClose}
+            className="rounded-lg border border-studio-border bg-studio-panel/70 p-1.5 text-slate-400 hover:text-white disabled:opacity-40"
+            aria-label="关闭选择导入弹窗"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </header>
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          <SelectableOutlineGrid
+            items={items}
+            busy={busy}
+            onImport={onImport}
+            onCancel={onClose}
+          />
+        </div>
+      </div>
+    </div>
   );
 }
 

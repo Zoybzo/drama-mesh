@@ -11,6 +11,7 @@ import type {
   GenerateAssetViewInput,
   GenerateEpisodeScriptInput,
   GenerateOutlineInput,
+  ImportOutlineAssetsInput,
   OutlineChatHistoryResponse,
   OutlineChatRequestInput,
   OutlineChatSeedResponse,
@@ -88,6 +89,7 @@ export type {
   GenerateAssetViewInput,
   GenerateEpisodeScriptInput,
   GenerateOutlineInput,
+  ImportOutlineAssetsInput,
   OutlineChatHistoryResponse,
   OutlineChatMessage,
   OutlineChatRequestInput,
@@ -225,10 +227,15 @@ export const preprodApi = {
   },
 
   /** Idempotently imports narrative assets from the saved story outline. */
-  importAssetsFromOutline(projectId: string): Promise<ImportOutlineAssetsResponse> {
+  importAssetsFromOutline(
+    projectId: string,
+    input?: ImportOutlineAssetsInput,
+  ): Promise<ImportOutlineAssetsResponse> {
     return request<ImportOutlineAssetsResponse>(
       `/api/projects/${enc(projectId)}/assets/import-from-outline`,
-      { method: 'POST' },
+      input?.keys !== undefined
+        ? { method: 'POST', body: { keys: input.keys } }
+        : { method: 'POST' },
     );
   },
 
