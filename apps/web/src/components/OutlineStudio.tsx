@@ -14,6 +14,7 @@ import {
   Loader2,
   MessageSquareText,
   Package,
+  Palette,
   PanelRightClose,
   PanelRightOpen,
   Pencil,
@@ -26,11 +27,14 @@ import {
   Wand2,
   X,
 } from 'lucide-react';
-import type {
-  ActionCardSubmission,
-  AssetType,
-  OutlineChatMessage,
-  ProjectOutline,
+import {
+  ASPECT_RATIOS,
+  VISUAL_STYLES,
+  type ActionCardSubmission,
+  type AspectRatio,
+  type AssetType,
+  type OutlineChatMessage,
+  type ProjectOutline,
 } from '@drama-mesh/shared';
 import {
   generateEpisodeScript,
@@ -146,6 +150,14 @@ export default function OutlineStudio() {
   const [targetEpisodes, setTargetEpisodes] = useState(project?.outline?.targetEpisodeCount ?? 10);
   const [genre, setGenre] = useState(project?.genre ?? '');
   const [visualStyle, setVisualStyle] = useState(project?.visualStyle ?? '');
+  const [visualPanelOpen, setVisualPanelOpen] = useState(false);
+  const [visualStyleDraft, setVisualStyleDraft] = useState(project?.visualStyle ?? '');
+  const [aspectRatioDraft, setAspectRatioDraft] = useState<AspectRatio>(
+    project?.aspectRatio ?? ASPECT_RATIOS[0]!.value,
+  );
+  const [genreDraft, setGenreDraft] = useState(project?.genre ?? '');
+  const [visualSettingsSaving, setVisualSettingsSaving] = useState(false);
+  const [visualSettingsError, setVisualSettingsError] = useState('');
   const [engine, setEngine] = useState('');
   const [generating, setGenerating] = useState(false);
   const [fallbackWarning, setFallbackWarning] = useState('');
@@ -256,6 +268,12 @@ export default function OutlineStudio() {
     setActionError('');
     setEpisodeBusy(null);
     setGenerating(false);
+    setVisualPanelOpen(false);
+    setVisualStyleDraft(project?.visualStyle ?? '');
+    setAspectRatioDraft(project?.aspectRatio ?? ASPECT_RATIOS[0]!.value);
+    setGenreDraft(project?.genre ?? '');
+    setVisualSettingsSaving(false);
+    setVisualSettingsError('');
     setEditingCore(false);
     setCoreDraft(EMPTY_CORE_DRAFT);
     setCoreSaving(false);
@@ -545,6 +563,83 @@ export default function OutlineStudio() {
       setEpisodeError(messageOf(err, '保存失败，请稍后重试'));
     } finally {
       setEpisodeSaving(false);
+    }
+  };
+
+  const openVisualSettings = () => {
+    if (!project) return;
+    setVisualStyleDraft(project.visualStyle ?? '');
+    setAspectRatioDraft(project.aspectRatio ?? ASPECT_RATIOS[0]!.value);
+    setGenreDraft(project.genre ?? '');
+    setVisualSettingsError('');
+    setVisualPanelOpen(true);
+  };
+
+  const cancelVisualSettings = () => {
+    if (visualSettingsSaving) return;
+    setVisualPanelOpen(false);
+    setVisualSettingsError('');
+  };
+
+  const toggleVisualSettings = () => {
+    if (visualPanelOpen) {
+      cancelVisualSettings();
+      return;
+    }
+    openVisualSettings();
+  };
+
+  const handleSaveVisualSettings = async () => {
+    if (!project || visualSettingsSaving) return;
+    const targetProjectId = project.id;
+    const nextVisualStyle = visualStyleDraft.trim();
+    const nextAspectRatio = aspectRatioDraft;
+    const nextGenre = genreDraft.trim();
+    const currentVisualStyle = (project.visualStyle ?? '').trim();
+    const currentAspectRatio = project.aspectRatio ?? ASPECT_RATIOS[0]!.value;
+    const currentGenre = (project.genre ?? '').trim();
+    if (
+      nextVisualStyle === currentVisualStyle &&
+      nextAspectRatio === currentAspectRatio &&
+      nextGenre === currentGenre
+    ) {
+      setVisualSettingsError('设定尚未改动，请先调整美术风格、画幅或题材后再保存。');
+      return;
+    }
+    setVisualSettingsSaving(true);
+    setVisualSettingsError('');
+    try {
+      const updated = await useStudioStore.getState().updateProject(targetProjectId, {
+        visualStyle: nextVisualStyle,
+        aspectRatio: nextAspectRatio,
+        genre: nextGenre,
+      });
+      if (!updated) {
+        if (projectIdRef.current === targetProjectId) {
+          setVisualSettingsError('保存失败，视觉设定未写入项目，请稍后重试。');
+        }
+        return;
+      }
+      if (projectIdRef.current !== targetProjectId) return;
+      const savedVisualStyle = updated.visualStyle ?? nextVisualStyle;
+      const savedAspectRatio = updated.aspectRatio ?? nextAspectRatio;
+      const savedGenre = updated.genre ?? nextGenre;
+      setVisualStyle(savedVisualStyle);
+      setGenre(savedGenre);
+      setVisualStyleDraft(savedVisualStyle);
+      setAspectRatioDraft(savedAspectRatio);
+      setGenreDraft(savedGenre);
+      setVisualPanelOpen(false);
+      pushToast({
+        tone: 'success',
+        title: '已更新项目视觉设定',
+        message: '后续定妆生图、首尾帧与分镜提示词会自动采用新风格',
+      });
+    } catch (err) {
+      if (projectIdRef.current !== targetProjectId) return;
+      setVisualSettingsError(messageOf(err, '保存视觉设定失败，请稍后重试'));
+    } finally {
+      if (projectIdRef.current === targetProjectId) setVisualSettingsSaving(false);
     }
   };
 
@@ -962,6 +1057,258 @@ export default function OutlineStudio() {
     );
   };
 
+  const renderVisualSettings = () => {
+    const currentVisualStyle = (project?.visualStyle ?? '').trim();
+    const currentStylePreset =
+      VISUAL_STYLES.find((style) => style.value === currentVisualStyle) ?? null;
+    const styleSummary = currentVisualStyle
+      ? (currentStylePreset?.label ?? currentVisualStyle)
+      : '';
+    const currentAspectRatio = project?.aspectRatio ?? ASPECT_RATIOS[0]!.value;
+    const currentAspectOption =
+      ASPECT_RATIOS.find((option) => option.value === currentAspectRatio) ?? null;
+    const currentAspectShort = currentAspectOption
+      ? currentAspectOption.label.replace(currentAspectOption.value, '').trim()
+      : '';
+    const currentGenre = (project?.genre ?? '').trim();
+    const selectedStylePreset =
+      VISUAL_STYLES.find((style) => style.value === visualStyleDraft.trim()) ?? null;
+
+    return (
+      <section
+        id="outline-section-visual"
+        aria-label="项目美术与规格"
+        className="rounded-xl border border-[#D99B38]/20 bg-[#161618] px-4 py-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+            <h3 className="flex shrink-0 items-center gap-2 text-[12px] font-medium text-[#EAEAE6]">
+              <Palette className="h-3.5 w-3.5 text-[#D99B38]" />
+              项目美术与规格
+            </h3>
+            <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
+              <span className="inline-flex min-w-0 items-center gap-1.5">
+                <span className="shrink-0 text-[10px] text-[#6E6E76]">美术风格</span>
+                {styleSummary ? (
+                  <span
+                    className="inline-flex min-w-0 max-w-[240px] items-center rounded-full border border-[#D99B38]/25 bg-[#D99B38]/10 px-2 py-0.5 text-[10px] font-medium text-[#D99B38]"
+                    title={styleSummary}
+                  >
+                    <span className="truncate">{styleSummary}</span>
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/50 bg-amber-400/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                    <AlertTriangle className="h-3 w-3 shrink-0" />
+                    未设美术风格
+                  </span>
+                )}
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="text-[10px] text-[#6E6E76]">画幅</span>
+                <span
+                  className="rounded-full border border-white/[0.08] bg-[#111113] px-2 py-0.5 font-mono text-[10px] tabular-nums text-[#EAEAE6]"
+                  title={currentAspectOption?.label ?? currentAspectRatio}
+                >
+                  {currentAspectRatio}
+                </span>
+                {currentAspectShort ? (
+                  <span className="text-[10px] text-[#8A8A92]">{currentAspectShort}</span>
+                ) : null}
+              </span>
+              {currentGenre ? (
+                <span className="inline-flex min-w-0 items-center gap-1.5">
+                  <span className="shrink-0 text-[10px] text-[#6E6E76]">题材</span>
+                  <span
+                    className="max-w-[220px] truncate text-[11px] text-[#EAEAE6]"
+                    title={currentGenre}
+                  >
+                    {currentGenre}
+                  </span>
+                </span>
+              ) : null}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={toggleVisualSettings}
+            disabled={!project || visualSettingsSaving}
+            aria-expanded={visualPanelOpen}
+            aria-controls="outline-visual-settings-panel"
+            className={editButtonClass}
+            title={visualPanelOpen ? '收起美术与规格设定' : '编辑项目美术与规格'}
+          >
+            {visualPanelOpen ? <X className="h-3 w-3" /> : <Pencil className="h-3 w-3" />}
+            {visualPanelOpen ? '收起' : '编辑'}
+          </button>
+        </div>
+
+        {visualPanelOpen ? (
+          <div
+            id="outline-visual-settings-panel"
+            className="mt-3 space-y-3 border-t border-white/[0.06] pt-3"
+          >
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-[10px] font-medium tracking-wide text-[#D99B38]">
+                  美术风格 VISUAL STYLE
+                </span>
+                <span className="text-[10px] text-[#6E6E76]">
+                  {selectedStylePreset
+                    ? `已选预设：${selectedStylePreset.label}`
+                    : visualStyleDraft.trim()
+                      ? '自定义风格'
+                      : '尚未填写风格'}
+                </span>
+              </div>
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="美术风格预设">
+                {VISUAL_STYLES.map((style) => {
+                  const selected = visualStyleDraft.trim() === style.value;
+                  return (
+                    <button
+                      key={style.value}
+                      type="button"
+                      aria-pressed={selected}
+                      disabled={visualSettingsSaving}
+                      title={style.description}
+                      onClick={() => {
+                        setVisualStyleDraft(style.value);
+                        if (visualSettingsError) setVisualSettingsError('');
+                      }}
+                      className={cn(
+                        'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50',
+                        selected
+                          ? 'border-[#D99B38] bg-[#D99B38]/15 text-[#D99B38]'
+                          : 'border-white/[0.07] bg-[#111113] text-[#A1A1AA] hover:border-[#D99B38]/40 hover:text-[#EAEAE6]',
+                      )}
+                    >
+                      {style.label}
+                      {selected ? <Check className="h-3 w-3 shrink-0" /> : null}
+                    </button>
+                  );
+                })}
+              </div>
+              {selectedStylePreset ? (
+                <p className="text-[10px] leading-4 text-[#6E6E76]">
+                  {selectedStylePreset.description}
+                </p>
+              ) : null}
+              <label className="block">
+                <span className="mb-1 block text-[10px] text-[#6E6E76]">
+                  自定义风格（可保留预设值或填写任意风格描述）
+                </span>
+                <input
+                  type="text"
+                  value={visualStyleDraft}
+                  onChange={(event) => {
+                    setVisualStyleDraft(event.target.value);
+                    if (visualSettingsError) setVisualSettingsError('');
+                  }}
+                  disabled={visualSettingsSaving}
+                  placeholder="例：王家卫胶片霓虹"
+                  className={inputClass}
+                />
+              </label>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-[auto_minmax(0,1fr)] md:items-end">
+              <div>
+                <span className="mb-1 block text-[10px] font-medium tracking-wide text-[#6E6E76]">
+                  成片画幅 ASPECT RATIO
+                </span>
+                <div
+                  role="group"
+                  aria-label="成片画幅"
+                  className="inline-flex w-full rounded-lg border border-white/[0.07] bg-[#161618] p-0.5 md:w-auto"
+                >
+                  {ASPECT_RATIOS.map((option) => {
+                    const selected = aspectRatioDraft === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        aria-pressed={selected}
+                        disabled={visualSettingsSaving}
+                        title={option.label}
+                        onClick={() => {
+                          setAspectRatioDraft(option.value);
+                          if (visualSettingsError) setVisualSettingsError('');
+                        }}
+                        className={cn(
+                          'inline-flex flex-1 items-center justify-center gap-1 rounded-[6px] px-2.5 py-1.5 text-[11px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50 md:flex-none',
+                          selected
+                            ? 'bg-[#D99B38]/15 text-[#D99B38] shadow-[inset_0_0_0_1px_rgba(217,155,56,0.45)]'
+                            : 'text-[#A1A1AA] hover:text-[#EAEAE6]',
+                        )}
+                      >
+                        <span className="font-mono tabular-nums">{option.value}</span>
+                        <span className="hidden text-[10px] opacity-75 sm:inline">
+                          {option.label.replace(option.value, '').trim()}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <label className="block min-w-0">
+                <span className="mb-1 block text-[10px] font-medium tracking-wide text-[#6E6E76]">
+                  题材标签 GENRE
+                </span>
+                <input
+                  type="text"
+                  value={genreDraft}
+                  onChange={(event) => {
+                    setGenreDraft(event.target.value);
+                    if (visualSettingsError) setVisualSettingsError('');
+                  }}
+                  disabled={visualSettingsSaving}
+                  placeholder="例：赛博悬疑 · 都市情感"
+                  className={inputClass}
+                />
+              </label>
+            </div>
+
+            {visualSettingsError ? (
+              <div className={inlineErrorClass} role="alert">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                {visualSettingsError}
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[10px] leading-4 text-[#6E6E76]">
+                保存后，后续定妆生图、首尾帧与分镜提示词会自动采用新风格。
+              </span>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={cancelVisualSettings}
+                  disabled={visualSettingsSaving}
+                  className={cancelButtonClass}
+                >
+                  <X className="h-3 w-3" />
+                  取消
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleSaveVisualSettings()}
+                  disabled={visualSettingsSaving || !project}
+                  className={saveButtonClass}
+                >
+                  {visualSettingsSaving ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Check className="h-3 w-3" />
+                  )}
+                  {visualSettingsSaving ? '保存中…' : '保存设定'}
+                </button>
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </section>
+    );
+  };
+
   return (
     <div className="relative flex h-full min-h-0 flex-col overflow-hidden bg-[#111113]">
       <StageHeader
@@ -1086,8 +1433,12 @@ export default function OutlineStudio() {
               </button>
             </div>
           )}
+          <div className="flex min-h-full flex-col">
+            <div className="mx-auto w-full max-w-[1120px] px-4 pt-4 sm:px-6">
+              {renderVisualSettings()}
+            </div>
           {!outline ? (
-            <div className="flex h-full min-h-[420px] flex-col items-center justify-center px-6 py-12 text-center">
+            <div className="flex flex-1 flex-col items-center justify-center px-6 py-12 text-center">
               <div className="flex h-12 w-12 items-center justify-center rounded-xl border border-white/[0.08] bg-[#161618] text-[#D99B38]">
                 <BookOpenText className="h-5 w-5" />
               </div>
@@ -1108,7 +1459,7 @@ export default function OutlineStudio() {
               </button>
             </div>
           ) : (
-            <div className="mx-auto max-w-[1120px] space-y-4 px-4 py-4 sm:px-6">
+            <div className="mx-auto w-full max-w-[1120px] space-y-4 px-4 py-4 sm:px-6">
               {actionError ? (
                 <div className={inlineErrorClass}>
                   <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
@@ -1828,6 +2179,7 @@ export default function OutlineStudio() {
               </section>
             </div>
           )}
+          </div>
         </section>
 
         {/* Right: persistent AI copilot */}
