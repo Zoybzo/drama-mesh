@@ -516,6 +516,11 @@ export const generateAssetImageSchema = z.object({
   sheetStyle: assetSheetStyleSchema.optional(),
 });
 
+export const importOutlineAssetsSchema = z.object({
+  keys: z.array(z.string().trim().min(1)).optional(),
+});
+export type ImportOutlineAssetsInput = z.infer<typeof importOutlineAssetsSchema>;
+
 export const generateAssetViewSchema = z.object({
   kind: referenceViewKindSchema,
   label: optionalText.optional(),
