@@ -258,6 +258,11 @@ export default function SettingsModal() {
     ).length;
   }, [draft]);
 
+  const disabledCapabilityCount = useMemo(
+    () => PROVIDER_KINDS.filter((kind) => !draft[kind].enabled).length,
+    [draft],
+  );
+
   const agentOverrideCount = useMemo(
     () =>
       AGENT_ROLES.filter((role) =>
@@ -673,6 +678,17 @@ export default function SettingsModal() {
                   </span>
                 </div>
 
+                {mode === 'local_studio' || disabledCapabilityCount > 0 ? (
+                  <div className="mb-2 flex items-start gap-1.5 rounded-[6px] border border-studio-border-soft bg-studio-bg px-2.5 py-2 text-[10px] leading-4 text-studio-text-secondary">
+                    <ShieldCheck className="mt-0.5 h-3 w-3 shrink-0 text-studio-text-muted" />
+                    <span>
+                      {mode === 'local_studio'
+                        ? '离线模式下不会调用外部 API（测试连接已停用）。可先配置端点，切换到「在线模型（API）」并开启对应开关后测试连通性并生效。'
+                        : `在线模型模式下仅已开启开关且填好 Base URL 的能力会调用外部 API；还有 ${disabledCapabilityCount} 项开关未开启，可先测试连通性，再打开对应开关使其生效。`}
+                    </span>
+                  </div>
+                ) : null}
+
                 {providersLoading && !providers ? (
                   <div className="space-y-2">
                     {[0, 1, 2, 3].map((index) => (
@@ -1031,6 +1047,13 @@ export default function SettingsModal() {
                                   </span>
                                 )}
                               </div>
+                              {disabled || !item.enabled ? (
+                                <p className="text-[10px] leading-4 text-studio-text-muted">
+                                  {disabled
+                                    ? '离线预演下不会调用外部 API：切换至「在线模型（API）」并开启该能力开关后，测试连接与配置才会生效。'
+                                    : '该能力开关尚未开启：可先测试连通性，打开开关并保存后才会调用外部 API。'}
+                                </p>
+                              ) : null}
                               {test.status === 'done' && !test.ok ? (
                                 <div
                                   role="alert"

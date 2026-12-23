@@ -184,6 +184,8 @@ export default function OutlineStudio() {
   const [latestUndoMessageId, setLatestUndoMessageId] = useState<string | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
+  const sourceInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingSourceFocusRef = useRef(false);
   const chatRequestSeqRef = useRef(0);
   const tabTouchedRef = useRef(false);
   const optimisticSeqRef = useRef(0);
@@ -298,6 +300,17 @@ export default function OutlineStudio() {
     if (copilotTab !== 'chat' || !copilotOpen) return;
     chatEndRef.current?.scrollIntoView({ block: 'end' });
   }, [chatMessages, chatLoading, chatSending, copilotTab, copilotOpen]);
+
+  // Focus the inspiration textarea once the generate panel is rendered and visible.
+  useEffect(() => {
+    if (!pendingSourceFocusRef.current || !copilotOpen || copilotTab !== 'generate') return;
+    pendingSourceFocusRef.current = false;
+    const frame = window.requestAnimationFrame(() => {
+      sourceInputRef.current?.focus();
+      sourceInputRef.current?.scrollIntoView({ block: 'nearest' });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [copilotOpen, copilotTab]);
 
   const busy = generating || episodeBusy !== null;
 
@@ -594,9 +607,16 @@ export default function OutlineStudio() {
   };
 
   const openGenerateTab = () => {
+    const panelAlreadyReady = copilotOpen && copilotTab === 'generate';
     selectCopilotTab('generate');
     setCopilotOpen(true);
     setDirectoryOpen(false);
+    if (panelAlreadyReady) {
+      sourceInputRef.current?.focus();
+      sourceInputRef.current?.scrollIntoView({ block: 'nearest' });
+    } else {
+      pendingSourceFocusRef.current = true;
+    }
   };
 
   const handleSendOutlineChat = async (
@@ -979,10 +999,10 @@ export default function OutlineStudio() {
               type="button"
               onClick={openQualityGate}
               className="inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-white/[0.07] bg-[#1C1C1F] px-2.5 text-[11px] font-medium text-[#A1A1AA] transition hover:border-white/[0.12] hover:bg-[#242428] hover:text-[#EAEAE6]"
-              title="打开 15 道质量门并定位到「大纲」阶段"
+              title="打开大纲质检（15 道质量门）并定位到「大纲」阶段"
             >
               <ShieldCheck className="h-3.5 w-3.5" />
-              质量门
+              大纲质检
             </button>
             <button
               type="button"
@@ -1082,7 +1102,9 @@ export default function OutlineStudio() {
                 className="mt-4 inline-flex h-8 items-center gap-1.5 rounded-[7px] border border-[#D99B38]/30 bg-[#D99B38]/10 px-3 text-[11px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15"
               >
                 <Sparkles className="h-3.5 w-3.5" />
-                打开 AI 副驾开始生成
+                {copilotOpen && copilotTab === 'generate'
+                  ? '聚焦到灵感输入框'
+                  : '打开 AI 副驾开始生成'}
               </button>
             </div>
           ) : (
@@ -2085,6 +2107,7 @@ export default function OutlineStudio() {
                       一句话灵感 / 小说原文 / 剧本片段
                     </div>
                     <textarea
+                      ref={sourceInputRef}
                       value={sourceText}
                       onChange={(event) => {
                         setSourceText(event.target.value);
@@ -2092,6 +2115,7 @@ export default function OutlineStudio() {
                       }}
                       rows={10}
                       disabled={generating}
+                      aria-label="一句话灵感或小说原文输入框"
                       placeholder={
                         '例：被家族抛弃的私生女重回豪门宴会，当众撕开继母伪善面具；或直接粘贴整章小说原文…\n\nAI 会提炼核心冲突、人物动机、每集爽点钩子与结尾卡点。'
                       }
