@@ -56,6 +56,7 @@ import {
   shotStatusLabel,
 } from '../lib/ui';
 import { STATUS_UI } from '../lib/ui';
+import { ConfirmDialog } from './ConfirmDialog';
 import FrameAnnotator from './FrameAnnotator';
 
 interface ShotInspectorProps {
@@ -209,6 +210,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
       extractingFrame,
   );
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [formError, setFormError] = useState('');
   const uploadInputRef = useRef<HTMLInputElement | null>(null);
   const videoInputRef = useRef<HTMLInputElement | null>(null);
@@ -253,7 +255,8 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !isBusy) {
-        if (dirtyRef.current && !window.confirm('镜头有未保存的修改，确定关闭并放弃修改吗？')) {
+        if (dirtyRef.current) {
+          setConfirmDiscard(true);
           return;
         }
         onClose();
@@ -309,7 +312,10 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
 
   const requestClose = () => {
     if (isBusy) return;
-    if (dirty && !window.confirm('镜头有未保存的修改，确定关闭并放弃修改吗？')) return;
+    if (dirty) {
+      setConfirmDiscard(true);
+      return;
+    }
     onClose();
   };
 
@@ -736,6 +742,7 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
   };
 
   return (
+    <>
     <div
       className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[3px]"
       onMouseDown={(event) => {
@@ -1855,6 +1862,20 @@ function ShotInspectorBody({ shot, onClose }: { shot: Shot; onClose: () => void 
         </footer>
       </aside>
     </div>
+    <ConfirmDialog
+      open={confirmDiscard}
+      title="放弃未保存的修改？"
+      description="镜头有未保存的修改，关闭后这些修改将被丢弃且无法恢复。"
+      confirmLabel="确认放弃"
+      cancelLabel="继续编辑"
+      tone="danger"
+      onConfirm={() => {
+        setConfirmDiscard(false);
+        onClose();
+      }}
+      onCancel={() => setConfirmDiscard(false)}
+    />
+    </>
   );
 }
 
