@@ -39,6 +39,7 @@ import type {
 } from '@drama-mesh/shared';
 import { generateEpisodeScript } from '../lib/api-preprod';
 import { useStudioStore } from '../store/useStudioStore';
+import { ConfirmDialog } from './ConfirmDialog';
 import { StageCopilotPanel } from './StageCopilotPanel';
 import { StageHeader } from './StageHeader';
 import StagingCanvasModal from './StagingCanvasModal';
@@ -53,6 +54,34 @@ import {
 } from '../lib/ui';
 
 const SCRIPT_COPILOT_OPEN_KEY = 'dramamesh.script_copilot_open';
+
+type PendingConfirm = {
+  title: string;
+  description: string;
+  onConfirm: () => void;
+};
+
+function ConfirmDialogFromState({
+  pendingConfirm,
+  onClose,
+}: {
+  pendingConfirm: PendingConfirm | null;
+  onClose: () => void;
+}) {
+  return (
+    <ConfirmDialog
+      open={pendingConfirm !== null}
+      title={pendingConfirm?.title ?? ''}
+      description={pendingConfirm?.description ?? ''}
+      onCancel={onClose}
+      onConfirm={() => {
+        const action = pendingConfirm?.onConfirm;
+        onClose();
+        action?.();
+      }}
+    />
+  );
+}
 
 const SAMPLE_SCRIPT = `第1集 雨夜回响
 
@@ -132,6 +161,7 @@ export default function ScriptStudio() {
   const [stagingSceneId, setStagingSceneId] = useState<string | null>(null);
   const [creatingScene, setCreatingScene] = useState(false);
   const [editorDirty, setEditorDirty] = useState(false);
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
   const [outlineBusy, setOutlineBusy] = useState<Record<number, boolean>>({});
   const [outlineBusyMode, setOutlineBusyMode] = useState<
     Record<number, 'script' | 'breakdown' | null>
@@ -257,45 +287,61 @@ export default function ScriptStudio() {
 
   const handleSelectEpisode = (episodeId: string) => {
     if (episodeId === activeEpisode?.id) return;
-    if (editingSceneId) {
-      if (
-        editorDirty &&
-        !window.confirm('当前场次有未保存的修改，切换分集将放弃这些修改，确定继续吗？')
-      ) {
-        return;
+    const proceed = () => {
+      if (editingSceneId) {
+        releaseLock('scene', editingSceneId);
+        clearActiveEntity('scene', editingSceneId);
+        setEditingSceneId(null);
+        setEditorDirty(false);
       }
-      releaseLock('scene', editingSceneId);
-      clearActiveEntity('scene', editingSceneId);
-      setEditingSceneId(null);
-      setEditorDirty(false);
-    }
-    setActiveEpisodeId(episodeId);
-  };
-
-  const handleStartEdit = (scene: ScriptScene) => {
-    if (editingSceneId && editingSceneId !== scene.id) {
-      if (
-        editorDirty &&
-        !window.confirm('当前场次有未保存的修改，切换场次将放弃这些修改，确定继续吗？')
-      ) {
-        return;
-      }
-      releaseLock('scene', editingSceneId);
-      clearActiveEntity('scene', editingSceneId);
-      setEditorDirty(false);
-    }
-    const otherLock = otherLockForScene(scene.id);
-    if (otherLock) {
-      pushToast({
-        tone: 'warning',
-        title: '场次已被锁定',
-        message: `${formatMemberTag(otherLock.holderRole, otherLock.holderName)} 正在编辑此场次`,
+      setActiveEpisodeId(episodeId);
+    };
+    if (editingSceneId && editorDirty) {
+      setPendingConfirm({
+        title: '放弃未保存的修改？',
+        description: '当前场次有未保存的修改，切换分集将放弃这些修改，确定继续吗？',
+        onConfirm: proceed,
       });
       return;
     }
-    acquireLock('scene', scene.id);
-    setEditingSceneId(scene.id);
-    setActiveEntity('scene', scene.id);
+    proceed();
+  };
+
+  const handleStartEdit = (scene: ScriptScene) => {
+    const enterEdit = () => {
+      const otherLock = otherLockForScene(scene.id);
+      if (otherLock) {
+        pushToast({
+          tone: 'warning',
+          title: '场次已被锁定',
+          message: `${formatMemberTag(otherLock.holderRole, otherLock.holderName)} 正在编辑此场次`,
+        });
+        return;
+      }
+      acquireLock('scene', scene.id);
+      setEditingSceneId(scene.id);
+      setActiveEntity('scene', scene.id);
+    };
+
+    if (editingSceneId && editingSceneId !== scene.id) {
+      const proceed = () => {
+        releaseLock('scene', editingSceneId);
+        clearActiveEntity('scene', editingSceneId);
+        setEditorDirty(false);
+        enterEdit();
+      };
+      if (editorDirty) {
+        setPendingConfirm({
+          title: '放弃未保存的修改？',
+          description: '当前场次有未保存的修改，切换场次将放弃这些修改，确定继续吗？',
+          onConfirm: proceed,
+        });
+        return;
+      }
+      proceed();
+      return;
+    }
+    enterEdit();
   };
 
   // External locate requests (e.g. Quality Gate drawer) select a scene via the
@@ -675,7 +721,7 @@ export default function ScriptStudio() {
                   type="button"
                   onClick={() => setActiveStage('outline')}
                   className="inline-flex items-center gap-1 rounded border border-[#D99B38]/25 bg-[#D99B38]/10 px-1.5 py-0.5 text-[10px] font-medium text-[#D99B38] transition hover:bg-[#D99B38]/15"
-                  title="打开故事大纲五件套"
+                  title="打开故事大纲"
                 >
                   <BookOpenText className="h-3 w-3" />
                   大纲 · {projectOutline.episodes.length} 集
@@ -704,10 +750,10 @@ export default function ScriptStudio() {
                 type="button"
                 onClick={() => setActiveStage('outline')}
                 className="inline-flex h-7 items-center gap-1 rounded-md border border-white/[0.07] bg-[#1C1C1F] px-2 text-[11px] text-[#A1A1AA] transition hover:border-white/[0.12] hover:text-[#EAEAE6]"
-                title="打开故事大纲五件套"
+                title="打开故事大纲"
               >
                 <BookOpenText className="h-3.5 w-3.5" />
-                大纲五件套
+                故事大纲
               </button>
               <button
                 type="button"
@@ -723,7 +769,7 @@ export default function ScriptStudio() {
                 title={activeEpisode ? '运行 15 道短剧质量门体检' : '先创建或选择一集后再体检'}
               >
                 <ShieldCheck className="h-3.5 w-3.5" />
-                质量门
+                剧本质检
               </button>
               <button
                 type="button"
@@ -1239,6 +1285,11 @@ export default function ScriptStudio() {
         scene={scenes.find((item) => item.id === stagingSceneId) ?? null}
         onClose={() => setStagingSceneId(null)}
       />
+
+      <ConfirmDialogFromState
+        pendingConfirm={pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+      />
     </div>
   );
 }
@@ -1682,6 +1733,7 @@ function SceneEditor({
   );
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState('');
+  const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm | null>(null);
 
   const buildSignature = (
     values: {
@@ -1772,7 +1824,12 @@ function SceneEditor({
   }, [scene, dirty, pushToast]);
 
   const handleCancel = () => {
-    if (dirty && !window.confirm('当前场次有未保存的修改，确定放弃并退出编辑吗？')) {
+    if (dirty) {
+      setPendingConfirm({
+        title: '放弃并退出编辑？',
+        description: '当前场次有未保存的修改，确定放弃并退出编辑吗？',
+        onConfirm: onCancel,
+      });
       return;
     }
     onCancel();
@@ -2118,6 +2175,10 @@ function SceneEditor({
           </button>
         </div>
       </div>
+      <ConfirmDialogFromState
+        pendingConfirm={pendingConfirm}
+        onClose={() => setPendingConfirm(null)}
+      />
     </form>
   );
 }
