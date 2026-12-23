@@ -48,6 +48,7 @@ import { previewBatchAssets } from '../lib/api-director';
 import { generateAssetView, importAssetsFromOutline } from '../lib/api-preprod';
 import { useStudioStore } from '../store/useStudioStore';
 import BatchDryRunModal from './BatchDryRunModal';
+import { ConfirmDialog } from './ConfirmDialog';
 import { StageCopilotPanel } from './StageCopilotPanel';
 import {
   assetTypeLabel,
@@ -421,6 +422,7 @@ export default function AssetBible() {
   const shots = bundle?.shots ?? [];
   const assetsWithImage = assets.filter((asset) => Boolean(asset.referenceImageUrl)).length;
   const missingImageCount = assets.length - assetsWithImage;
+  const allAssetsStyled = assets.length > 0 && missingImageCount === 0;
   const missingLockPhraseCount = assets.filter(
     (asset) => asset.type === 'character' && !asset.lockPhrase?.trim(),
   ).length;
@@ -494,11 +496,15 @@ export default function AssetBible() {
     }
   };
 
-  const handleConfirmBatchGenerate = async () => {
+  const handleConfirmBatchGenerate = async (selectedIds?: string[]) => {
     if (!batchDryRun || batchStarting) return;
     setBatchStarting(true);
     try {
-      const job = await startBatchGenerateAssets({ onlyMissing: true });
+      const job = await startBatchGenerateAssets(
+        selectedIds && selectedIds.length > 0
+          ? { onlyMissing: true, assetIds: selectedIds }
+          : { onlyMissing: true },
+      );
       if (job) setBatchDryRun(null);
     } catch (error) {
       pushToast({
@@ -798,21 +804,27 @@ export default function AssetBible() {
                   title={
                     activeBatchJob
                       ? '后台批量定妆任务进行中，完成前请勿重复提交'
-                      : '先预演预算确认单，确认后再为缺失定妆卡的资产生成视觉卡'
+                      : allAssetsStyled
+                        ? '所有资产均已有定妆参考图，如需重出可点开单张卡片重新生成'
+                        : '先预演预算确认单，确认后再为缺失定妆卡的资产生成视觉卡'
                   }
                 >
-                  {dryRunLoading || batchBusy ? (
+                  {allAssetsStyled ? (
+                    <CheckCircle2 className="h-3 w-3 text-[#4EA87E]" />
+                  ) : dryRunLoading || batchBusy ? (
                     <Loader2 className="h-3 w-3 animate-spin" />
                   ) : (
                     <Wand2 className="h-3 w-3 text-zinc-400" />
                   )}
-                  {dryRunLoading
-                    ? '正在预演预算…'
-                    : batchStarting
-                      ? '正在提交批量任务…'
-                      : activeBatchJob
-                        ? `批量定妆进行中 ${activeBatchJob.completedItems ?? 0}/${activeBatchJob.totalItems ?? assets.length} · ${Math.round(Math.min(100, Math.max(0, activeBatchJob.progress)))}%`
-                        : `批量生成缺失定妆卡${missingImageCount > 0 ? ` (${missingImageCount})` : ''}`}
+                  {allAssetsStyled
+                    ? '全员已定妆'
+                    : dryRunLoading
+                      ? '正在预演预算…'
+                      : batchStarting
+                        ? '正在提交批量任务…'
+                        : activeBatchJob
+                          ? `批量定妆进行中 ${activeBatchJob.completedItems ?? 0}/${activeBatchJob.totalItems ?? assets.length} · ${Math.round(Math.min(100, Math.max(0, activeBatchJob.progress)))}%`
+                          : `批量生成缺失定妆卡${missingImageCount > 0 ? ` (${missingImageCount})` : ''}`}
                 </button>
                 <button
                   type="button"
@@ -1265,7 +1277,7 @@ export default function AssetBible() {
           onCancel={() => {
             if (!batchStarting) setBatchDryRun(null);
           }}
-          onConfirm={() => void handleConfirmBatchGenerate()}
+          onConfirm={(ids) => void handleConfirmBatchGenerate(ids)}
         />
       ) : null}
     </div>
@@ -1970,6 +1982,13 @@ function AssetEditorDrawer({
   const [uploadingWardrobeKey, setUploadingWardrobeKey] = useState<string | null>(null);
   const [generatingViewKind, setGeneratingViewKind] = useState<ReferenceViewKind | null>(null);
   const [uploadingViewKind, setUploadingViewKind] = useState<ReferenceViewKind | null>(null);
+  const [viewBatch, setViewBatch] = useState<{
+    total: number;
+    current: number;
+  } | null>(null);
+  const viewBatchStopRef = useRef(false);
+  const viewBatchRunningRef = useRef(false);
+  const [confirmDiscardOpen, setConfirmDiscardOpen] = useState(false);
   const [variantInput, setVariantInput] = useState('');
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -1993,13 +2012,16 @@ function AssetEditorDrawer({
       uploading ||
       generatingViewKind ||
       uploadingViewKind ||
-      uploadingWardrobeKey,
+      uploadingWardrobeKey ||
+      viewBatch,
   );
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !isBusy) {
-        if (dirtyRef.current && !window.confirm('资产设定有未保存的修改，确定关闭并放弃修改吗？')) {
+        if (confirmDiscardOpen) return;
+        if (dirtyRef.current) {
+          setConfirmDiscardOpen(true);
           return;
         }
         onClose();
@@ -2007,7 +2029,7 @@ function AssetEditorDrawer({
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose, isBusy]);
+  }, [onClose, isBusy, confirmDiscardOpen]);
 
   const lock =
     locks.find(
@@ -2028,6 +2050,12 @@ function AssetEditorDrawer({
   const activeSheetStyleOption =
     CHARACTER_SHEET_STYLE_OPTIONS.find((option) => option.value === sheetStyle) ??
     CHARACTER_SHEET_STYLE_OPTIONS[0];
+  const missingOrStaleViewKinds = REFERENCE_VIEW_KINDS.map(({ value }) => value).filter(
+    (kind) => {
+      const view = draft.referenceViews.find((item) => item.kind === kind);
+      return !view?.imageUrl?.trim() || view.stale === true;
+    },
+  );
 
   const dirty = useMemo(() => {
     const base = makeDraft(asset);
@@ -2061,7 +2089,8 @@ function AssetEditorDrawer({
 
   const requestClose = () => {
     if (isBusy) return;
-    if (dirty && !window.confirm('资产设定有未保存的修改，确定关闭并放弃修改吗？')) {
+    if (dirty) {
+      setConfirmDiscardOpen(true);
       return;
     }
     onClose();
@@ -2161,7 +2190,7 @@ function AssetEditorDrawer({
       pushToast({ tone: 'warning', message: '资产正被其他成员编辑，无法生成多视图锚点' });
       return;
     }
-    if (generatingViewKind || uploadingViewKind) return;
+    if (generatingViewKind || uploadingViewKind || viewBatch) return;
     const meta = REFERENCE_VIEW_META[kind];
     setGeneratingViewKind(kind);
     try {
@@ -2216,13 +2245,137 @@ function AssetEditorDrawer({
     }
   };
 
+  const handleGenerateMissingViews = async () => {
+    if (lockedByOther) {
+      pushToast({ tone: 'warning', message: '资产正被其他成员编辑，无法补齐多视图锚点' });
+      return;
+    }
+    if (
+      viewBatchRunningRef.current ||
+      generatingViewKind ||
+      uploadingViewKind ||
+      uploadingWardrobeKey
+    ) {
+      return;
+    }
+    const targets = missingOrStaleViewKinds;
+    if (targets.length === 0) return;
+    viewBatchRunningRef.current = true;
+    viewBatchStopRef.current = false;
+    setViewBatch({ total: targets.length, current: 1 });
+    let succeeded = 0;
+    let stopped = false;
+    const fallbackReasons: string[] = [];
+    const failures: string[] = [];
+    try {
+      if (dirty) {
+        const saved = await persistDraft();
+        if (!saved) {
+          viewBatchRunningRef.current = false;
+          setViewBatch(null);
+          return;
+        }
+        pushToast({ tone: 'info', message: '已先自动保存资产草稿，正在依次补齐多视图锚点…' });
+      }
+      for (let index = 0; index < targets.length; index += 1) {
+        if (viewBatchStopRef.current) {
+          stopped = true;
+          break;
+        }
+        const kind = targets[index];
+        const meta = REFERENCE_VIEW_META[kind];
+        setViewBatch({ total: targets.length, current: index + 1 });
+        setGeneratingViewKind(kind);
+        try {
+          const response = await generateAssetView(asset.id, {
+            kind,
+            label: meta.label,
+            ...(draft.appearancePrompt.trim() ? { prompt: draft.appearancePrompt.trim() } : {}),
+          });
+          lastAssetVersionRef.current = assetVersionOf(response.asset);
+          const nextView: AssetReferenceView = {
+            ...response.view,
+            label: response.view.label || meta.label,
+            imageUrl: response.imageUrl || response.view.imageUrl,
+            stale: response.view.stale ?? false,
+          };
+          setDraft((current) => {
+            const exists = current.referenceViews.some((view) => view.kind === kind);
+            return {
+              ...current,
+              referenceViews: exists
+                ? current.referenceViews.map((view) => (view.kind === kind ? nextView : view))
+                : [...current.referenceViews, nextView],
+            };
+          });
+          succeeded += 1;
+          if (response.fallbackReason) {
+            fallbackReasons.push(`${meta.label}：${response.fallbackReason}`);
+          }
+        } catch (err) {
+          failures.push(`${meta.label}：${messageOf(err, '请稍后重试')}`);
+        } finally {
+          setGeneratingViewKind(null);
+        }
+      }
+      if (viewBatchStopRef.current) stopped = true;
+      try {
+        await refreshBundle();
+      } catch {
+        // Best-effort sync; generated views are already saved server-side.
+      }
+    } finally {
+      viewBatchRunningRef.current = false;
+      setViewBatch(null);
+      setGeneratingViewKind(null);
+    }
+
+    const attempted = succeeded + failures.length;
+    const skipped = targets.length - attempted;
+    const stoppedEarly = (stopped || viewBatchStopRef.current) && skipped > 0;
+    const detailParts: string[] = [];
+    if (stoppedEarly) detailParts.push(`已停止，跳过 ${skipped} 个视角`);
+    if (fallbackReasons.length > 0) {
+      detailParts.push(`降级原因：${fallbackReasons.join('；')}`);
+    }
+    if (failures.length > 0) {
+      detailParts.push(`失败：${failures.join('；')}`);
+    }
+    const detailSuffix = detailParts.length > 0 ? `；${detailParts.join('；')}` : '';
+    if (stoppedEarly) {
+      pushToast({
+        tone: 'warning',
+        title: '已停止补齐视角',
+        message: `已完成 ${succeeded}/${targets.length} 个视角${detailSuffix}`,
+      });
+    } else if (failures.length > 0) {
+      pushToast({
+        tone: 'warning',
+        title: '部分视角补齐失败',
+        message: `已补齐 ${succeeded}/${targets.length} 个视角${detailSuffix}`,
+      });
+    } else if (fallbackReasons.length > 0) {
+      pushToast({
+        tone: 'warning',
+        title: '视角补齐完成（含降级）',
+        message: `已补齐 ${succeeded}/${targets.length} 个视角${detailSuffix}`,
+      });
+    } else {
+      pushToast({
+        tone: 'success',
+        title: '视角补齐完成',
+        message: `已补齐 ${succeeded}/${targets.length} 个视角，多视图锚点已写入资产。`,
+      });
+    }
+  };
+
   const handleViewUpload = async (kind: ReferenceViewKind, file: File | undefined) => {
     if (!file) return;
     if (lockedByOther) {
       pushToast({ tone: 'warning', message: '资产正被其他成员编辑，无法上传多视图锚点' });
       return;
     }
-    if (generatingViewKind || uploadingViewKind) return;
+    if (generatingViewKind || uploadingViewKind || viewBatch) return;
     const meta = REFERENCE_VIEW_META[kind];
     setUploadingViewKind(kind);
     try {
@@ -2913,6 +3066,35 @@ function AssetEditorDrawer({
                     {draft.referenceViews.filter((view) => Boolean(view.imageUrl)).length}/5 已就绪
                   </span>
                 </h3>
+                {viewBatch ? (
+                  <div className="flex items-center gap-1.5">
+                    <button type="button" disabled className="btn btn-secondary btn-xs">
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                      补齐中 {viewBatch.current}/{viewBatch.total}…
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        viewBatchStopRef.current = true;
+                      }}
+                      className="btn btn-secondary btn-xs !border-rose-400/40 !text-rose-200 hover:!bg-rose-500/10"
+                      title="停止后续视角生成，已完成的结果会保留"
+                    >
+                      停止
+                    </button>
+                  </div>
+                ) : missingOrStaleViewKinds.length > 0 ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleGenerateMissingViews()}
+                    disabled={lockedByOther || Boolean(generatingViewKind || uploadingViewKind)}
+                    className="btn btn-secondary btn-xs"
+                    title="按顺序逐个补齐缺失或已过期的视角，避免并发限流与锁冲突"
+                  >
+                    <Wand2 className="h-3 w-3 text-amber-300" />
+                    一键补齐视角 ({missingOrStaleViewKinds.length})
+                  </button>
+                ) : null}
               </div>
               <p className="text-[10px] leading-4 text-slate-500">
                 每张视图可单独一键生成或上传本地图；主锚点更新后，未同步的衍生视图会显示橙色「已过期·建议重出」提醒。
@@ -2924,7 +3106,7 @@ function AssetEditorDrawer({
                   const viewUrl = view?.imageUrl?.trim() ?? '';
                   const isGenerating = generatingViewKind === kind;
                   const isUploading = uploadingViewKind === kind;
-                  const busy = Boolean(generatingViewKind || uploadingViewKind);
+                  const busy = Boolean(generatingViewKind || uploadingViewKind || viewBatch);
                   return (
                     <div
                       key={kind}
@@ -3217,6 +3399,18 @@ function AssetEditorDrawer({
           </div>
         </footer>
       </aside>
+      <ConfirmDialog
+        open={confirmDiscardOpen}
+        title="放弃未保存的修改？"
+        description="资产设定有未保存的修改，关闭后将丢失这些内容。"
+        confirmLabel="确认放弃"
+        cancelLabel="继续编辑"
+        onConfirm={() => {
+          setConfirmDiscardOpen(false);
+          onClose();
+        }}
+        onCancel={() => setConfirmDiscardOpen(false)}
+      />
     </div>
   );
 }
