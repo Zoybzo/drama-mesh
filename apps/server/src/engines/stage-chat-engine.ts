@@ -55,6 +55,8 @@ export interface ChatEditStageInput {
   history: StageChatTurn[];
   /** Latest user message that asks for an incremental stage edit. */
   message: string;
+  /** Optional asset id the user is currently focused on in the asset workbench. */
+  focusAssetId?: string | null;
 }
 
 export interface StageChatAssetPatch {
@@ -320,6 +322,18 @@ export function buildStageChatSystemPrompt(
       '3. 不要编造现有数据里不存在的 id；需要引用已有对象时优先使用上下文中给出的 id。',
     ].join('\n'),
   );
+
+  if (input.stage === 'assets' && input.focusAssetId) {
+    const focus = (input.assets ?? []).find((asset) => asset.id === input.focusAssetId);
+    if (focus) {
+      sections.push(
+        [
+          '【当前聚焦资产（定妆工作台）】',
+          `当前用户正在定妆工作台查看并编辑资产「${focus.name}」（id: ${focus.id}，类型: ${focus.type}）。除非用户明确点名其他资产，否则请优先围绕这一项讨论定妆细节，并只修改该资产。`,
+        ].join('\n'),
+      );
+    }
+  }
 
   // Must stay LAST: locked output protocol. Nothing may appear after this.
   sections.push(
@@ -698,6 +712,73 @@ interface StageDiagnostics {
 function buildAssetDiagnostics(input: ChatEditStageInput): StageDiagnostics {
   const assets = input.assets ?? [];
   const counts = input.assetReferenceCounts ?? {};
+  const focusAsset = input.focusAssetId
+    ? (assets.find((asset) => asset.id === input.focusAssetId) ?? null)
+    : null;
+
+  if (focusAsset) {
+    const focusFindings: string[] = [`当前聚焦资产「${focusAsset.name}」（${focusAsset.type}）`];
+    if (!(focusAsset.lockPhrase ?? '').trim()) {
+      focusFindings.push('还缺连戏词 lockPhrase');
+    }
+    if (!focusAsset.appearancePrompt.trim()) {
+      focusFindings.push('还缺外观一致性提示词 appearancePrompt');
+    }
+    if (focusAsset.type === 'character' && !focusAsset.voiceProfile.trim()) {
+      focusFindings.push('还缺角色音色 voiceProfile');
+    }
+    if (
+      !focusAsset.referenceImageUrl &&
+      !(focusAsset.referenceViews ?? []).some((view) => view.imageUrl)
+    ) {
+      focusFindings.push('还没有参考图');
+    }
+    if ((counts[focusAsset.id] ?? 0) === 0) {
+      focusFindings.push('还没被任何分镜引用');
+    }
+    if (focusFindings.length === 1) {
+      focusFindings.push('连戏词、外观提示词、参考图与分镜引用暂未发现明显缺口');
+    }
+
+    const focusName = focusAsset.name;
+    const focusSuggestions = uniqueShort(
+      [
+        ...(!(focusAsset.lockPhrase ?? '').trim()
+          ? [`给「${focusName}」补上连戏词 lockPhrase`]
+          : []),
+        ...(!focusAsset.appearancePrompt.trim()
+          ? [`给「${focusName}」补一段外观一致性提示词`]
+          : []),
+        ...(focusAsset.type === 'character' && !focusAsset.voiceProfile.trim()
+          ? [`给「${focusName}」补上角色音色 voiceProfile`]
+          : []),
+        ...(!focusAsset.referenceImageUrl &&
+        !(focusAsset.referenceViews ?? []).some((view) => view.imageUrl)
+          ? [`为「${focusName}」补齐定妆参考图`]
+          : []),
+        ...((counts[focusAsset.id] ?? 0) === 0
+          ? [`检查「${focusName}」为何未被分镜引用`]
+          : []),
+      ],
+      [
+        `补齐「${focusName}」的连戏词与外观提示词`,
+        `优化「${focusName}」的定妆描述细节`,
+        `检查「${focusName}」与分镜的绑定情况`,
+      ],
+    );
+
+    return {
+      reply: `当前无法调用 LLM，我先针对当前资产「${focusName}」做了定妆检查：${focusFindings.join('；')}。`,
+      suggestedQuestions: focusSuggestions,
+      actionCard: makeActionCard(
+        `「${focusName}」定妆下一步`,
+        'assets_next',
+        `想先调整「${focusName}」的哪一项？`,
+        focusSuggestions,
+      ),
+    };
+  }
+
   const hints = input.outline?.assetHints ?? [];
   const existingKeys = new Set(
     assets.map((asset) => `${asset.type}::${asset.name.trim().toLowerCase()}`),

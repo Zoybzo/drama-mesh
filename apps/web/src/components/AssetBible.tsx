@@ -337,6 +337,28 @@ function makeDraft(asset: Asset): AssetDraft {
   };
 }
 
+function draftContentSignature(draft: AssetDraft): string {
+  return JSON.stringify({
+    type: draft.type,
+    name: draft.name,
+    summary: draft.summary,
+    appearancePrompt: draft.appearancePrompt,
+    consistencySeed: draft.consistencySeed,
+    voiceProfile: draft.voiceProfile,
+    referenceImageUrl: draft.referenceImageUrl,
+    lockPhrase: draft.lockPhrase,
+    lightingVariants: draft.lightingVariants,
+    referenceViews: serializeReferenceViews(draft.referenceViews),
+    wardrobes: draft.wardrobes.map((item) => ({
+      id: item.id ?? '',
+      name: item.name,
+      description: item.description,
+      imageUrl: item.imageUrl,
+    })),
+    tagsText: draft.tagsText,
+  });
+}
+
 function assetVersionOf(asset: Asset): string {
   return JSON.stringify([
     asset.updatedAt,
@@ -1946,6 +1968,45 @@ function CreateAssetModal({ onClose }: { onClose: () => void }) {
 /* Asset Editor Drawer                                                        */
 /* -------------------------------------------------------------------------- */
 
+const ASSET_MODAL_COPILOT_STORAGE_KEY = 'dramamesh.asset_modal_copilot_open';
+
+const ASSET_MODAL_QUICK_STARTERS: Record<AssetType, string[]> = {
+  character: [
+    '把角色气质改得更冷峻，补强外观提示词',
+    '帮我补一段稳定的连戏锁定词',
+    '给角色增加一套雨夜造型',
+  ],
+  scene: [
+    '把场景氛围改成暴雨夜霓虹',
+    '补充一段适合生图的外观提示词',
+    '增加清晨与黄昏两种光照变体',
+  ],
+  prop: [
+    '细化道具的材质与磨损痕迹',
+    '补一段道具外观一致性提示词',
+    '补充连戏锁定词与关键特征标签',
+  ],
+};
+
+function readAssetModalCopilotOpen(): boolean {
+  try {
+    const stored = window.localStorage.getItem(ASSET_MODAL_COPILOT_STORAGE_KEY);
+    if (stored === 'false') return false;
+    if (stored === 'true') return true;
+  } catch {
+    // Ignore storage access failures (private mode / restricted webview).
+  }
+  return true;
+}
+
+function persistAssetModalCopilotOpen(open: boolean): void {
+  try {
+    window.localStorage.setItem(ASSET_MODAL_COPILOT_STORAGE_KEY, open ? 'true' : 'false');
+  } catch {
+    // Ignore storage write failures.
+  }
+}
+
 function AssetEditorDrawer({
   asset,
   refCount,
@@ -1993,6 +2054,11 @@ function AssetEditorDrawer({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [formError, setFormError] = useState('');
+  const [modalCopilotOpen, setModalCopilotOpen] = useState<boolean>(() =>
+    readAssetModalCopilotOpen(),
+  );
+  const [mobilePane, setMobilePane] = useState<'editor' | 'copilot'>('editor');
+  const [externalUpdateWhileDirty, setExternalUpdateWhileDirty] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
@@ -2005,7 +2071,15 @@ function AssetEditorDrawer({
   }, [asset.id, acquireLock, releaseLock, setActiveEntity, clearActiveEntity]);
 
   const lastAssetVersionRef = useRef('');
+  const lastSyncedAssetRef = useRef<Asset>(asset);
+  const draftRef = useRef<AssetDraft>(draft);
+  draftRef.current = draft;
   const dirtyRef = useRef(false);
+
+  const rememberSyncedAsset = (nextAsset: Asset) => {
+    lastAssetVersionRef.current = assetVersionOf(nextAsset);
+    lastSyncedAssetRef.current = nextAsset;
+  };
   const isBusy = Boolean(
     saving ||
       generating ||
@@ -2096,21 +2170,48 @@ function AssetEditorDrawer({
     onClose();
   };
 
-  // Sync remote WS updates when the local draft has no unsaved edits.
+  const toggleModalCopilot = () => {
+    const next = !modalCopilotOpen;
+    setModalCopilotOpen(next);
+    persistAssetModalCopilotOpen(next);
+    setMobilePane(next ? 'copilot' : 'editor');
+  };
+
+  const handleRevertDraft = () => {
+    setDraft(makeDraft(asset));
+    rememberSyncedAsset(asset);
+    setExternalUpdateWhileDirty(false);
+    setFormError('');
+  };
+
+  // Sync remote WS / AI updates when the local draft had no unsaved edits
+  // before the incoming asset change arrived.
   useEffect(() => {
     const version = assetVersionOf(asset);
     if (lastAssetVersionRef.current === '') {
       lastAssetVersionRef.current = version;
+      lastSyncedAssetRef.current = asset;
       return;
     }
-    if (version === lastAssetVersionRef.current) return;
+    if (version === lastAssetVersionRef.current) {
+      lastSyncedAssetRef.current = asset;
+      return;
+    }
+    const hadUserEdits =
+      draftContentSignature(draftRef.current) !==
+      draftContentSignature(makeDraft(lastSyncedAssetRef.current));
     lastAssetVersionRef.current = version;
-    if (dirtyRef.current) return;
+    if (hadUserEdits) {
+      setExternalUpdateWhileDirty(true);
+      return;
+    }
     setDraft(makeDraft(asset));
+    lastSyncedAssetRef.current = asset;
+    setExternalUpdateWhileDirty(false);
     pushToast({
       tone: 'info',
       title: '已同步协作更新',
-      message: '其他成员刚刚更新了该资产，内容已自动同步。',
+      message: '其他成员或 AI 刚刚更新了该资产，内容已自动同步。',
     });
   }, [asset, pushToast]);
 
@@ -2139,7 +2240,7 @@ function AssetEditorDrawer({
     );
     setGenerating(false);
     if (updated) {
-      lastAssetVersionRef.current = assetVersionOf(updated);
+      rememberSyncedAsset(updated);
       patchDraft({ referenceImageUrl: updated.referenceImageUrl });
     }
   };
@@ -2160,7 +2261,7 @@ function AssetEditorDrawer({
         { silent: true },
       );
       if (updated) {
-        lastAssetVersionRef.current = assetVersionOf(updated);
+        rememberSyncedAsset(updated);
         pushToast({ tone: 'success', message: '参考图已上传并保存到资产' });
       }
     }
@@ -2204,7 +2305,7 @@ function AssetEditorDrawer({
         label: meta.label,
         ...(draft.appearancePrompt.trim() ? { prompt: draft.appearancePrompt.trim() } : {}),
       });
-      lastAssetVersionRef.current = assetVersionOf(response.asset);
+      rememberSyncedAsset(response.asset);
       const nextView: AssetReferenceView = {
         ...response.view,
         label: response.view.label || meta.label,
@@ -2292,7 +2393,7 @@ function AssetEditorDrawer({
             label: meta.label,
             ...(draft.appearancePrompt.trim() ? { prompt: draft.appearancePrompt.trim() } : {}),
           });
-          lastAssetVersionRef.current = assetVersionOf(response.asset);
+          rememberSyncedAsset(response.asset);
           const nextView: AssetReferenceView = {
             ...response.view,
             label: response.view.label || meta.label,
@@ -2400,7 +2501,7 @@ function AssetEditorDrawer({
         { silent: true },
       );
       if (updated) {
-        lastAssetVersionRef.current = assetVersionOf(updated);
+        rememberSyncedAsset(updated);
         patchDraft({ referenceViews: nextViews });
         pushToast({
           tone: 'success',
@@ -2556,7 +2657,8 @@ function AssetEditorDrawer({
     setSaving(false);
     if (updated) {
       setDraft(makeDraft(updated));
-      lastAssetVersionRef.current = assetVersionOf(updated);
+      rememberSyncedAsset(updated);
+      setExternalUpdateWhileDirty(false);
     }
     return updated ?? null;
   };
@@ -2582,10 +2684,14 @@ function AssetEditorDrawer({
   };
 
   const preview = draft.referenceImageUrl || asset.referenceImageUrl;
+  const showMobileCopilot = modalCopilotOpen && mobilePane === 'copilot';
+  const readyViewCount = draft.referenceViews.filter((view) =>
+    Boolean(view.imageUrl),
+  ).length;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex justify-end bg-black/65 backdrop-blur-[3px]"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-3 sm:p-5 backdrop-blur-[4px]"
       onMouseDown={(event) => {
         if (event.target === event.currentTarget && !isBusy) {
           requestClose();
@@ -2593,41 +2699,68 @@ function AssetEditorDrawer({
       }}
     >
       <aside
-        className="drawer-panel flex h-full w-[min(620px,100vw)] flex-col"
+        className="flex h-[min(900px,94vh)] w-[min(1440px,96vw)] flex-col overflow-hidden rounded-2xl border border-white/[0.08] bg-[#141416] shadow-2xl"
         role="dialog"
         aria-modal="true"
         aria-label={`编辑资产 ${asset.name}`}
       >
-        {/* Drawer header */}
-        <header className="flex shrink-0 items-center justify-between gap-3 border-b border-studio-border/80 px-5 py-3.5">
-          <div className="flex min-w-0 items-center gap-3">
+        {/* Workbench header */}
+        <header className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/[0.07] px-4 py-3 sm:px-5">
+          <div className="flex min-w-0 items-center gap-2.5">
             <div
               className={cn(
-                'flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border',
+                'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border',
                 style.badge,
               )}
             >
-              <Icon className="h-5 w-5" />
+              <Icon className="h-4 w-4" />
             </div>
             <div className="min-w-0">
-              <div className="eyebrow flex items-center gap-2">
-                <span>Asset Inspector</span>
-                <span className="timecode text-[9px] text-slate-600">v{refCount} refs</span>
+              <div className="flex items-center gap-1.5 text-[10px] font-bold uppercase tracking-[0.14em] text-[#D99B38]">
+                <span>Asset Studio</span>
+                <span className="text-[#5B5B63]">·</span>
+                <span>定妆工作台</span>
+                <span className="timecode text-[9px] font-normal text-slate-600">
+                  v{refCount} refs
+                </span>
               </div>
-              <h2 className="truncate text-base font-bold text-white">{asset.name}</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="truncate text-[15px] font-bold text-[#F2F2EE]">
+                  {draft.name || asset.name}
+                </h2>
+                {dirty ? (
+                  <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-amber-400/45 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+                    <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
+                    未保存
+                  </span>
+                ) : null}
+              </div>
             </div>
           </div>
-          <div className="flex items-center gap-1.5">
-            {dirty ? (
-              <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/45 bg-amber-400/10 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
-                <span className="h-1.5 w-1.5 rounded-full bg-amber-400" />
-                未保存
-              </span>
-            ) : null}
+          <div className="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onClick={toggleModalCopilot}
+              title={modalCopilotOpen ? '收起 AI 讨论定妆' : '打开 AI 讨论定妆'}
+              aria-pressed={modalCopilotOpen}
+              className={cn(
+                'inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[11px] font-semibold transition',
+                modalCopilotOpen
+                  ? 'border-[#D99B38]/55 bg-[#D99B38]/15 text-[#E8B45E] shadow-[0_0_20px_-10px_rgba(217,155,56,0.9)]'
+                  : 'border-white/[0.09] bg-[#1C1C1F] text-[#8E8E96] hover:border-[#D99B38]/35 hover:text-[#D99B38]',
+              )}
+            >
+              {modalCopilotOpen ? (
+                <PanelRightOpen className="h-3.5 w-3.5" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              AI 讨论定妆
+            </button>
             <button
               type="button"
               onClick={requestClose}
-              className="rounded-lg border border-studio-border bg-studio-panel/70 p-1.5 text-slate-400 hover:text-white"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-white/[0.08] bg-[#1C1C1F] text-[#8E8E96] transition hover:border-white/[0.16] hover:text-white"
               aria-label="关闭资产详情"
             >
               <X className="h-4 w-4" />
@@ -2635,8 +2768,228 @@ function AssetEditorDrawer({
           </div>
         </header>
 
-        {/* Drawer body */}
-        <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        {modalCopilotOpen ? (
+          <div className="flex shrink-0 items-center gap-1 border-b border-white/[0.07] bg-[#111113] p-1.5 lg:hidden">
+            <button
+              type="button"
+              onClick={() => setMobilePane('editor')}
+              aria-pressed={mobilePane === 'editor'}
+              className={cn(
+                'inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg text-[11px] font-semibold transition',
+                mobilePane === 'editor'
+                  ? 'bg-[#D99B38]/15 text-[#E8B45E]'
+                  : 'text-[#8E8E96] hover:text-[#EAEAE6]',
+              )}
+            >
+              <Wand2 className="h-3.5 w-3.5" />
+              定妆设定
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobilePane('copilot')}
+              aria-pressed={mobilePane === 'copilot'}
+              className={cn(
+                'inline-flex h-8 flex-1 items-center justify-center gap-1.5 rounded-lg text-[11px] font-semibold transition',
+                mobilePane === 'copilot'
+                  ? 'bg-[#D99B38]/15 text-[#E8B45E]'
+                  : 'text-[#8E8E96] hover:text-[#EAEAE6]',
+              )}
+            >
+              <Sparkles className="h-3.5 w-3.5" />
+              AI 讨论
+            </button>
+          </div>
+        ) : null}
+
+        {/* Workbench body: left preview / middle editor / right copilot */}
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
+          {/* Left: preview & generation console */}
+          <div
+            className={cn(
+              'flex flex-col gap-3 bg-[#111113] p-4 lg:w-[340px] xl:w-[400px] lg:shrink-0 lg:overflow-y-auto lg:border-r lg:border-white/[0.07]',
+              showMobileCopilot && 'hidden lg:flex',
+            )}
+          >
+            <div className="relative flex min-h-[280px] w-full items-center justify-center overflow-hidden rounded-xl border border-white/[0.07] bg-black/45 lg:min-h-[380px] lg:flex-1">
+              {preview ? (
+                <img
+                  src={mediaUrl(preview)}
+                  alt={asset.name}
+                  loading="eager"
+                  className="max-h-[340px] w-full object-contain lg:max-h-[460px]"
+                />
+              ) : (
+                <div
+                  className={cn(
+                    'relative flex h-[280px] w-full flex-col items-center justify-center gap-2 bg-gradient-to-br lg:h-[380px]',
+                    style.gradient,
+                  )}
+                >
+                  <div className="film-strip pointer-events-none absolute inset-0 opacity-40" />
+                  <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-white/10 bg-black/35">
+                    <Icon className={cn('h-7 w-7', style.accent)} />
+                  </div>
+                  <span className="px-4 text-center text-[11px] text-slate-400">
+                    尚未生成定妆预览图，点击下方按钮生成或上传
+                  </span>
+                </div>
+              )}
+              <div className="absolute top-3 left-3 flex items-center gap-1.5">
+                <span
+                  className={cn(
+                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold backdrop-blur',
+                    style.badge,
+                  )}
+                >
+                  <Icon className="h-3 w-3" />
+                  {assetTypeLabel(draft.type)}
+                </span>
+                {draft.referenceImageUrl ? (
+                  <span className="rounded-full border border-emerald-400/35 bg-black/45 px-2 py-0.5 text-[10px] text-emerald-200 backdrop-blur">
+                    参考图已就绪
+                  </span>
+                ) : null}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_auto] lg:grid-cols-1 xl:grid-cols-[1fr_auto]">
+              <button
+                type="button"
+                onClick={() => void handleGenerate()}
+                disabled={generating || uploading || lockedByOther}
+                className="btn btn-primary btn-sm justify-center"
+                title="调用图像引擎生成定妆视觉卡"
+              >
+                {generating ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Wand2 className="h-3.5 w-3.5" />
+                )}
+                {generating ? '定妆生成中…' : '生成定妆视觉卡'}
+              </button>
+              <button
+                type="button"
+                onClick={() => fileInputRef.current?.click()}
+                disabled={generating || uploading || lockedByOther}
+                className="btn btn-secondary btn-sm justify-center"
+                title="上传本地参考图"
+              >
+                {uploading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5" />
+                )}
+                {uploading ? '上传中…' : '本地上传参考图'}
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept="image/*"
+                className="hidden"
+                onChange={(event) => {
+                  const file = event.target.files?.[0];
+                  event.target.value = '';
+                  void handleUpload(file);
+                }}
+              />
+            </div>
+
+            {draft.type === 'character' ? (
+              <section className="rounded-xl border border-[#D99B38]/25 bg-black/25 p-3">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-300">
+                  <Camera className="h-3.5 w-3.5 text-[#D99B38]" />
+                  出图规格
+                </div>
+                <div
+                  className="mt-2 grid grid-cols-3 gap-1 rounded-full border border-[#D99B38]/30 bg-black/30 p-1"
+                  role="group"
+                  aria-label="角色出图构图规格"
+                >
+                  {CHARACTER_SHEET_STYLE_OPTIONS.map((option) => {
+                    const active = sheetStyle === option.value;
+                    return (
+                      <button
+                        key={option.value}
+                        type="button"
+                        onClick={() => {
+                          setSheetStyle(option.value);
+                          persistAssetSheetStyle(option.value);
+                        }}
+                        title={`${option.label}：${option.hint}`}
+                        aria-pressed={active}
+                        className={cn(
+                          'rounded-full px-1.5 py-1 text-[10px] font-semibold transition sm:text-[11px]',
+                          active
+                            ? 'bg-[#D99B38] text-[#1A1408] shadow-[0_2px_10px_-4px_rgba(217,155,56,0.85)]'
+                            : 'text-zinc-400 hover:bg-[#D99B38]/10 hover:text-amber-100',
+                        )}
+                      >
+                        {option.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                {activeSheetStyleOption ? (
+                  <p className="mt-2 text-[10px] leading-4 text-zinc-500">
+                    {activeSheetStyleOption.hint}
+                  </p>
+                ) : null}
+              </section>
+            ) : null}
+
+            <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-medium text-zinc-400">
+              <span
+                className={cn(
+                  'inline-flex items-center gap-1 rounded-full border px-2 py-1',
+                  refCount === 0
+                    ? 'border-[#D99B38]/50 bg-[#D99B38]/10 text-[#E8B45E]'
+                    : 'border-white/[0.07] bg-black/20',
+                )}
+              >
+                <Clapperboard className="h-3 w-3" />
+                引 {refCount} 镜
+              </span>
+              {draft.type === 'character' ? (
+                <>
+                  <span className="inline-flex items-center gap-1 rounded-full border border-white/[0.07] bg-black/20 px-2 py-1">
+                    <Camera className="h-3 w-3" />
+                    {readyViewCount}/5 视角
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full border border-white/[0.07] bg-black/20 px-2 py-1">
+                    <Shirt className="h-3 w-3" />
+                    {draft.wardrobes.length} 套造型
+                  </span>
+                </>
+              ) : null}
+            </div>
+          </div>
+
+          {/* Middle: full asset setup form */}
+          <div
+            className={cn(
+              'min-w-0 flex-1 space-y-4 p-4 sm:p-5 lg:overflow-y-auto',
+              showMobileCopilot && 'hidden lg:block',
+            )}
+          >
+          {externalUpdateWhileDirty && dirty ? (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[#D99B38]/45 bg-[#D99B38]/[0.09] px-3 py-2 text-[11px] leading-5 text-[#F0D19A]"
+            >
+              <span className="flex min-w-0 items-start gap-1.5">
+                <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#D99B38]" />
+                AI 更新了该资产，但你还有未保存的手动修改。为避免覆盖，未自动同步表单。
+              </span>
+              <button
+                type="button"
+                onClick={handleRevertDraft}
+                disabled={saving || lockedByOther}
+                className="btn btn-secondary btn-xs !border-[#D99B38]/45 !text-[#E8B45E]"
+              >
+                载入最新版本
+              </button>
+            </div>
+          ) : null}
           {lock ? (
             <div
               className="flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2"
@@ -2688,140 +3041,11 @@ function AssetEditorDrawer({
             </div>
           )}
 
-          {/* Preview */}
-          <div className="relative overflow-hidden rounded-2xl border border-studio-border bg-studio-bg">
-            <div className="relative flex min-h-[260px] max-h-[420px] w-full items-center justify-center bg-black/40">
-              {preview ? (
-                <img
-                  src={mediaUrl(preview)}
-                  alt={asset.name}
-                  loading="eager"
-                  className="max-h-[420px] w-full object-contain"
-                />
-              ) : (
-                <div
-                  className={cn(
-                    'relative flex h-[260px] w-full flex-col items-center justify-center gap-2 bg-gradient-to-br',
-                    style.gradient,
-                  )}
-                >
-                  <div className="film-strip pointer-events-none absolute inset-0 opacity-40" />
-                  <div className="flex h-16 w-16 items-center justify-center rounded-2xl border border-white/10 bg-black/35">
-                    <Icon className={cn('h-8 w-8', style.accent)} />
-                  </div>
-                  <span className="text-[11px] text-slate-400">
-                    尚未生成定妆预览图，点击下方按钮生成或上传
-                  </span>
-                </div>
-              )}
-              <div className="absolute top-3 left-3 flex items-center gap-1.5">
-                <span
-                  className={cn(
-                    'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold backdrop-blur',
-                    style.badge,
-                  )}
-                >
-                  <Icon className="h-3 w-3" />
-                  {assetTypeLabel(asset.type)}
-                </span>
-                {draft.referenceImageUrl ? (
-                  <span className="rounded-full border border-emerald-400/35 bg-black/45 px-2 py-0.5 text-[10px] text-emerald-200 backdrop-blur">
-                    参考图已就绪
-                  </span>
-                ) : null}
-              </div>
-              <div className="absolute right-3 bottom-3 flex flex-wrap items-center gap-1.5">
-                <button
-                  type="button"
-                  onClick={() => void handleGenerate()}
-                  disabled={generating || uploading || lockedByOther}
-                  className="btn btn-primary btn-xs !shadow-lg backdrop-blur"
-                  title="调用图像引擎生成定妆视觉卡"
-                >
-                  {generating ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Wand2 className="h-3 w-3" />
-                  )}
-                  {generating ? '定妆生成中…' : '生成定妆视觉卡'}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={generating || uploading || lockedByOther}
-                  className="btn btn-secondary btn-xs backdrop-blur"
-                  title="上传本地参考图"
-                >
-                  {uploading ? (
-                    <Loader2 className="h-3 w-3 animate-spin" />
-                  ) : (
-                    <Upload className="h-3 w-3" />
-                  )}
-                  {uploading ? '上传中…' : '本地上传参考图'}
-                </button>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept="image/*"
-                  className="hidden"
-                  onChange={(event) => {
-                    const file = event.target.files?.[0];
-                    event.target.value = '';
-                    void handleUpload(file);
-                  }}
-                />
-              </div>
-            </div>
-          </div>
-
           {hasShots && refCount === 0 ? (
             <div className="flex items-center gap-1.5 rounded-xl border border-[#D99B38]/35 bg-[#D99B38]/[0.07] px-3 py-2 text-[11px] text-[#F0D19A]">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#D99B38]" />
               <span>尚未被任何分镜引用，记得在分镜导演台绑定到对应镜头</span>
             </div>
-          ) : null}
-
-          {draft.type === 'character' ? (
-            <section className="panel-inset flex flex-wrap items-center gap-2 px-3 py-2.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-zinc-300">
-                <Camera className="h-3.5 w-3.5 text-[#D99B38]" />
-                出图规格
-              </div>
-              <div
-                className="inline-flex flex-wrap items-center gap-1 rounded-full border border-[#D99B38]/30 bg-black/30 p-1"
-                role="group"
-                aria-label="角色出图构图规格"
-              >
-                {CHARACTER_SHEET_STYLE_OPTIONS.map((option) => {
-                  const active = sheetStyle === option.value;
-                  return (
-                    <button
-                      key={option.value}
-                      type="button"
-                      onClick={() => {
-                        setSheetStyle(option.value);
-                        persistAssetSheetStyle(option.value);
-                      }}
-                      title={`${option.label}：${option.hint}`}
-                      aria-pressed={active}
-                      className={cn(
-                        'rounded-full px-2.5 py-1 text-[11px] font-semibold transition',
-                        active
-                          ? 'bg-[#D99B38] text-[#1A1408] shadow-[0_2px_10px_-4px_rgba(217,155,56,0.85)]'
-                          : 'text-zinc-400 hover:bg-[#D99B38]/10 hover:text-amber-100',
-                      )}
-                    >
-                      {option.label}
-                    </button>
-                  );
-                })}
-              </div>
-              {activeSheetStyleOption ? (
-                <p className="w-full text-[10px] leading-4 text-zinc-500">
-                  {activeSheetStyleOption.hint}
-                </p>
-              ) : null}
-            </section>
           ) : null}
 
           {/* Basic fields */}
@@ -3337,10 +3561,33 @@ function AssetEditorDrawer({
             <ImageIcon className="h-3 w-3" />
             Consistency Seed 会随绑定关系写入每一镜编译提示词。
           </div>
+          </div>
+
+          {/* Right: AI copilot focused on this asset */}
+          <StageCopilotPanel
+            projectId={asset.projectId}
+            stage="assets"
+            focusAssetId={asset.id}
+            focusBadge={`当前聚焦：${assetTypeLabel(draft.type)} · ${draft.name || asset.name}`}
+            title="定妆 AI 讨论"
+            subtitle="聊清造型与提示词后再一键出图"
+            emptyHint="可以直接围绕当前资产聊外观细节、连戏锁定词、服装造型或画面氛围。AI 改完会同步到中间表单，满意后直接点左侧生成定妆图。"
+            placeholder="例如「把气质改得更冷峻，补一段适合生图的外观提示词」"
+            quickStarters={ASSET_MODAL_QUICK_STARTERS[draft.type]}
+            onClose={() => setModalCopilotOpen(false)}
+            className={cn(
+              'w-full border-t border-white/[0.07] md:!w-full lg:border-t-0 lg:border-l lg:!w-[348px] xl:!w-[376px]',
+              modalCopilotOpen
+                ? showMobileCopilot
+                  ? 'flex min-h-0 flex-1'
+                  : 'hidden lg:flex'
+                : 'hidden',
+            )}
+          />
         </div>
 
         {/* Drawer footer */}
-        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-studio-border/80 bg-black/25 px-5 py-3.5">
+        <footer className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-white/[0.07] bg-black/25 px-4 py-3 sm:px-5">
           {confirmDelete ? (
             <div className="flex items-center gap-1.5 rounded-lg border border-rose-400/35 bg-rose-500/10 px-2 py-1">
               <span className="text-[11px] font-semibold text-rose-200">确认删除该资产？</span>
@@ -3376,7 +3623,7 @@ function AssetEditorDrawer({
           <div className="ml-auto flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setDraft(makeDraft(asset))}
+              onClick={handleRevertDraft}
               disabled={!dirty || saving || lockedByOther}
               className="btn btn-secondary btn-sm"
             >

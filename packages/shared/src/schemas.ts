@@ -833,6 +833,7 @@ export const stageChatRequestSchema = z.object({
   message: z.string().trim().min(1).max(4000),
   submittedCardMessageId: z.string().trim().min(1).max(120).optional(),
   actionCardSubmission: actionCardSubmissionSchema.optional(),
+  focusAssetId: z.string().trim().min(1).max(120).optional(),
 });
 
 export const stageChatUndoRequestSchema = z.object({
