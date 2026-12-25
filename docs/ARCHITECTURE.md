@@ -35,7 +35,7 @@ drama-mesh/
 ├── tsconfig.base.json
 ├── README.md                    # 中文主文档
 ├── README.en.md                 # English README
-├── LICENSE                      # MIT License
+├── LICENSE                      # MIT + NO CLAUDE License (MITNC-1.0)
 ├── docs/
 │   └── ARCHITECTURE.md          # 本文档
 ├── packages/

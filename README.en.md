@@ -12,7 +12,7 @@ From a one-line pitch or a full-length novel to a 1080p broadcast-ready cut and 
 
 [![CI](https://github.com/Zoybzo/drama-mesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Zoybzo/drama-mesh/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Zoybzo/drama-mesh?color=f59e0b)](https://github.com/Zoybzo/drama-mesh/releases)
-[![License: MIT](https://img.shields.io/badge/License-MIT-22c55e.svg)](#-license)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-23%2B-339933.svg?logo=node.js&logoColor=white)](#-quick-start)
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.9-3178c6.svg?logo=typescript&logoColor=white)](#-architecture)
 [![React](https://img.shields.io/badge/React-19-61dafb.svg?logo=react&logoColor=black)](#-architecture)
@@ -30,7 +30,7 @@ From a one-line pitch or a full-length novel to a 1080p broadcast-ready cut and 
 
 ## ⚡ Recommended API Providers & Starter Credits
 
-DramaMesh runs completely offline out of the box (**zero API keys required**) and is vendor-agnostic under the MIT license. When switching to Hybrid Mode for real LLM / Image / Video / TTS generation, the following 3 providers ship as one-click presets inside **Settings → Platform Templates**:
+DramaMesh runs completely offline out of the box (**zero API keys required**) and is vendor-agnostic under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). When switching to Hybrid Mode for real LLM / Image / Video / TTS generation, the following 3 providers ship as one-click presets inside **Settings → Platform Templates**:
 
 <table>
   <tr>
@@ -381,6 +381,6 @@ Issues and Pull Requests are welcome. Please keep `pnpm typecheck`, `pnpm test` 
 - Want native support for an image / video / TTS / LLM provider? File a [model adapter request](https://github.com/Zoybzo/drama-mesh/issues/new?template=model_adapter_request.yml).
 - For bug reports or feature ideas use the [issue templates](https://github.com/Zoybzo/drama-mesh/issues/new/choose); for usage questions join [Discussions](https://github.com/Zoybzo/drama-mesh/discussions).
 
-Licensed under the [MIT License](LICENSE), Copyright (c) 2026 DramaMesh Contributors.
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE), Copyright (c) 2026 DramaMesh Contributors.
 
 Repository: <https://github.com/Zoybzo/drama-mesh>

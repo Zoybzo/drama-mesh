@@ -212,4 +212,4 @@ Thanks for contributing to **DramaMesh**!
 - **Tests**: Vitest, self-contained and network/API-key free; add regression tests for bug fixes and fallback-path tests for adapters.
 - **Issues & PRs**: Use the issue templates and link related issues in PRs. Keep changes focused, follow the existing TypeScript style, and avoid unrelated source changes or unnecessary dependencies.
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE).
